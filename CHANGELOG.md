@@ -4,6 +4,31 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.9.2-b1 - 2026-11-29
+
+### Added
+
+- **Latin-American sales countries.** The international login steps now offer Brazil, Chile,
+  Colombia, Costa Rica, Ecuador, Mexico and Peru, the countries the Latin-American gateway
+  (`release_znm`) accepts in its public register list.
+- **Automatic regional environment.** The environment selector defaults to *Automatic (by sales
+  country)*: Latin-American countries use `release_znm`, Australia uses `release_ase` and the rest
+  keep `release_eu`. An explicit selection still wins.
+
+### Fixed
+
+- **Latin-American accounts no longer send Spain to the Mexican gateway.** An entry configured
+  with Ecuador (or any other LatAm country) now sends the matching `salesCountry` at login and
+  `selectcountry` on every request, so the vehicle-scoped condition service stops answering the
+  nginx 404 that left Home Assistant in `SETUP_RETRY`.
+
+### Upgrade
+
+- Existing Latin-American entries created while only European countries were offered keep
+  `country: ES`. Reauthenticate the entry (repair/reconfigure), select the real sales country and
+  leave the environment on *Automatic* (or on the region that matches it); changing only the
+  environment option does not reissue the session for the correct cluster.
+
 ## 1.9.1 - 2026-11-27
 
 ### Added

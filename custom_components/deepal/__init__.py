@@ -45,10 +45,11 @@ from .const import (
     CONF_MQTT_LIVE_SESSION,
     DEFAULT_COUNTRY,
     DEFAULT_SCAN_INTERVAL,
-    DEFAULT_ENVIRONMENT,
     DEFAULT_WAKE,
     DEFAULT_MQTT_LIVE_SESSION,
     DEFAULT_ENABLE_LOCATION,
+    ENVIRONMENT_AUTO,
+    resolve_environment,
 )
 from .coordinator import DeepalDataUpdateCoordinator
 from .runtime_data import DeepalConfigEntry, DeepalRuntimeData
@@ -86,12 +87,14 @@ def _build_client(
             "The Deepal entry stores no access token; reauthenticate the entry."
         )
     if is_international(entry):
+        country = entry.data.get(CONF_COUNTRY) or DEFAULT_COUNTRY
         client = DeepalIntlClient(
-            country=entry.data.get(CONF_COUNTRY) or DEFAULT_COUNTRY,
-            environment=(
+            country=country,
+            environment=resolve_environment(
+                country,
                 entry.options.get(CONF_ENVIRONMENT)
                 or entry.data.get(CONF_ENVIRONMENT)
-                or DEFAULT_ENVIRONMENT
+                or ENVIRONMENT_AUTO,
             ),
             httpx_client=get_async_client(hass),
             on_exchange=on_exchange,

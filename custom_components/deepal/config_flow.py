@@ -52,10 +52,11 @@ from .const import (
     CONF_MQTT_LIVE_SESSION,
     DEFAULT_COUNTRY,
     DEFAULT_SCAN_INTERVAL,
-    DEFAULT_ENVIRONMENT,
     DEFAULT_WAKE,
     DEFAULT_MQTT_LIVE_SESSION,
     DEFAULT_ENABLE_LOCATION,
+    ENVIRONMENT_AUTO,
+    resolve_environment,
     DIAGNOSTICS_ACTION_DELETE,
     DIAGNOSTICS_ACTION_DOWNLOAD,
     DIAGNOSTICS_ACTION_NEW,
@@ -111,6 +112,15 @@ COUNTRY_OPTIONS = {
     "IL": "Israel (+972)",
     "AU": "Australia (+61)",
     "NO": "Norway (+47)",
+    # Latin America (`release_znm`). Mirrors the public register list of
+    # POST /intl-app-auth/api/country/register-list/v2 on m.mx.changanauto.link.
+    "BR": "Brasil (+55)",
+    "CL": "Chile (+56)",
+    "CO": "Colombia (+57)",
+    "CR": "Costa Rica (+506)",
+    "EC": "Ecuador (+593)",
+    "MX": "México (+52)",
+    "PE": "Perú (+51)",
 }
 
 COUNTRY_DIAL_CODES = {
@@ -130,17 +140,31 @@ COUNTRY_DIAL_CODES = {
     "IL": "972",
     "AU": "61",
     "NO": "47",
+    "BR": "55",
+    "CL": "56",
+    "CO": "57",
+    "CR": "506",
+    "EC": "593",
+    "MX": "52",
+    "PE": "51",
 }
 
 
 def _environment_selector() -> selector.SelectSelector:
     """Return the regional environment dropdown."""
+    options = [
+        selector.SelectOptionDict(
+            value=ENVIRONMENT_AUTO,
+            label="Automatic (by sales country)",
+        )
+    ]
+    options.extend(
+        selector.SelectOptionDict(value=environment.id, label=environment.label)
+        for environment in INTL_ENVIRONMENTS.values()
+    )
     return selector.SelectSelector(
         selector.SelectSelectorConfig(
-            options=[
-                selector.SelectOptionDict(value=environment.id, label=environment.label)
-                for environment in INTL_ENVIRONMENTS.values()
-            ],
+            options=options,
             mode=selector.SelectSelectorMode.DROPDOWN,
         )
     )
@@ -345,10 +369,11 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Build a client reusing the reauth entry identity, when present."""
         client = DeepalIntlClient(
             country=country,
-            environment=(
+            environment=resolve_environment(
+                country,
                 environment
                 or self._reauth_identity.get(CONF_ENVIRONMENT)
-                or DEFAULT_ENVIRONMENT
+                or ENVIRONMENT_AUTO,
             ),
             device_id=self._reauth_identity.get(CONF_DEVICE_ID),
             private_key_pem=self._reauth_identity.get(CONF_PRIVATE_KEY),
@@ -378,7 +403,8 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             country = user_input.get(CONF_COUNTRY, DEFAULT_COUNTRY)
-            environment = user_input.get(CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT)
+            raw_environment = user_input.get(CONF_ENVIRONMENT) or ENVIRONMENT_AUTO
+            environment = resolve_environment(country, raw_environment)
             email = str(user_input[CONF_EMAIL]).strip()
             client = self._intl_login_client(country, environment)
             try:
@@ -389,7 +415,7 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 self._pending_login = {
                     CONF_COUNTRY: country,
-                    CONF_ENVIRONMENT: environment,
+                    CONF_ENVIRONMENT: raw_environment,
                     CONF_EMAIL: email,
                     CONF_LOGIN_METHOD: LOGIN_METHOD_EMAIL,
                 }
@@ -405,15 +431,18 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Required(
                     CONF_COUNTRY,
-                    default=self._pending_login.get(CONF_COUNTRY, DEFAULT_COUNTRY),
+                    default=self._pending_login.get(
+                        CONF_COUNTRY,
+                        self._reauth_identity.get(CONF_COUNTRY)
+                        or DEFAULT_COUNTRY,
+                    ),
                 ): vol.In(COUNTRY_OPTIONS),
                 vol.Optional(
                     CONF_ENVIRONMENT,
                     default=(
                         self._pending_login.get(CONF_ENVIRONMENT)
-                        or self._reauth_identity.get(
-                            CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT
-                        )
+                        or self._reauth_identity.get(CONF_ENVIRONMENT)
+                        or ENVIRONMENT_AUTO
                     ),
                 ): _environment_selector(),
                 vol.Required(
@@ -469,7 +498,8 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             country = user_input.get(CONF_COUNTRY, DEFAULT_COUNTRY)
-            environment = user_input.get(CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT)
+            raw_environment = user_input.get(CONF_ENVIRONMENT) or ENVIRONMENT_AUTO
+            environment = resolve_environment(country, raw_environment)
             mobile = str(user_input[CONF_PHONE]).strip()
             dial_code = COUNTRY_DIAL_CODES[country]
             client = self._intl_login_client(country, environment)
@@ -481,7 +511,7 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 self._pending_login = {
                     CONF_COUNTRY: country,
-                    CONF_ENVIRONMENT: environment,
+                    CONF_ENVIRONMENT: raw_environment,
                     CONF_PHONE: mobile,
                     "dial_code": dial_code,
                     CONF_LOGIN_METHOD: LOGIN_METHOD_PHONE,
@@ -498,15 +528,18 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             {
                 vol.Required(
                     CONF_COUNTRY,
-                    default=self._pending_login.get(CONF_COUNTRY, DEFAULT_COUNTRY),
+                    default=self._pending_login.get(
+                        CONF_COUNTRY,
+                        self._reauth_identity.get(CONF_COUNTRY)
+                        or DEFAULT_COUNTRY,
+                    ),
                 ): vol.In(COUNTRY_OPTIONS),
                 vol.Optional(
                     CONF_ENVIRONMENT,
                     default=(
                         self._pending_login.get(CONF_ENVIRONMENT)
-                        or self._reauth_identity.get(
-                            CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT
-                        )
+                        or self._reauth_identity.get(CONF_ENVIRONMENT)
+                        or ENVIRONMENT_AUTO
                     ),
                 ): _environment_selector(),
                 vol.Required(
@@ -676,6 +709,7 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             if matched is not None:
                 vehicle = matched
+        stored_country = info.get(CONF_COUNTRY, DEFAULT_COUNTRY)
         data_updates = {
             CONF_ACCESS_TOKEN: token.access_token,
             CONF_REFRESH_TOKEN: token.refresh_token or "",
@@ -685,16 +719,29 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_PUBLIC_KEY: client.public_key or "",
             CONF_DEVICE_ID: client.device_id,
             CONF_VEHICLE_ID: vehicle.car_id,
-            CONF_COUNTRY: info.get(CONF_COUNTRY, DEFAULT_COUNTRY),
-            CONF_ENVIRONMENT: info.get(CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT),
+            CONF_COUNTRY: stored_country,
+            CONF_ENVIRONMENT: resolve_environment(
+                stored_country, info.get(CONF_ENVIRONMENT)
+            ),
             CONF_EMAIL: info.get(CONF_EMAIL, ""),
             CONF_PHONE: info.get(CONF_PHONE, ""),
         }
         await client.close()
 
         if entry is not None:
+            # The reauthentication form is authoritative for the country and
+            # environment. A value saved earlier in the options flow would
+            # otherwise override the freshly selected pair in _build_client.
+            option_updates = dict(getattr(entry, "options", None) or {})
+            update_kwargs: dict[str, Any] = {}
+            if CONF_ENVIRONMENT in option_updates:
+                option_updates.pop(CONF_ENVIRONMENT)
+                update_kwargs["options"] = option_updates
             return self.async_update_reload_and_abort(
-                entry, data_updates=data_updates, reason="reauth_successful"
+                entry,
+                data_updates=data_updates,
+                reason="reauth_successful",
+                **update_kwargs,
             )
 
         await self.async_set_unique_id(vehicle.vin or vehicle.car_id)
@@ -732,6 +779,7 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_DEVICE_ID: entry_data.get(CONF_DEVICE_ID),
                 CONF_PRIVATE_KEY: entry_data.get(CONF_PRIVATE_KEY),
                 CONF_PUBLIC_KEY: entry_data.get(CONF_PUBLIC_KEY),
+                CONF_COUNTRY: entry_data.get(CONF_COUNTRY),
                 CONF_ENVIRONMENT: entry_data.get(CONF_ENVIRONMENT),
             }
             return await self.async_step_intl_method()
@@ -798,6 +846,11 @@ class DeepalOptionsFlow(OptionsFlowWithReload):
         options = dict(self.config_entry.options)
         if user_input is not None:
             options, action, confirm_delete = self._split_diagnostics(user_input)
+            if CONF_ENVIRONMENT in options:
+                options[CONF_ENVIRONMENT] = resolve_environment(
+                    self.config_entry.data.get(CONF_COUNTRY, DEFAULT_COUNTRY),
+                    options[CONF_ENVIRONMENT],
+                )
             options.setdefault(
                 CONF_ENABLE_DIAGNOSTICS_CAPTURE,
                 self.config_entry.options.get(
@@ -1077,9 +1130,8 @@ class DeepalOptionsFlow(OptionsFlowWithReload):
                 CONF_ENVIRONMENT,
                 default=(
                     options.get(CONF_ENVIRONMENT)
-                    or self.config_entry.data.get(
-                        CONF_ENVIRONMENT, DEFAULT_ENVIRONMENT
-                    )
+                    or self.config_entry.data.get(CONF_ENVIRONMENT)
+                    or ENVIRONMENT_AUTO
                 ),
             )
         ] = _environment_selector()

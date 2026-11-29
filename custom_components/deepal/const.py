@@ -73,6 +73,40 @@ DEFAULT_ENVIRONMENT = "release_eu"
 DEFAULT_WAKE = True
 DEFAULT_MQTT_LIVE_SESSION = True
 
+#: Sentinel meaning "derive the regional gateway from the sales country".
+ENVIRONMENT_AUTO = "auto"
+#: Regional gateway each sales country belongs to. Countries not listed use the
+#: European production environment; the login/options selectors still allow an
+#: explicit override for edge cases. Mirrors the public register list of
+#: POST /intl-app-auth/api/country/register-list/v2 on m.mx.changanauto.link.
+COUNTRY_ENVIRONMENTS = {
+    "BR": "release_znm",
+    "CL": "release_znm",
+    "CO": "release_znm",
+    "CR": "release_znm",
+    "EC": "release_znm",
+    "MX": "release_znm",
+    "PE": "release_znm",
+    "AU": "release_ase",
+}
+
+
+def environment_for_country(country: str) -> str:
+    """Return the regional environment that serves a sales country."""
+    return COUNTRY_ENVIRONMENTS.get((country or "").upper(), DEFAULT_ENVIRONMENT)
+
+
+def resolve_environment(country: str, environment: str | None) -> str:
+    """Resolve an automatic environment from the sales country.
+
+    An explicit environment always wins; ``auto`` and an absent value fall back
+    to the country mapping, and an unknown country keeps the European default.
+    """
+    if not environment or environment == ENVIRONMENT_AUTO:
+        return environment_for_country(country)
+    return environment
+
+
 # Vehicle location: opt-in and off by default (European vehicles currently do
 # not report a position; the option targets servers that expose it).
 DEFAULT_ENABLE_LOCATION = False

@@ -50,8 +50,13 @@ from custom_components.deepal.coordinator import WakeResult
 from custom_components.deepal.const import (
     CONF_ACCESS_TOKEN,
     CONF_CONTROL_PIN,
+    CONF_ENVIRONMENT,
     CONF_VEHICLE_ID,
+    CONF_WAKE,
+    ENVIRONMENT_AUTO,
     POWER_STATUS_ON_VALUES,
+    environment_for_country,
+    resolve_environment,
 )
 from custom_components.deepal.deepal import (
     DeepalAPIError,
@@ -405,6 +410,25 @@ def test_build_client_injects_the_shared_httpx_client(monkeypatch) -> None:
     sda_client = deepal_integration._build_client(hass, sda_entry)
     assert sda_client._client is shared
     assert sda_client._external_client is True
+
+
+def test_build_client_resolves_an_automatic_environment(monkeypatch) -> None:
+    monkeypatch.setattr(deepal_integration, "get_async_client", lambda hass: object())
+    entry = SimpleNamespace(
+        data={
+            "platform": "intl",
+            "access_token": "test_token_123",
+            "country": "EC",
+            "environment": "auto",
+        },
+        options={},
+    )
+
+    client = deepal_integration._build_client(SimpleNamespace(), entry)
+
+    assert client.country == "EC"
+    assert client.environment == "release_znm"
+    assert client.base_url == "https://m.mx.changanauto.link"
 
 
 def test_build_client_ignores_a_stored_api_logging_option(monkeypatch) -> None:
@@ -2963,11 +2987,137 @@ def test_login_options_include_australia_and_the_environment() -> None:
     selector_config = config_flow._environment_selector().config
     values = [option["value"] for option in selector_config["options"]]
     assert values == [
+        "auto",
         "release_eu",
         "release_znm",
         "release_ase",
         "release_ase_connect",
     ]
+
+
+def test_login_options_include_the_latin_american_sales_countries() -> None:
+    expected = {
+        "BR": ("Brasil (+55)", "55"),
+        "CL": ("Chile (+56)", "56"),
+        "CO": ("Colombia (+57)", "57"),
+        "CR": ("Costa Rica (+506)", "506"),
+        "EC": ("Ecuador (+593)", "593"),
+        "MX": ("México (+52)", "52"),
+        "PE": ("Perú (+51)", "51"),
+    }
+
+    assert set(config_flow.COUNTRY_OPTIONS) == set(config_flow.COUNTRY_DIAL_CODES)
+    for country, (label, dial_code) in expected.items():
+        assert config_flow.COUNTRY_OPTIONS[country] == label
+        assert config_flow.COUNTRY_DIAL_CODES[country] == dial_code
+
+
+def test_regional_environment_follows_the_sales_country() -> None:
+    assert environment_for_country("EC") == "release_znm"
+    assert environment_for_country("MX") == "release_znm"
+    assert environment_for_country("BR") == "release_znm"
+    assert environment_for_country("ES") == "release_eu"
+    assert environment_for_country("AU") == "release_ase"
+    assert environment_for_country("ZZ") == "release_eu"
+
+
+def test_automatic_environment_respects_an_explicit_override() -> None:
+    assert resolve_environment("EC", ENVIRONMENT_AUTO) == "release_znm"
+    assert resolve_environment("EC", None) == "release_znm"
+    assert resolve_environment("EC", "release_ase") == "release_ase"
+
+
+def test_login_client_resolves_the_environment_from_the_country() -> None:
+    flow = object.__new__(config_flow.DeepalConfigFlow)
+    flow._reauth_identity = {}
+
+    client = flow._intl_login_client("EC")
+
+    assert client.country == "EC"
+    assert client.environment == "release_znm"
+    assert client.base_url == "https://m.mx.changanauto.link"
+
+
+@pytest.mark.asyncio
+async def test_email_login_resolves_an_automatic_environment_before_the_request() -> None:
+    flow = object.__new__(config_flow.DeepalConfigFlow)
+    flow._reauth_identity = {}
+    captured: dict[str, Any] = {}
+
+    class _FlowClient:
+        async def request_email_code(self, email: str) -> None:
+            captured["email"] = email
+
+        async def close(self) -> None:
+            pass
+
+    def _login_client(country: str, environment: str | None = None):
+        captured["country"] = country
+        captured["environment"] = environment
+        return _FlowClient()
+
+    flow._intl_login_client = _login_client
+
+    async def _code_menu():
+        return "code-menu"
+
+    flow.async_step_intl_code_menu = _code_menu
+
+    result = await flow.async_step_intl_email(
+        {
+            config_flow.CONF_COUNTRY: "EC",
+            config_flow.CONF_ENVIRONMENT: ENVIRONMENT_AUTO,
+            config_flow.CONF_EMAIL: "user@example.com",
+        }
+    )
+
+    assert result == "code-menu"
+    assert captured["country"] == "EC"
+    assert captured["environment"] == "release_znm"
+    assert captured["email"] == "user@example.com"
+    assert flow._pending_login[config_flow.CONF_ENVIRONMENT] == ENVIRONMENT_AUTO
+
+
+@pytest.mark.asyncio
+async def test_sms_login_resolves_an_automatic_environment_and_dial_code() -> None:
+    flow = object.__new__(config_flow.DeepalConfigFlow)
+    flow._reauth_identity = {}
+    captured: dict[str, Any] = {}
+
+    class _FlowClient:
+        async def request_sms_code(self, mobile: str, country_code: str) -> None:
+            captured["mobile"] = mobile
+            captured["country_code"] = country_code
+
+        async def close(self) -> None:
+            pass
+
+    def _login_client(country: str, environment: str | None = None):
+        captured["country"] = country
+        captured["environment"] = environment
+        return _FlowClient()
+
+    flow._intl_login_client = _login_client
+
+    async def _code_menu():
+        return "code-menu"
+
+    flow.async_step_intl_code_menu = _code_menu
+
+    result = await flow.async_step_intl_phone(
+        {
+            config_flow.CONF_COUNTRY: "EC",
+            config_flow.CONF_ENVIRONMENT: ENVIRONMENT_AUTO,
+            config_flow.CONF_PHONE: "0999999999",
+        }
+    )
+
+    assert result == "code-menu"
+    assert captured["country"] == "EC"
+    assert captured["environment"] == "release_znm"
+    assert captured["country_code"] == "593"
+    assert captured["mobile"] == "0999999999"
+    assert flow._pending_login[config_flow.CONF_ENVIRONMENT] == ENVIRONMENT_AUTO
 
 
 def test_login_client_uses_the_selected_environment() -> None:
@@ -3201,6 +3351,61 @@ async def test_reauth_accepts_the_configured_vehicle_anywhere_in_the_list() -> N
     assert result == FlowResultType.ABORT
     assert captured["entry"] is entry
     assert captured["vehicle_id"] == "car-2"
+    assert captured["reason"] == "reauth_successful"
+
+
+@pytest.mark.asyncio
+async def test_reauth_clears_a_stale_environment_option() -> None:
+    from homeassistant.config_entries import SOURCE_REAUTH
+
+    flow = object.__new__(config_flow.DeepalConfigFlow)
+    flow.context = {"source": SOURCE_REAUTH}
+    entry = SimpleNamespace(
+        data={CONF_VEHICLE_ID: "car-1"},
+        options={CONF_ENVIRONMENT: "release_eu", CONF_WAKE: False},
+    )
+    flow._get_reauth_entry = lambda: entry
+    captured: dict[str, Any] = {}
+
+    def _update_reload_and_abort(entry_arg, *, data_updates, reason, **kwargs):
+        captured["options"] = kwargs.get("options")
+        captured["environment"] = data_updates[CONF_ENVIRONMENT]
+        captured["reason"] = reason
+        return FlowResultType.ABORT
+
+    flow.async_update_reload_and_abort = _update_reload_and_abort
+
+    class _FlowClient:
+        private_key_pem = "test-private-key"
+        public_key = "test-public-key"
+        device_id = "test-device-id"
+        user_id = "test-user-1"
+
+        async def get_vehicles(self):
+            return [Vehicle(car_id="car-1", vin="VIN-PLACEHOLDER-1")]
+
+        async def close(self):
+            pass
+
+    token = SimpleNamespace(
+        access_token="test-access-token",
+        refresh_token="test-refresh-token",
+        cac_token="test-cac-token",
+        user_id="test-user-1",
+    )
+
+    result = await flow._async_finish_intl_login(
+        _FlowClient(),
+        token,
+        {
+            config_flow.CONF_COUNTRY: "EC",
+            config_flow.CONF_ENVIRONMENT: ENVIRONMENT_AUTO,
+        },
+    )
+
+    assert result == FlowResultType.ABORT
+    assert captured["environment"] == "release_znm"
+    assert captured["options"] == {CONF_WAKE: False}
     assert captured["reason"] == "reauth_successful"
 
 
