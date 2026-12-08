@@ -594,12 +594,17 @@ async def async_remove_capture(hass: HomeAssistant, entry: Any) -> None:
         await capture.async_remove()
 
 
-def async_download_url(hass: HomeAssistant, entry_id: str) -> str:
+def async_download_url(
+    hass: HomeAssistant,
+    entry_id: str,
+    *,
+    ttl_minutes: int = DIAGNOSTICS_DOWNLOAD_TTL_MINUTES,
+) -> str:
     """Return a short-lived signed path for the entry capture bundle."""
     path = f"{DIAGNOSTICS_DOWNLOAD_URL}/{entry_id}"
     try:
         return async_sign_path(
-            hass, path, timedelta(minutes=DIAGNOSTICS_DOWNLOAD_TTL_MINUTES)
+            hass, path, timedelta(minutes=max(1, int(ttl_minutes)))
         )
     except (KeyError, RuntimeError):
         return path

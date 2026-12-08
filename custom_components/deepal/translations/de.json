@@ -65,6 +65,12 @@
     },
     "charge_schedule_delete_failed": {
       "message": "Der Ladezeitplan konnte nicht gelöscht werden: {error}"
+    },
+    "tlv_probe_unavailable": {
+      "message": "Der Echtzeitverbindungstest ist nur für TLV-Fahrzeuge mit einer Kontositzung verfügbar."
+    },
+    "tlv_probe_running": {
+      "message": "Ein Echtzeitverbindungstest läuft bereits. Warte, bis er beendet ist."
     }
   },
   "issues": {
@@ -586,6 +592,9 @@
       },
       "flash_and_honk": {
         "name": "Licht und Hupe"
+      },
+      "tlv_probe_mqtt": {
+        "name": "Echtzeitverbindung testen"
       }
     },
     "climate": {
@@ -678,7 +687,17 @@
     "diagnostics_status_no_file": "Noch keine Diagnosedatei vorhanden.",
     "diagnostics_status_download": "Diagnosedatei herunterladen",
     "diagnostics_status_dropped": "**Verworfene Ereignisse:** {count}",
-    "diagnostics_status_last_error": "**Letzter Aufzeichnungsfehler:** `{error}`"
+    "diagnostics_status_last_error": "**Letzter Aufzeichnungsfehler:** `{error}`",
+    "tlv_probe_start_title": "Echtzeitverbindungstest",
+    "tlv_probe_start_message": "Test gestartet. Er dauert etwa 2 Minuten. Halte das Fahrzeug wach und die App geöffnet. Der Test ist schreibgeschützt: Er ändert nichts am Fahrzeug.",
+    "tlv_probe_finish_title": "Test abgeschlossen",
+    "tlv_probe_result_no_mqtt_config": "Der Server bietet für diesen S07 keine Echtzeitverbindung an. Die Integration verwendet weiterhin die REST-Daten. Es ist nichts weiter zu tun.",
+    "tlv_probe_result_broker_no_data": "Der Server bietet eine Verbindung an und der Test hat sich verbunden, aber in {seconds} Sekunden sind keine Daten angekommen. Das Fahrzeug war möglicherweise im Ruhezustand. Wiederhole den Test mit wachem Fahrzeug.",
+    "tlv_probe_result_broker_data": "Der Server bietet eine Verbindung an und es sind {count} Datennachrichten angekommen. Wir haben den Weg; das Format muss noch analysiert werden. Lade den Bericht herunter und sende ihn.",
+    "tlv_probe_result_error": "Der Test konnte nicht abgeschlossen werden. Lade den Bericht herunter und sende ihn; ändere nichts.",
+    "tlv_probe_download": "Bericht herunterladen",
+    "tlv_probe_report_missing": "Der Test wurde beendet, aber der Bericht konnte nicht gespeichert werden: {error}",
+    "tlv_probe_result_live_session": "Für dieses Konto ist bereits eine aktive MQTT-Verbindung vorhanden. Deaktiviere die permanente MQTT-Sitzung in den Optionen und wiederhole den Test."
   },
   "services": {
     "set_charge_schedule": {

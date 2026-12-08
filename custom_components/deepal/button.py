@@ -3,6 +3,7 @@
 from typing import Any
 
 from homeassistant.components.button import ButtonEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -12,6 +13,7 @@ from .coordinator import DeepalDataUpdateCoordinator, WakeResult
 from .deepal import DeepalError, FLASH_HONK_BEE, FLASH_HONK_FLASH, FLASH_HONK_FLASH_BEE
 from .entity import DeepalEntity, async_setup_control_entities
 from .runtime_data import DeepalConfigEntry
+from .tlv_probe import async_start_tlv_probe, supports_tlv_probe
 
 # The coordinator serializes state-sharing commands per vehicle
 PARALLEL_UPDATES = 0
@@ -22,7 +24,15 @@ async def async_setup_entry(
     entry: DeepalConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the control buttons."""
+    """Set up the control buttons and the TLV diagnostic probe."""
+    coordinator = entry.runtime_data.coordinator
+    probe_entities = [
+        DeepalTlvProbeButton(coordinator, vehicle)
+        for vehicle in coordinator.vehicles
+        if supports_tlv_probe(vehicle, coordinator.client)
+    ]
+    if probe_entities:
+        async_add_entities(probe_entities)
     async_setup_control_entities(
         hass,
         entry,
@@ -34,6 +44,25 @@ async def async_setup_entry(
             DeepalFlashAndHonkButton(coordinator, vehicle),
         ],
     )
+
+
+class DeepalTlvProbeButton(DeepalEntity, ButtonEntity):
+    """Run one read-only MQTT probe for a TLV vehicle."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:access-point-network"
+    _attr_translation_key = "tlv_probe_mqtt"
+
+    def __init__(
+        self, coordinator: DeepalDataUpdateCoordinator, vehicle: Any
+    ) -> None:
+        """Initialize the diagnostic probe button."""
+        super().__init__(coordinator, vehicle)
+        self._attr_unique_id = f"deepal_{vehicle.car_id}_tlv_probe_mqtt"
+
+    async def async_press(self) -> None:
+        """Start the read-only probe."""
+        await async_start_tlv_probe(self.hass, self.coordinator.entry, self.vehicle)
 
 
 class DeepalRefreshButton(DeepalEntity, ButtonEntity):

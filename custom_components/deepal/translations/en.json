@@ -65,6 +65,12 @@
     },
     "charge_schedule_delete_failed": {
       "message": "The charge schedule could not be deleted: {error}"
+    },
+    "tlv_probe_unavailable": {
+      "message": "The real-time connection test is only available for TLV vehicles with an account session."
+    },
+    "tlv_probe_running": {
+      "message": "A real-time connection test is already running. Wait for it to finish."
     }
   },
   "issues": {
@@ -586,6 +592,9 @@
       },
       "flash_and_honk": {
         "name": "Flash lights and honk"
+      },
+      "tlv_probe_mqtt": {
+        "name": "Test real-time connection"
       }
     },
     "climate": {
@@ -678,7 +687,17 @@
     "diagnostics_status_no_file": "No capture file yet.",
     "diagnostics_status_download": "Download diagnostics file",
     "diagnostics_status_dropped": "**Dropped events:** {count}",
-    "diagnostics_status_last_error": "**Last capture error:** `{error}`"
+    "diagnostics_status_last_error": "**Last capture error:** `{error}`",
+    "tlv_probe_start_title": "Real-time connection test",
+    "tlv_probe_start_message": "Test started. It lasts about 2 minutes. Keep the vehicle awake and the app open. The test is read-only: it does not change anything in the car.",
+    "tlv_probe_finish_title": "Test complete",
+    "tlv_probe_result_no_mqtt_config": "The server does not offer a real-time connection for this S07. The integration will keep using the REST data. Nothing else is needed.",
+    "tlv_probe_result_broker_no_data": "The server offers a connection and the test connected, but no data arrived in {seconds} seconds. The vehicle may have been asleep. Repeat the test with the vehicle awake.",
+    "tlv_probe_result_broker_data": "The server offers a connection and {count} data messages arrived. We now have the path; the format still needs analysis. Download the report and send it.",
+    "tlv_probe_result_error": "The test could not be completed. Download the report and send it; do not change anything.",
+    "tlv_probe_download": "Download report",
+    "tlv_probe_report_missing": "The test finished but the report could not be saved: {error}",
+    "tlv_probe_result_live_session": "There is already an active MQTT connection for this account. Disable the live MQTT session in the options and repeat the test."
   },
   "services": {
     "set_charge_schedule": {

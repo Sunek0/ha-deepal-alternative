@@ -65,6 +65,12 @@
     },
     "charge_schedule_delete_failed": {
       "message": "Impossibile eliminare l’orario di ricarica: {error}"
+    },
+    "tlv_probe_unavailable": {
+      "message": "Il test della connessione in tempo reale è disponibile solo per i veicoli TLV con una sessione account."
+    },
+    "tlv_probe_running": {
+      "message": "È già in corso un test della connessione in tempo reale. Attendi che termini."
     }
   },
   "issues": {
@@ -586,6 +592,9 @@
       },
       "flash_and_honk": {
         "name": "Luci e clacson"
+      },
+      "tlv_probe_mqtt": {
+        "name": "Test connessione in tempo reale"
       }
     },
     "climate": {
@@ -678,7 +687,17 @@
     "diagnostics_status_no_file": "Nessun file di diagnostica disponibile.",
     "diagnostics_status_download": "Scarica il file di diagnostica",
     "diagnostics_status_dropped": "**Eventi scartati:** {count}",
-    "diagnostics_status_last_error": "**Ultimo errore di cattura:** `{error}`"
+    "diagnostics_status_last_error": "**Ultimo errore di cattura:** `{error}`",
+    "tlv_probe_start_title": "Test connessione in tempo reale",
+    "tlv_probe_start_message": "Test avviato. Dura circa 2 minuti. Mantieni il veicolo sveglio e l'app aperta. Il test è di sola lettura: non modifica nulla del veicolo.",
+    "tlv_probe_finish_title": "Test completato",
+    "tlv_probe_result_no_mqtt_config": "Il server non offre una connessione in tempo reale per questo S07. L'integrazione continuerà a usare i dati REST. Non serve altro.",
+    "tlv_probe_result_broker_no_data": "Il server offre una connessione e il test si è connesso, ma non sono arrivati dati in {seconds} secondi. Il veicolo potrebbe essere stato in standby. Ripeti il test con il veicolo sveglio.",
+    "tlv_probe_result_broker_data": "Il server offre una connessione e sono arrivati {count} messaggi dati. Abbiamo la via; resta da analizzare il formato. Scarica il rapporto e invialo.",
+    "tlv_probe_result_error": "Il test non è potuto essere completato. Scarica il rapporto e invialo; non cambiare nulla.",
+    "tlv_probe_download": "Scarica il rapporto",
+    "tlv_probe_report_missing": "Il test è terminato ma il rapporto non è potuto essere salvato: {error}",
+    "tlv_probe_result_live_session": "È già presente una connessione MQTT attiva per questo account. Disattiva la sessione MQTT permanente nelle opzioni e ripeti il test."
   },
   "services": {
     "set_charge_schedule": {

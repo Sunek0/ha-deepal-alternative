@@ -25,6 +25,7 @@ from .diagnostics_capture import (
     async_remove_capture,
     async_shutdown_capture,
 )
+from .tlv_probe import async_cancel_tlv_probe
 from .entry_platform import is_international
 from .frontend import async_register_frontend, async_unregister_frontend
 from .const import (
@@ -139,17 +140,20 @@ def _build_client(
 def _platforms(entry: DeepalConfigEntry) -> list[Platform]:
     """Return the entity platforms for an entry."""
     platforms = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.IMAGE]
-    if is_international(entry) and getattr(entry, "options", {}).get(
-        CONF_ENABLE_LOCATION, DEFAULT_ENABLE_LOCATION
-    ):
-        platforms.append(Platform.DEVICE_TRACKER)
+    if is_international(entry):
+        # The TLV diagnostic probe does not need the command signing key; the
+        # control buttons still gate themselves on it in the button platform.
+        platforms.append(Platform.BUTTON)
+        if getattr(entry, "options", {}).get(
+            CONF_ENABLE_LOCATION, DEFAULT_ENABLE_LOCATION
+        ):
+            platforms.append(Platform.DEVICE_TRACKER)
     if is_international(entry) and entry.data.get(CONF_PRIVATE_KEY):
         platforms.extend(
             [
                 Platform.CLIMATE,
                 Platform.LOCK,
                 Platform.COVER,
-                Platform.BUTTON,
                 Platform.NUMBER,
                 Platform.SWITCH,
                 Platform.TIME,
@@ -492,6 +496,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: DeepalConfigEntry) -> b
     unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
 
     if unload_ok and runtime_data is not None:
+        await async_cancel_tlv_probe(entry.entry_id)
         manager = getattr(runtime_data, "model_assets", None)
         if manager is not None:
             await manager.async_shutdown()

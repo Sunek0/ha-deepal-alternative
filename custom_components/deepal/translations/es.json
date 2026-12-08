@@ -65,6 +65,12 @@
     },
     "charge_schedule_delete_failed": {
       "message": "No se pudo borrar el horario de carga: {error}"
+    },
+    "tlv_probe_unavailable": {
+      "message": "La prueba de conexión en tiempo real solo está disponible para vehículos TLV con una sesión de cuenta."
+    },
+    "tlv_probe_running": {
+      "message": "Ya hay una prueba de conexión en tiempo real en curso. Espera a que termine."
     }
   },
   "issues": {
@@ -586,6 +592,9 @@
       },
       "flash_and_honk": {
         "name": "Luces y claxon"
+      },
+      "tlv_probe_mqtt": {
+        "name": "Probar conexión en tiempo real"
       }
     },
     "climate": {
@@ -678,7 +687,17 @@
     "diagnostics_status_no_file": "Todavía no hay archivo de diagnóstico.",
     "diagnostics_status_download": "Descargar archivo de diagnóstico",
     "diagnostics_status_dropped": "**Eventos descartados:** {count}",
-    "diagnostics_status_last_error": "**Último error de captura:** `{error}`"
+    "diagnostics_status_last_error": "**Último error de captura:** `{error}`",
+    "tlv_probe_start_title": "Prueba de conexión en tiempo real",
+    "tlv_probe_start_message": "Prueba iniciada. Dura unos 2 minutos. Mantén el coche despierto y la app abierta. Es una prueba de solo lectura: no cambia nada del coche.",
+    "tlv_probe_finish_title": "Prueba completada",
+    "tlv_probe_result_no_mqtt_config": "El servidor no ofrece conexión en tiempo real para este S07. La integración seguirá usando los datos REST. No hace falta hacer nada más.",
+    "tlv_probe_result_broker_no_data": "El servidor ofrece conexión y la prueba se conectó, pero no llegaron datos en {seconds} segundos. Puede que el coche estuviera dormido. Repite la prueba con el coche despierto.",
+    "tlv_probe_result_broker_data": "El servidor ofrece conexión y llegaron {count} mensajes de datos. Ya tenemos la vía; falta analizar el formato. Descarga el informe y envíamelo.",
+    "tlv_probe_result_error": "La prueba no pudo completarse. Descarga el informe y envíamelo; no cambies nada.",
+    "tlv_probe_download": "Descargar informe",
+    "tlv_probe_report_missing": "La prueba terminó pero no se pudo guardar el informe: {error}",
+    "tlv_probe_result_live_session": "Ya hay una conexión MQTT activa para esta cuenta. Desactiva la sesión MQTT permanente en las opciones y repite la prueba."
   },
   "services": {
     "set_charge_schedule": {

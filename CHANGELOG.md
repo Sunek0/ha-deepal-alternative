@@ -4,6 +4,27 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.9.2-b2 - 2026-12-08
+
+### Added
+
+- **S07 real-time connection test (diagnostic).** A Spanish-market S07 reports
+  `protocolType: TLV`, a third protocol next to the S05 `MQTT` and the E07 `SDA-MQTT`. The
+  integration now shows a read-only diagnostic button on TLV vehicles that bootstraps the CA
+  broker, listens for two minutes and reports whether the broker exists and whether telemetry
+  arrives. It never requests a condition, wakes the car, sends a command or refreshes the account
+  session.
+- **Shareable probe report.** The button writes a redacted JSONL report with a plain-language
+  result and a technical appendix, and links it through a signed download. Credentials, VIN,
+  `carId`, DID, plate and location are removed.
+
+### Notes
+
+- This beta is a go/no-go probe, not S07 MQTT support. If the probe finds a broker with TLV
+  telemetry, the next change is the TLV schema and decoder. If it finds no broker, the S07 stays
+  on the REST condition.
+- The probe is serialized with the other MQTT sessions and is cancelled when the entry unloads.
+
 ## 1.9.2-b1 - 2026-11-29
 
 ### Added

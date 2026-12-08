@@ -391,12 +391,24 @@ def parse_connack(first: int, body: bytes) -> tuple[Optional[int], Optional[int]
     return int(info.session_present), info.reason_code
 
 
-def parse_publish(first: int, body: bytes) -> tuple[str, dict[str, Any], Optional[int]]:
-    """Parse an MQTT 5.0 PUBLISH body into ``(topic, payload, packet_id)``.
+@dataclass(frozen=True)
+class RawPublish:
+    """One MQTT 5.0 PUBLISH packet with its payload left as bytes."""
 
-    Malformed packets (truncated fields, non-JSON payloads and JSON payloads
-    that are not objects) raise ``ValueError`` so MQTT readers can skip them
-    without leaking ``struct`` or JSON decoder errors to their callers.
+    topic: str
+    payload: bytes
+    packet_id: Optional[int]
+    qos: int
+    retain: bool
+
+
+def parse_publish_raw(first: int, body: bytes) -> RawPublish:
+    """Parse an MQTT 5.0 PUBLISH body without decoding its payload.
+
+    Malformed packets (truncated topic, packet identifier or properties) raise
+    ``ValueError`` so MQTT readers can skip them. The payload is returned as
+    bytes, which lets the TLV probe inspect binary reports the S05 JSON parser
+    cannot handle.
     """
     pos = 0
     if len(body) < 2:
@@ -407,8 +419,9 @@ def parse_publish(first: int, body: bytes) -> tuple[str, dict[str, Any], Optiona
         raise ValueError("Truncated MQTT PUBLISH topic.")
     topic = body[pos : pos + topic_len].decode(errors="replace")
     pos += topic_len
+    qos = (first >> 1) & 0x03
     packet_id: Optional[int] = None
-    if (first >> 1) & 0x03:
+    if qos:
         if len(body) < pos + 2:
             raise ValueError("Truncated MQTT PUBLISH packet identifier.")
         packet_id = struct.unpack("!H", body[pos : pos + 2])[0]
@@ -417,10 +430,27 @@ def parse_publish(first: int, body: bytes) -> tuple[str, dict[str, Any], Optiona
     if len(body) < pos + properties_length:
         raise ValueError("Truncated MQTT PUBLISH properties.")
     pos += properties_length
-    payload = json.loads(body[pos:].decode())
+    return RawPublish(
+        topic=topic,
+        payload=body[pos:],
+        packet_id=packet_id,
+        qos=qos,
+        retain=bool(first & 0x01),
+    )
+
+
+def parse_publish(first: int, body: bytes) -> tuple[str, dict[str, Any], Optional[int]]:
+    """Parse an MQTT 5.0 PUBLISH body into ``(topic, payload, packet_id)``.
+
+    Malformed packets (truncated fields, non-JSON payloads and JSON payloads
+    that are not objects) raise ``ValueError`` so MQTT readers can skip them
+    without leaking ``struct`` or JSON decoder errors to their callers.
+    """
+    raw = parse_publish_raw(first, body)
+    payload = json.loads(raw.payload.decode())
     if not isinstance(payload, dict):
         raise ValueError("MQTT PUBLISH payload is not a JSON object.")
-    return topic, payload, packet_id
+    return raw.topic, payload, raw.packet_id
 
 
 def topic_device_id(topic: Optional[str]) -> Optional[str]:
