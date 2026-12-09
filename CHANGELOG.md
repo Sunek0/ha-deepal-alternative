@@ -4,6 +4,18 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.9.2-b3 - 2026-12-09
+
+### Fixed
+
+- **A rejected account token is no longer read as "no broker".** The real-time connection test
+  treated every `getConnConf` failure as "the server does not offer a connection", so a CA gateway
+  token rejection (`APIGW_-1_7_01_004`, `APIGW_1_7_02_001`) produced the opposite conclusion: the
+  probe never got to ask. It now reports `ca_token_rejected`, explains that the result says nothing
+  about the car and asks to reload the integration (or sign in again) before repeating the test.
+  Both shapes are covered: the gateway code as an error attribute and the code only inside the
+  message when the session-token classifier rebuilt the error.
+
 ## 1.9.2-b2 - 2026-12-08
 
 ### Added

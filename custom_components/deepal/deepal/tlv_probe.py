@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, Optional
 
-from .exceptions import DeepalError
+from .exceptions import CA_TOKEN_ERROR_CODES, DeepalError
 from .mqtt import (
     MQTT_CONNACK_REASONS,
     build_puback_packet,
@@ -314,10 +314,27 @@ def _safe_error(error: BaseException) -> dict[str, Any]:
     return result
 
 
+def _is_ca_token_rejection(error: BaseException) -> bool:
+    """Return whether the gateway rejected the account token.
+
+    The CA gateway answers ``APIGW_-1_7_01_004``/``APIGW_1_7_02_001`` before it
+    builds a connection configuration, so such a rejection says nothing about
+    the car. The code travels as an attribute or, when the session-token
+    classifier rebuilt the error without it, only inside the message.
+    """
+    code = getattr(error, "code", None)
+    if code is not None and str(code) in CA_TOKEN_ERROR_CODES:
+        return True
+    text = str(error)
+    return any(marker in text for marker in CA_TOKEN_ERROR_CODES)
+
+
 def _result_for(report: dict[str, Any]) -> str:
     """Return the classified probe result."""
     if report.get("fatal"):
         return "error"
+    if report.get("token_rejected"):
+        return "ca_token_rejected"
     if report.get("config_error"):
         return "no_mqtt_config"
     if not report.get("connected"):
@@ -379,7 +396,10 @@ async def probe_mqtt_vehicle(
         try:
             config = await client.get_mqtt_config(vehicle_id)
         except DeepalError as err:
-            report["config_error"] = True
+            if _is_ca_token_rejection(err):
+                report["token_rejected"] = True
+            else:
+                report["config_error"] = True
             report["errors"].append({"stage": "getConnConf", **_safe_error(err)})
             report["result"] = _result_for(report)
             return report

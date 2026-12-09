@@ -692,6 +692,7 @@
     "tlv_probe_start_message": "Test gestartet. Er dauert etwa 2 Minuten. Halte das Fahrzeug wach und die App geöffnet. Der Test ist schreibgeschützt: Er ändert nichts am Fahrzeug.",
     "tlv_probe_finish_title": "Test abgeschlossen",
     "tlv_probe_result_no_mqtt_config": "Der Server bietet für diesen S07 keine Echtzeitverbindung an. Die Integration verwendet weiterhin die REST-Daten. Es ist nichts weiter zu tun.",
+    "tlv_probe_result_ca_token_rejected": "Der Server hat das Token des Kontos abgelehnt, bevor er sagen konnte, ob eine Echtzeitverbindung existiert; dieses Ergebnis sagt also nichts über das Fahrzeug aus. Lade die Integration neu (oder melde dich erneut an), damit die Sitzung erneuert wird, und wiederhole den Test.",
     "tlv_probe_result_broker_no_data": "Der Server bietet eine Verbindung an und der Test hat sich verbunden, aber in {seconds} Sekunden sind keine Daten angekommen. Das Fahrzeug war möglicherweise im Ruhezustand. Wiederhole den Test mit wachem Fahrzeug.",
     "tlv_probe_result_broker_data": "Der Server bietet eine Verbindung an und es sind {count} Datennachrichten angekommen. Wir haben den Weg; das Format muss noch analysiert werden. Lade den Bericht herunter und sende ihn.",
     "tlv_probe_result_error": "Der Test konnte nicht abgeschlossen werden. Lade den Bericht herunter und sende ihn; ändere nichts.",

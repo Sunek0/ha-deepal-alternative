@@ -109,6 +109,39 @@ async def test_probe_reports_no_configuration() -> None:
     assert report["config"]["mqtt_connection_infos"] is False
 
 
+@pytest.mark.parametrize(
+    ("code", "msg"),
+    [
+        ("APIGW_-1_7_01_004", "invalided token"),
+        ("APIGW_1_7_02_001", "X-Tsp-User-Token is empty"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_probe_reports_a_rejected_ca_token(code: str, msg: str) -> None:
+    """A token rejection is not evidence that the car has no broker."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/getConnConf"):
+            return httpx.Response(
+                200, json={"success": False, "code": code, "msg": msg}
+            )
+        return httpx.Response(
+            200, json={"success": True, "code": "000000", "data": {}}
+        )
+
+    client = _client(handler)
+    client.access_token = "test-access-token"
+    client.user_id = "test-user-1"
+
+    report = await probe_mqtt_vehicle(client, "car-1", seconds=0.1)
+    await client.close()
+
+    assert report["result"] == "ca_token_rejected"
+    assert "config_error" not in report
+    assert report["errors"][0]["stage"] == "getConnConf"
+    assert code in report["errors"][0]["error"]
+
+
 @pytest.mark.asyncio
 async def test_probe_reports_broker_without_telemetry(monkeypatch) -> None:
     broker = _FakeMqttBroker({})

@@ -692,6 +692,7 @@
     "tlv_probe_start_message": "Test avviato. Dura circa 2 minuti. Mantieni il veicolo sveglio e l'app aperta. Il test è di sola lettura: non modifica nulla del veicolo.",
     "tlv_probe_finish_title": "Test completato",
     "tlv_probe_result_no_mqtt_config": "Il server non offre una connessione in tempo reale per questo S07. L'integrazione continuerà a usare i dati REST. Non serve altro.",
+    "tlv_probe_result_ca_token_rejected": "Il server ha rifiutato il token dell'account prima di poter dire se esiste una connessione in tempo reale, quindi questo risultato non dice nulla sul veicolo. Ricarica l'integrazione (o accedi di nuovo) per rinnovare la sessione, poi ripeti il test.",
     "tlv_probe_result_broker_no_data": "Il server offre una connessione e il test si è connesso, ma non sono arrivati dati in {seconds} secondi. Il veicolo potrebbe essere stato in standby. Ripeti il test con il veicolo sveglio.",
     "tlv_probe_result_broker_data": "Il server offre una connessione e sono arrivati {count} messaggi dati. Abbiamo la via; resta da analizzare il formato. Scarica il rapporto e invialo.",
     "tlv_probe_result_error": "Il test non è potuto essere completato. Scarica il rapporto e invialo; non cambiare nulla.",

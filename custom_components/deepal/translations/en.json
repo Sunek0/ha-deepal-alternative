@@ -692,6 +692,7 @@
     "tlv_probe_start_message": "Test started. It lasts about 2 minutes. Keep the vehicle awake and the app open. The test is read-only: it does not change anything in the car.",
     "tlv_probe_finish_title": "Test complete",
     "tlv_probe_result_no_mqtt_config": "The server does not offer a real-time connection for this S07. The integration will keep using the REST data. Nothing else is needed.",
+    "tlv_probe_result_ca_token_rejected": "The server rejected the account token before it could say whether a real-time connection exists, so this result says nothing about the car. Reload the integration (or sign in again) so the session is refreshed, then repeat the test.",
     "tlv_probe_result_broker_no_data": "The server offers a connection and the test connected, but no data arrived in {seconds} seconds. The vehicle may have been asleep. Repeat the test with the vehicle awake.",
     "tlv_probe_result_broker_data": "The server offers a connection and {count} data messages arrived. We now have the path; the format still needs analysis. Download the report and send it.",
     "tlv_probe_result_error": "The test could not be completed. Download the report and send it; do not change anything.",
