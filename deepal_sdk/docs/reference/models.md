@@ -126,7 +126,7 @@ Full telemetry snapshot shared by the REST and MQTT paths.
 | `remaining_range_km` | `int?` | `None` | Estimated range (km) |
 | `charging_status` | `str?` | `None` | Raw charging/discharging state |
 | `charger_connected` | `bool` | `False` | Charging cable plugged in |
-| `dc_gun_connected` | `bool` | `False` | DC charging gun connected |
+| `dc_gun_connected` | `bool?` | `False` | DC charging gun connected; `None` means unknown (for example an S07 AC session without a confirmed DC state) |
 | `charge_current_a` | `float?` | `None` | Charging current (A) |
 | `ac_charge_current_a` | `float?` | `None` | AC charging current (A) |
 | `dc_charge_current_a` | `float?` | `None` | DC charging current (A) |
@@ -194,7 +194,7 @@ four positions `front_left`, `front_right`, `rear_left`, `rear_right`.
 ### `LampsCondition`
 
 `high_beam`, `low_beam`, `position_lamp`, `front_fog`, `rear_fog`, `left_turn`, `right_turn` (all
-`bool`, default `False`).
+`bool?`, default `False`; `None` means unknown, for example the S07 no-reading value `3`).
 
 ## 4. Commands
 

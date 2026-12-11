@@ -593,7 +593,9 @@ class DeepalChargeModeSensor(DeepalBaseSensor):
         if state in (CHARGE_STATE_NOT_CHARGING, CHARGE_STATE_CHARGE_STOPPED):
             if cond.battery.ac_gun_connected:
                 return "ac"
-            if cond.battery.dc_gun_connected:
+            # ``None`` means the SDK could not confirm a DC gun (for example an
+            # S07 AC session with ambiguous REST DC fields), so it is not DC.
+            if cond.battery.dc_gun_connected is True:
                 return "dc"
         return None
 

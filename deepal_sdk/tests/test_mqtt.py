@@ -35,10 +35,12 @@ from deepal.mqtt import (
     device_id_candidates,
     is_phev_model,
     is_s05_model,
+    is_s07_model,
     login_request_payload,
     logout_request_payload,
     mqtt_remaining_length,
     normalize_s05_params,
+    normalize_s07_params,
     normalize_sda_params,
     parse_connack,
     parse_connack_info,
@@ -394,9 +396,44 @@ def test_resolve_mqtt_topics_from_topic_infos():
     assert resolved.login_did == "login-did"
     assert resolved.device_did == "device-did"
     assert resolved.did == "device-did"
+    assert resolved.dids == ("login-did", "device-did")
     assert "$vdp/device-did/properties/get/res" in resolved.subscriptions
     assert all("/commands/" not in topic for topic in resolved.subscriptions)
     assert all("/set/" not in topic for topic in resolved.subscriptions)
+
+
+def test_resolve_mqtt_topics_collects_every_configured_device_id():
+    config = {
+        "mqttConnectionInfos": [
+            {
+                "topicInfos": [
+                    {
+                        "msgType": "loginout",
+                        "pubTopics": ["$vdp/login-did/client/loginout"],
+                        "subTopics": ["$vdp/login-did/server/loginout"],
+                    },
+                    {
+                        "msgType": "properties",
+                        "pubTopics": ["$vdp/device-did/properties/get/req"],
+                        "subTopics": [
+                            "$vdp/device-did/properties/get/res",
+                            "$vdp/third-did/properties/report",
+                        ],
+                    },
+                    {
+                        "msgType": "event",
+                        "subTopics": ["$vdp/third-did/third-did/server/event"],
+                    },
+                ],
+            }
+        ]
+    }
+
+    resolved = resolve_mqtt_topics(config)
+
+    assert resolved.dids == ("login-did", "device-did", "third-did")
+    assert "$vdp/third-did/properties/report" in resolved.subscriptions
+    assert "$vdp/third-did/third-did/server/event" in resolved.subscriptions
 
 
 def test_resolve_mqtt_topics_does_not_subscribe_to_publish_topics():
@@ -960,6 +997,120 @@ def test_normalize_s05_params_maps_telemetry():
     assert condition["lamp"]["positionLamp"] == 1
     assert condition["lamp"]["rightTurn"] == 1
     assert condition["lamp"]["lowBeam"] == 0
+
+
+def test_normalize_s07_params_maps_the_confirmed_snapshot():
+    params = {
+        "soc": 48,
+        "socDsp": 48,
+        "remainedPowerMile": 350,
+        "totalOdometer": 12000,
+        "vehicleSpeed": 72,
+        "chargeSoc": 90,
+        "obcChrgInpAcI": 6.2,
+        "carStatus": 2,
+        "connectStatus": 1,
+        "frontReqWindLevel": 3,
+        "vehicleTemperature": 22,
+        "environmentalTemp": 155,
+        "innerHumidity": 12,
+        "totalCurrent": 8.5,
+        "totalVoltage": 395,
+        "chargeStatus": 3,
+        "batteryChargeStatus": 3,
+        "dcStatus": 3,
+        "acChargeGunConnectionState": 1,
+        "dcDhargeGunConnectionState": 0,
+        "remainChargeTime": 8191,
+        "insidePm25": 1023,
+        "driverDoor": 1,
+        "passengerDoor": 0,
+        "leftRearDoor": 0,
+        "rightRearDoor": 1,
+        "trunk": 3,
+        "driverDoorLock": 3,
+        "passengerDoorLock": 3,
+        "highBeam": 3,
+        "lowBeam": 0,
+        "positionLamp": 1,
+        "frontFoglamp": 3,
+        "rearFoglamp": 3,
+        "turnLndicatorLeft": 3,
+        "turnLndicatorRight": 3,
+        "lfTyrePressure": 240,
+        "rfTyrePressure": 239,
+        "driverSeatHeatStatus": 6,
+        "driverSeatAirStatus": 6,
+    }
+
+    normalized = normalize_s07_params(params)
+
+    assert normalized["vehicleStatus"]["soc"] == 48
+    assert normalized["vehicleStatus"]["drvMileage"] == 350
+    assert normalized["vehicleStatus"]["totalMileage"] == 12000
+    assert normalized["vehicleStatus"]["speed"] == 72
+    assert normalized["vehicleStatus"]["status"] == 2
+    assert normalized["vehicleStatus"]["connectStatus"] == 1
+    assert normalized["hvac"]["insideTemp"] is None
+    assert normalized["hvac"]["outsideTemp"] is None
+    assert normalized["hvac"]["insideHumidity"] is None
+    assert normalized["hvac"]["insidePm25"] is None
+    assert normalized["hvac"]["fanLevel"] == 3
+    assert normalized["charge"]["maxSocPercent"] == 90
+    assert normalized["charge"]["acChargeCurrent"] == 6.2
+    assert normalized["charge"]["chargeStatus"] is None
+    assert normalized["charge"]["chargeConStatus"] is True
+    assert normalized["charge"]["acChargeGunConnectStatus"] is True
+    assert normalized["charge"]["dcChargeGunConnectStatus"] is False
+    assert normalized["charge"]["remainChargeTime"] is None
+    assert normalized["door"]["doors"] == [1, 0, 0, 1]
+    assert normalized["door"]["trunk"] is None
+    assert normalized["door"]["driverLock"] is None
+    assert normalized["door"]["passengerLock"] is None
+    # The raw lamp 3 is kept here; ``parse_condition`` maps it to unknown.
+    assert normalized["lamp"]["highBeam"] == 3
+    assert normalized["lamp"]["positionLamp"] == 1
+    assert normalized["tire"]["leftFront"]["pressure"] == 240
+    # The shared S05 mapping turns the seat sleep sentinel 6 into off (0).
+    assert normalized["seat"]["leftFront"]["heatStatus"] == 0
+    assert normalized["seat"]["leftFront"]["ventStatus"] == 0
+    # The unverified values stay raw, never mapped.
+    assert params["environmentalTemp"] == 155
+    assert params["innerHumidity"] == 12
+    assert params["totalCurrent"] == 8.5
+    assert params["totalVoltage"] == 395
+    assert "environmentalTemp" not in normalized
+    assert "innerHumidity" not in normalized
+
+
+def test_normalize_s07_params_drops_an_implausible_speed():
+    assert normalize_s07_params({"vehicleSpeed": 301})["vehicleStatus"]["speed"] is None
+    assert normalize_s07_params({"vehicleSpeed": -1})["vehicleStatus"]["speed"] is None
+    assert normalize_s07_params({"vehicleSpeed": 0})["vehicleStatus"]["speed"] == 0
+
+
+def test_normalize_s07_params_partial_delta_only_maps_reported_fields():
+    normalized = normalize_s07_params({"socDsp": 55, "chargeSoc": 80})
+
+    assert normalized["vehicleStatus"]["soc"] == 55
+    assert normalized["charge"]["maxSocPercent"] == 80
+    assert normalized["charge"]["acChargeCurrent"] is None
+    assert normalized["door"]["trunk"] is None
+    assert normalized["hvac"]["fanLevel"] is None
+
+
+def test_normalize_s07_params_maps_the_pm25_alias():
+    assert normalize_s07_params({"pm25": 42})["hvac"]["insidePm25"] == 42
+    assert normalize_s07_params({"pm25": 1023})["hvac"]["insidePm25"] is None
+
+
+def test_normalize_s07_params_clears_the_unverified_active_current():
+    normalized = normalize_s07_params(
+        {"BattACChrgInCurr": 16.2, "obcChrgInpAcI": 6.2}
+    )
+
+    assert normalized["charge"]["chargeCurrent"] is None
+    assert normalized["charge"]["acChargeCurrent"] == 6.2
 
 
 def test_normalize_s05_params_picks_the_dc_current_while_dc_charging():
@@ -1933,7 +2084,21 @@ def test_is_s05_model_recognizes_the_s05_model_and_series_codes():
     assert is_s05_model("C857-EU") is True
     assert is_s05_model("S05") is True
     assert is_s05_model("SC6501ABABEV") is False
+    assert is_s05_model("SC6471EAHBEV") is False
     assert is_s05_model(None) is False
+
+
+def test_is_s07_model_recognizes_the_s07_model_and_series_codes():
+    assert is_s07_model("S07") is True
+    assert is_s07_model("C673") is True
+    assert is_s07_model("C673-ASE") is True
+    assert is_s07_model("c673") is True
+    assert is_s07_model("SC6471EAHBEV") is True
+    assert is_s07_model("SC6464AAKBEV") is False
+    assert is_s07_model("C857-EU") is False
+    assert is_s07_model("SC6501ABABEV") is False
+    assert is_s07_model("CD701-G2") is False
+    assert is_s07_model(None) is False
 
 
 def test_normalize_s05_params_ignores_the_stale_ac_field_for_every_model():

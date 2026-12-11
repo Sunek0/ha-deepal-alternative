@@ -113,6 +113,7 @@ from .mqtt import (
     _as_float,
     _as_int,
     CHARGE_TIME_SENTINEL,
+    DC_GUN_STATES,
     MAX_CHARGE_CURRENT_A,
     MAX_PHEV_CHARGE_CURRENT_A,
     MQTT_AUTH_REJECTION_CODES,
@@ -143,11 +144,14 @@ from .mqtt import (
     condition_request_services,
     config_mqtt_identity,
     device_id_candidates,
+    is_condition_service_code,
     is_phev_model,
     is_s05_model,
+    is_s07_model,
     login_request_payload,
     logout_request_payload,
     new_request_id,
+    normalize_condition_params,
     normalize_s05_params,
     normalize_sda_params,
     parse_connack_info,
@@ -173,7 +177,7 @@ from .mqtt import (
 logger = logging.getLogger("deepal_sdk")
 
 if TYPE_CHECKING:
-    from .intl_mqtt import DeepalIntlMqttSession
+    from deepal.intl_mqtt import DeepalIntlMqttSession
 
 # Charge keys the debug discovery log prints on every S05 report so a session
 # can be diagnosed from a log without downloading the diagnostics.
@@ -389,6 +393,23 @@ def _flag_active(value: Any) -> bool:
     """
     number = _as_int(value)
     return number is not None and number != 0
+
+
+def _opening_degrees(value: Any) -> Optional[tuple[int, int, int, int]]:
+    """Return four window opening degrees, or ``None`` when the list is malformed.
+
+    The REST ``window.openDegree`` list uses the same order as
+    ``window.windows``: front-left, front-right, rear-left, rear-right. A list
+    that is not exactly four parseable integers is unusable as a whole, so the
+    caller leaves every window opening unknown instead of mixing sources.
+    """
+    if not isinstance(value, list) or len(value) != 4:
+        return None
+    parsed = [_as_int(item) for item in value]
+    if any(item is None for item in parsed):
+        return None
+    front_left, front_right, rear_left, rear_right = parsed
+    return front_left, front_right, rear_left, rear_right
 
 
 def _absolute_humidity(value: Any) -> Optional[float]:
@@ -1837,6 +1858,7 @@ class DeepalIntlClient:
     ) -> VehicleCondition:
         """Map a raw condition payload into the shared vehicle model."""
         s05 = is_s05_model(model_code)
+        s07 = is_s07_model(model_code)
         max_charge_current = (
             MAX_PHEV_CHARGE_CURRENT_A
             if s05 and is_phev_model(model_code)
@@ -1852,7 +1874,10 @@ class DeepalIntlClient:
         window = raw.get("window") or {}
         lamp = raw.get("lamp") or {}
         warnings = raw.get("warningLights") or {}
-        window_openings = raw.get("windowOpenings") or {}
+        window_openings = raw.get("windowOpenings")
+        has_window_openings = isinstance(window_openings, dict)
+        if not has_window_openings:
+            window_openings = {}
         plans = charge.get("chargePlanList")
         if not isinstance(plans, list):
             plans = []
@@ -1897,6 +1922,19 @@ class DeepalIntlClient:
                 return None
             return level
 
+        def _lamp(value: Any) -> Optional[bool]:
+            """Return a lamp flag; the S07 ``3`` is a no-reading value, not on."""
+            if s07 and _as_int(value) == 3:
+                return None
+            return _flag_active(value)
+
+        def _pm25(value: Any) -> Optional[float]:
+            """Return the cabin PM2.5, or None for the S07 10-bit no-reading value."""
+            reading = _as_float(value)
+            if s07 and reading is not None and reading > 1000:
+                return None
+            return reading
+
         charge_status = charge.get("chargeStatus")
         parsed_status = _as_int(charge_status)
         con_status = charge.get("chargeConStatus")
@@ -1940,12 +1978,41 @@ class DeepalIntlClient:
         if remaining_charge_time == CHARGE_TIME_SENTINEL:
             remaining_charge_time = None
 
+        # The S07 REST payload reports dcChargeGunConnectStatus=1 and a
+        # dcChargeCurrent that can be the battery current while the car charges
+        # on AC (b3 capture: chargeStatus=1, acChargeCurrent=0,
+        # dcChargeCurrent=5.1). The REST chargeStatus reuses the documented S05
+        # enum (2 = DC connected, 4 = DC charging) but the S07 enum is not
+        # verified, so ``DC_GUN_STATES`` is used provisionally as the only
+        # positive DC evidence. The S07 normalizer does emit a verified bool
+        # from the 0/1 MQTT gun field, so that bool is trusted directly.
+        # Every other REST state keeps the DC-specific fields unknown and the
+        # raw values remain in raw_data; other models keep their mapping.
+        dc_gun_value = charge.get("dcChargeGunConnectStatus")
+        dc_confirmed = (
+            not s07
+            or isinstance(dc_gun_value, bool)
+            or parsed_status in DC_GUN_STATES
+        )
+        dc_gun_connected = (
+            _gun_connected(dc_gun_value) if dc_confirmed else None
+        )
+        dc_charge_current = (
+            clean_charge_current_magnitude(
+                charge.get("dcChargeCurrent"),
+                "charge.dcChargeCurrent",
+                max_current=max_charge_current,
+            )
+            if dc_confirmed
+            else None
+        )
+
         battery = BatteryCondition(
             soc_percentage=_percent(status.get("soc")),
             remaining_range_km=_as_int(status.get("drvMileage")),
             charging_status=str(charge_status) if charge_status is not None else None,
             charger_connected=charger_connected,
-            dc_gun_connected=_gun_connected(charge.get("dcChargeGunConnectStatus")),
+            dc_gun_connected=dc_gun_connected,
             ac_gun_connected=_gun_connected_optional(
                 charge.get("acChargeGunConnectStatus")
             ),
@@ -1959,11 +2026,7 @@ class DeepalIntlClient:
                 "charge.acChargeCurrent",
                 max_current=max_charge_current,
             ),
-            dc_charge_current_a=clean_charge_current_magnitude(
-                charge.get("dcChargeCurrent"),
-                "charge.dcChargeCurrent",
-                max_current=max_charge_current,
-            ),
+            dc_charge_current_a=dc_charge_current,
             remaining_charge_time_min=remaining_charge_time,
             charge_limit_percent=_percent(charge.get("maxSocPercent")),
             charge_schedule_enabled=(
@@ -2036,6 +2099,29 @@ class DeepalIntlClient:
             rear_right_open=window_open(3),
         )
 
+        # An S07 REST snapshot carries the opening degrees in
+        # ``window.openDegree`` while the normalized ``windowOpenings`` block is
+        # normally absent. The normalized block wins whenever it is present.
+        opening_degrees = (
+            _opening_degrees(window.get("openDegree")) if s07 else None
+        )
+        if has_window_openings:
+            window_openings_condition = WindowOpeningsCondition(
+                front_left=_as_int(window_openings.get("frontLeft")),
+                front_right=_as_int(window_openings.get("frontRight")),
+                rear_left=_as_int(window_openings.get("rearLeft")),
+                rear_right=_as_int(window_openings.get("rearRight")),
+            )
+        elif opening_degrees is not None:
+            window_openings_condition = WindowOpeningsCondition(
+                front_left=opening_degrees[0],
+                front_right=opening_degrees[1],
+                rear_left=opening_degrees[2],
+                rear_right=opening_degrees[3],
+            )
+        else:
+            window_openings_condition = WindowOpeningsCondition()
+
         def seat_status(position: str) -> SeatStatus:
             data = seat.get(position) or {}
             heating = data.get("heatStatus")
@@ -2075,7 +2161,13 @@ class DeepalIntlClient:
         defrost = _as_int(hvac.get("defrostStatus"))
         ac_status = hvac.get("acStatus")
         inside_temperature_c = _tenths(hvac.get("insideTemp"))
-        absolute_humidity = _absolute_humidity(hvac.get("insideHumidity"))
+        # The S07 insideHumidity scale is unverified (percent, tenths of g/m³
+        # and g/m³ are all possible: 12.0 at 18 °C derived ~7.8 %RH while the
+        # owner's app showed ~29 %), so the derived values stay unknown and the
+        # raw value remains in raw_data. Other models keep the mapping.
+        absolute_humidity = (
+            None if s07 else _absolute_humidity(hvac.get("insideHumidity"))
+        )
 
         climate = ClimateCondition(
             power_on=(
@@ -2088,7 +2180,7 @@ class DeepalIntlClient:
             relative_humidity=relative_humidity_from_absolute(
                 absolute_humidity, inside_temperature_c
             ),
-            inside_pm25=_as_float(hvac.get("insidePm25")),
+            inside_pm25=_pm25(hvac.get("insidePm25")),
             air_quality_level=_as_int(hvac.get("insideAirQualityLevel")),
             defrost_on=None if defrost is None else defrost != 0,
             fan_level=_as_int(hvac.get("fanLevel")),
@@ -2099,13 +2191,13 @@ class DeepalIntlClient:
         )
 
         lamps = LampsCondition(
-            high_beam=_flag_active(lamp.get("highBeam")),
-            low_beam=_flag_active(lamp.get("lowBeam")),
-            position_lamp=_flag_active(lamp.get("positionLamp")),
-            front_fog=_flag_active(lamp.get("frontFoglamp")),
-            rear_fog=_flag_active(lamp.get("rearFoglamp")),
-            left_turn=_flag_active(lamp.get("leftTurn")),
-            right_turn=_flag_active(lamp.get("rightTurn")),
+            high_beam=_lamp(lamp.get("highBeam")),
+            low_beam=_lamp(lamp.get("lowBeam")),
+            position_lamp=_lamp(lamp.get("positionLamp")),
+            front_fog=_lamp(lamp.get("frontFoglamp")),
+            rear_fog=_lamp(lamp.get("rearFoglamp")),
+            left_turn=_lamp(lamp.get("leftTurn")),
+            right_turn=_lamp(lamp.get("rightTurn")),
         )
 
         last_updated = _to_millis(
@@ -2183,27 +2275,56 @@ class DeepalIntlClient:
             warnings=warnings_condition,
             key_battery_low=_as_bool(raw.get("keyBatteryLow")),
             air_recirculation=_as_bool(raw.get("airRecirculation")),
-            window_openings=WindowOpeningsCondition(
-                front_left=_as_int(window_openings.get("frontLeft")),
-                front_right=_as_int(window_openings.get("frontRight")),
-                rear_left=_as_int(window_openings.get("rearLeft")),
-                rear_right=_as_int(window_openings.get("rearRight")),
-            ),
+            window_openings=window_openings_condition,
             last_updated_timestamp=last_updated // 1000 if last_updated is not None else None,
             raw_data=raw,
         )
 
-    MQTT_PROTOCOL_TYPES = frozenset({"MQTT", "SDA-MQTT"})
+    MQTT_PROTOCOL_TYPES = frozenset({"MQTT", "SDA-MQTT", "TLV"})
+    #: Protocols whose condition is requested over the S05 MQTT exchange.
+    #: ``TLV`` uses the live push for telemetry but keeps the REST condition.
+    MQTT_CONDITION_PROTOCOL_TYPES = frozenset({"MQTT", "SDA-MQTT"})
+    #: Protocols the supervised live session bootstraps. ``SDA-MQTT`` uses the
+    #: separate SDA condition path and is excluded.
+    MQTT_LIVE_PUSH_PROTOCOL_TYPES = frozenset({"MQTT", "TLV"})
 
     @staticmethod
     def is_mqtt_vehicle(vehicle: Vehicle) -> bool:
         """Return whether the vehicle reports telemetry over MQTT.
 
-        Both the legacy ``MQTT`` protocol (for example the S05) and the SDA
-        ``SDA-MQTT`` protocol (for example the E07) use the CA broker; only the
-        condition service differs.
+        Both the legacy ``MQTT`` protocol (for example the S05), the SDA
+        ``SDA-MQTT`` protocol (for example the E07) and ``TLV`` (the S07 live
+        push) use the CA broker. ``TLV`` is a live-push vehicle only: it keeps
+        the REST condition and never sends an S05 condition request.
         """
         return (vehicle.protocol_type or "").upper() in DeepalIntlClient.MQTT_PROTOCOL_TYPES
+
+    @staticmethod
+    def has_live_push(vehicle: Vehicle) -> bool:
+        """Return whether the live session receives unsolicited MQTT reports.
+
+        The supervised live session covers ``MQTT`` (S05) and ``TLV`` (S07).
+        ``SDA-MQTT`` is excluded because it uses the separate SDA condition
+        path, so it is not a live-push vehicle here.
+        """
+        return (
+            (vehicle.protocol_type or "").upper()
+            in DeepalIntlClient.MQTT_LIVE_PUSH_PROTOCOL_TYPES
+        )
+
+    @staticmethod
+    def uses_mqtt_condition(vehicle: Vehicle) -> bool:
+        """Return whether the vehicle's condition is requested over MQTT.
+
+        Only the S05 ``MQTT`` and SDA ``SDA-MQTT`` protocols use the condition
+        exchange. A ``TLV`` vehicle (S07) keeps the REST condition, so the
+        coordinator must not call ``s05_mqtt_condition`` or publish a wake for
+        it even though it is included in the live push session.
+        """
+        return (
+            (vehicle.protocol_type or "").upper()
+            in DeepalIntlClient.MQTT_CONDITION_PROTOCOL_TYPES
+        )
 
     @staticmethod
     def is_sda_mqtt_vehicle(vehicle: Vehicle) -> bool:
@@ -2465,9 +2586,10 @@ class DeepalIntlClient:
         and ``await session.stop()`` before closing the client. The client
         stores the last created session and stops it on :meth:`close` as a
         safety net. ``SDA-MQTT`` vehicles are ignored when the session
-        bootstraps; only ``protocolType: MQTT`` vehicles are covered.
+        bootstraps; ``MQTT`` (S05) and ``TLV`` (S07 live push) vehicles are
+        covered. A ``TLV`` vehicle never uses the S05 condition exchange.
         """
-        from .intl_mqtt import DeepalIntlMqttSession
+        from deepal.intl_mqtt import DeepalIntlMqttSession
 
         if kwargs.get("refresh_session") is None:
 
@@ -2600,7 +2722,7 @@ class DeepalIntlClient:
         if not result.params:
             raise DeepalAPIError("S05 MQTT telemetry did not return vehicle condition.")
         condition = self.parse_condition(
-            normalize_s05_params(result.params, model_code=result.model_code),
+            normalize_condition_params(result.params, result.model_code),
             vehicle_id,
             vin=vin,
             model_code=result.model_code,
@@ -3849,8 +3971,9 @@ class DeepalIntlClient:
                 reason="no_timestamp",
             )
             return None
+        normalized = normalize_condition_params(partial, model_code)
         condition = self.parse_condition(
-            normalize_s05_params(partial, model_code=model_code),
+            normalized,
             vehicle_id,
             vin=vin,
             model_code=model_code,
@@ -4182,11 +4305,32 @@ class DeepalIntlClient:
     def _s05_params_from_payload(
         payload: dict[str, Any], secret_key: str
     ) -> dict[str, Any]:
-        """Decrypt the ``rs``/``sers`` fields of one MQTT message into parameters."""
+        """Read the condition parameters of one MQTT message.
+
+        A plain ``sers`` list (``e: 0`` or an unencrypted service list) merges
+        the ``params``/``data`` of the known condition services without
+        attempting AES. A string ``rs``/``sers`` keeps the AES-CBC path.
+        """
+        params: dict[str, Any] = {}
+        for field in ("rs", "sers"):
+            services = payload.get(field)
+            if not isinstance(services, list):
+                continue
+            for item in services:
+                if not isinstance(item, Mapping):
+                    continue
+                if not is_condition_service_code(item.get("service_code")):
+                    continue
+                for key in ("params", "data"):
+                    value = item.get(key)
+                    if isinstance(value, Mapping):
+                        params.update(value)
+        if params:
+            return params
+
         req_id = payload.get("r")
         if not isinstance(req_id, str):
             return {}
-        params: dict[str, Any] = {}
         for field in ("rs", "sers"):
             encrypted = payload.get(field)
             if not isinstance(encrypted, str) or not encrypted:

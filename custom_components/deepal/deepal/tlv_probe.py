@@ -25,6 +25,7 @@ from .exceptions import CA_TOKEN_ERROR_CODES, DeepalError
 from .mqtt import (
     MQTT_CONNACK_REASONS,
     build_puback_packet,
+    is_condition_service_code,
     parse_publish_raw,
     read_packet_with_keepalive,
     resolve_mqtt_topics,
@@ -65,6 +66,14 @@ _VIN = re.compile(rb"[A-HJ-NPR-Z0-9]{17}")
 _IDENTIFIER = re.compile(
     r"(?:[0-9A-Fa-f]{16,}|[0-9]{10,}|[0-9a-fA-F-]{32,36})"
 )
+
+#: Scalar routing/encoding fields of the JSON envelope. They identify the
+#: message format without copying the envelope or the service payload.
+_ENVELOPE_SCALARS = ("e", "z", "mt", "tt", "st", "tf", "v")
+
+#: Bound on a scalar envelope string, so an odd envelope cannot smuggle a long
+#: value into the report.
+_MAX_ENVELOPE_STRING = 80
 
 
 def _first_mapping(value: Any) -> Optional[Mapping[str, Any]]:
@@ -241,6 +250,75 @@ def _config_shape(
     }
 
 
+def _scalar_value(value: Any) -> Any:
+    """Return a JSON-safe scalar, bounded and marked when a string is cut."""
+    if isinstance(value, str):
+        if len(value) > _MAX_ENVELOPE_STRING:
+            return (
+                f"{value[:_MAX_ENVELOPE_STRING]}"
+                f"...[truncated {len(value) - _MAX_ENVELOPE_STRING} chars]"
+            )
+        return value
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    return type(value).__name__
+
+
+def _encoding_summary(decoded: Mapping[str, Any]) -> dict[str, Any]:
+    """Summarize the envelope encoding flags without copying the envelope."""
+    encoding = {
+        key: _scalar_value(decoded[key])
+        for key in _ENVELOPE_SCALARS
+        if key in decoded
+    }
+    services = decoded.get("sers")
+    if isinstance(services, str):
+        encoding["sers_type"] = "string"
+    elif isinstance(services, list):
+        encoding["sers_type"] = "list"
+    elif services is None:
+        encoding["sers_type"] = "none"
+    else:
+        encoding["sers_type"] = type(services).__name__
+    return encoding
+
+
+def _plain_service_params(services: Any) -> dict[str, Any]:
+    """Merge the ``params``/``data`` of the known condition services.
+
+    The plain path runs whenever ``sers`` is a list or ``e`` is ``0``; the
+    AU/ASEAN S07 is one such sender, not the only one. Only a named condition
+    service contributes; an item without a ``service_code`` or with an unknown
+    code merges nothing.
+    """
+    if not isinstance(services, list):
+        return {}
+    params: dict[str, Any] = {}
+    for item in services:
+        if not isinstance(item, Mapping):
+            continue
+        if not is_condition_service_code(item.get("service_code")):
+            continue
+        for field in ("params", "data"):
+            value = item.get(field)
+            if isinstance(value, Mapping):
+                params.update(value)
+    return params
+
+
+def _uses_plain_services(decoded: Mapping[str, Any], services: Any) -> bool:
+    """Return whether the payload uses the plain service-list encoding.
+
+    The gate accepts a list ``sers`` or an integer ``e`` of zero. ``True`` and
+    ``False`` are integers in Python, so the zero check uses ``type(value) is
+    int`` to keep a JSON ``false`` on the encrypted/string path.
+    """
+    if isinstance(services, list):
+        return True
+    value = decoded.get("e")
+    return type(value) is int and value == 0
+
+
 def _payload_summary(
     client: Any,
     raw: Any,
@@ -260,8 +338,6 @@ def _payload_summary(
     }
     if not payload:
         return summary
-    first = payload[:FIRST_BYTES]
-    summary["first_bytes"] = "[redacted]" if _VIN.search(first) else first.hex()
     try:
         decoded = json.loads(payload.decode())
     except (UnicodeDecodeError, ValueError):
@@ -270,6 +346,7 @@ def _payload_summary(
         summary["json"] = True
         summary["keys"] = sorted(str(key) for key in decoded)[:40]
         summary["request_id"] = redact_mqtt_request_id(decoded.get("r"))
+        summary["encoding"] = _encoding_summary(decoded)
         model_code = client._model_code_from_payload(decoded)
         if model_code:
             summary["model_code"] = str(model_code)
@@ -280,16 +357,21 @@ def _payload_summary(
                 for item in services
                 if isinstance(item, Mapping) and item.get("service_code")
             ][:20]
-        if secret_key:
+        params: dict[str, Any] = {}
+        if _uses_plain_services(decoded, services):
+            params = _plain_service_params(services)
+        if not params and secret_key:
             try:
                 params = client._s05_params_from_payload(decoded, secret_key)
             except Exception:  # noqa: BLE001 - a bad payload must not stop the probe
                 params = {}
-            if params:
-                summary["decoded"] = True
-                summary["param_count"] = len(params)
-                summary["param_keys"] = _safe_param_keys(params)
+        if params:
+            summary["decoded"] = True
+            summary["param_count"] = len(params)
+            summary["param_keys"] = _safe_param_keys(params)
         return summary
+    first = payload[:FIRST_BYTES]
+    summary["first_bytes"] = "[redacted]" if _VIN.search(first) else first.hex()
     summary["encrypt_flag"] = payload[0]
     summary["zip_flag"] = payload[1] if len(payload) > 1 else None
     return summary
@@ -339,6 +421,13 @@ def _result_for(report: dict[str, Any]) -> str:
         return "no_mqtt_config"
     if not report.get("connected"):
         return "error"
+    connection = report.get("connection") or {}
+    if (
+        report.get("broker_closed")
+        and not report.get("telemetry_count")
+        and connection.get("login")
+    ):
+        return "broker_disconnected"
     return "broker_data" if report.get("telemetry_count") else "broker_no_data"
 
 
@@ -366,6 +455,7 @@ async def probe_mqtt_vehicle(
         "message_count": 0,
         "telemetry_count": 0,
         "messages_truncated": False,
+        "broker_closed": False,
         "errors": [],
     }
     config: Optional[dict[str, Any]] = None
@@ -471,6 +561,7 @@ async def probe_mqtt_vehicle(
         }
 
         deadline = time.monotonic() + report["seconds"]
+        close_error: Optional[BaseException] = None
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
             try:
@@ -482,6 +573,9 @@ async def probe_mqtt_vehicle(
                 )
             except asyncio.TimeoutError:
                 continue
+            except (asyncio.IncompleteReadError, ConnectionError) as err:
+                close_error = err
+                break
             if first >> 4 != 3:
                 continue
             try:
@@ -490,8 +584,12 @@ async def probe_mqtt_vehicle(
                 report["errors"].append({"stage": "publish", "error": str(err)})
                 continue
             if raw.packet_id is not None:
-                writer.write(build_puback_packet(raw.packet_id))
-                await writer.drain()
+                try:
+                    writer.write(build_puback_packet(raw.packet_id))
+                    await writer.drain()
+                except ConnectionError as err:
+                    close_error = err
+                    break
             summary = _payload_summary(client, raw, secret_key)
             report["message_count"] += 1
             if _is_telemetry(summary["topic_kind"]):
@@ -503,6 +601,13 @@ async def probe_mqtt_vehicle(
                 report["messages_truncated"] = True
 
         report["connected"] = True
+        if close_error is not None:
+            # The broker ended the session after the login. With no telemetry
+            # this usually means another client took over the same client id
+            # (the app or another HA instance), so it is reported separately
+            # from a broken transport.
+            report["broker_closed"] = True
+            report["errors"].append({"stage": "listen", **_safe_error(close_error)})
         report["result"] = _result_for(report)
         return report
     except asyncio.CancelledError:

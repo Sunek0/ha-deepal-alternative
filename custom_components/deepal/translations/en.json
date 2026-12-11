@@ -227,7 +227,7 @@
           "control_pin": "Remote-control PIN from My Changan. Required to lock/unlock, move the windows or open the trunk.",
           "wake": "Wake a sleeping MQTT vehicle before refreshing or sending a PIN command. Enabled by default; disable it to protect the 12 V battery if you refresh very often.",
           "mqtt_live_session": "Keep one MQTT connection open for MQTT vehicles so their reports reach Home Assistant in seconds. Enabled by default; disable it to fall back to polling.",
-          "enable_location": "Request and expose the vehicle position. European vehicles currently report no location, so the tracker may stay unknown; the option targets servers that expose it.",
+          "enable_location": "Request and expose the vehicle position. Not every regional server reports it: a European gateway may omit it, while the ASEAN S07 returns it over REST when the location service is enabled. The tracker stays unknown when the server does not report a position.",
           "environment": "Regional gateway set used for the international API. Europe by default."
         },
         "sections": {
@@ -674,7 +674,7 @@
       "options": {
         "none": "Do nothing",
         "new": "Create a new file",
-        "delete": "Delete all files",
+        "delete": "Delete all capture files",
         "download": "Refresh the download link"
       }
     }
@@ -694,6 +694,7 @@
     "tlv_probe_result_no_mqtt_config": "The server does not offer a real-time connection for this S07. The integration will keep using the REST data. Nothing else is needed.",
     "tlv_probe_result_ca_token_rejected": "The server rejected the account token before it could say whether a real-time connection exists, so this result says nothing about the car. Reload the integration (or sign in again) so the session is refreshed, then repeat the test.",
     "tlv_probe_result_broker_no_data": "The server offers a connection and the test connected, but no data arrived in {seconds} seconds. The vehicle may have been asleep. Repeat the test with the vehicle awake.",
+    "tlv_probe_result_broker_disconnected": "The broker closed the session after the login, before the test window ended. Another client may have taken over the session (the app or another Home Assistant instance). Repeat the test with a single client.",
     "tlv_probe_result_broker_data": "The server offers a connection and {count} data messages arrived. We now have the path; the format still needs analysis. Download the report and send it.",
     "tlv_probe_result_error": "The test could not be completed. Download the report and send it; do not change anything.",
     "tlv_probe_download": "Download report",

@@ -227,7 +227,7 @@
           "control_pin": "PIN de control remoto de My Changan. Necesario para bloquear/desbloquear, mover las ventanillas o abrir el maletero.",
           "wake": "Despertar un vehículo MQTT dormido antes de actualizar o enviar un comando con PIN. Activado por defecto; desactívalo para cuidar la batería de 12 V si actualizas muy a menudo.",
           "mqtt_live_session": "Mantén una conexión MQTT abierta para los vehículos MQTT para que sus reportes lleguen a Home Assistant en segundos. Activado por defecto; desactívalo para volver al sondeo.",
-          "enable_location": "Solicita y expone la posición del coche. Actualmente los vehículos europeos no la envían, así que el rastreador puede quedarse desconocido; está pensado para servidores que sí la expongan.",
+          "enable_location": "Solicita y expone la posición del coche. No todos los servidores regionales la envían: una pasarela europea puede omitirla, mientras que el S07 de la ASEAN la devuelve por REST cuando el servicio de ubicación está activado. El rastreador queda desconocido cuando el servidor no informa de una posición.",
           "environment": "Conjunto de gateways regionales para la API internacional. Europa por defecto."
         },
         "sections": {
@@ -242,7 +242,7 @@
             "data_description": {
               "enable_diagnostics_capture": "Escribe cada petición/respuesta REST y cada intercambio MQTT en la carpeta de diagnóstico, con tokens, claves, VIN, email, teléfono, PIN, identificadores y ubicación ocultos. Actívalo solo al solucionar problemas.",
               "diagnostics_action": "Selecciona una acción y pulsa Guardar. Las opciones también se guardan. El enlace de descarga sigue disponible en el estado de arriba.",
-              "diagnostics_confirm_delete": "Obligatorio para borrar todos los archivos de diagnóstico de esta entrada. No se puede deshacer."
+              "diagnostics_confirm_delete": "Obligatorio para borrar todos los archivos de captura de esta entrada. No se puede deshacer."
             }
           }
         }
@@ -674,7 +674,7 @@
       "options": {
         "none": "No hacer nada",
         "new": "Crear un archivo nuevo",
-        "delete": "Borrar todos los archivos",
+        "delete": "Borrar todos los archivos de captura",
         "download": "Refrescar el enlace de descarga"
       }
     }
@@ -694,6 +694,7 @@
     "tlv_probe_result_no_mqtt_config": "El servidor no ofrece conexión en tiempo real para este S07. La integración seguirá usando los datos REST. No hace falta hacer nada más.",
     "tlv_probe_result_ca_token_rejected": "El servidor rechazó el token de la cuenta antes de poder decir si existe conexión en tiempo real, así que este resultado no dice nada del coche. Recarga la integración (o vuelve a iniciar sesión) para renovar la sesión y repite la prueba.",
     "tlv_probe_result_broker_no_data": "El servidor ofrece conexión y la prueba se conectó, pero no llegaron datos en {seconds} segundos. Puede que el coche estuviera dormido. Repite la prueba con el coche despierto.",
+    "tlv_probe_result_broker_disconnected": "El broker cerró la sesión después del login, antes de terminar la ventana de prueba. Puede que otro cliente se haya quedado con la sesión (la app u otra instancia de Home Assistant). Repite la prueba con un solo cliente.",
     "tlv_probe_result_broker_data": "El servidor ofrece conexión y llegaron {count} mensajes de datos. Ya tenemos la vía; falta analizar el formato. Descarga el informe y envíamelo.",
     "tlv_probe_result_error": "La prueba no pudo completarse. Descarga el informe y envíamelo; no cambies nada.",
     "tlv_probe_download": "Descargar informe",

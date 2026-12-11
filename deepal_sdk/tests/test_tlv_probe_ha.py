@@ -114,6 +114,90 @@ async def test_tlv_probe_report_is_redacted(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_tlv_probe_header_records_the_ha_version_fallback(
+    tmp_path: Path,
+) -> None:
+    """A hass without ``config.version`` still writes a non-empty ha_version."""
+    hass = _hass(tmp_path)
+    hass.config.version = ""
+    entry = SimpleNamespace(entry_id="entry-1", title="Volt S007")
+    vehicle = _model_vehicle("car-1", series_name="S07", protocol_type="TLV")
+
+    path = await async_write_probe_report(
+        hass, entry, vehicle, {"result": "broker_no_data"}, {"result": "x"}
+    )
+    header = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+
+    assert header["type"] == "probe_header"
+    assert header["ha_version"]
+    assert header["integration_version"]
+
+
+def test_tlv_probe_summary_uses_the_result_translation() -> None:
+    translations = {
+        "component.deepal.common.tlv_probe_result_broker_disconnected": (
+            "The broker closed the session; repeat the test with a single client."
+        ),
+        "component.deepal.common.tlv_probe_result_ca_token_rejected": (
+            "The token was rejected; refresh the session."
+        ),
+    }
+
+    disconnected = tlv_probe._summary_for(
+        {"result": "broker_disconnected", "seconds": 120}, translations
+    )
+    rejected = tlv_probe._summary_for(
+        {"result": "ca_token_rejected", "seconds": 120}, translations
+    )
+
+    assert disconnected["result"] == "broker_disconnected"
+    assert "single client" in disconnected["message"]
+    assert "refresh the session" in rejected["message"]
+
+
+_TRANSLATION_FILES = (
+    "strings.json",
+    "translations/de.json",
+    "translations/en.json",
+    "translations/es.json",
+    "translations/fr.json",
+    "translations/it.json",
+    "translations/pt.json",
+)
+
+
+@pytest.mark.parametrize("name", _TRANSLATION_FILES)
+def test_tlv_probe_guidance_exists_in_every_language(name: str) -> None:
+    """The probe result keys live in strings.json and all six translations."""
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "custom_components"
+        / "deepal"
+        / name
+    )
+    common = json.loads(path.read_text(encoding="utf-8"))["common"]
+
+    assert common["tlv_probe_result_ca_token_rejected"].strip()
+    assert common["tlv_probe_result_broker_no_data"].strip()
+    assert common["tlv_probe_result_broker_disconnected"].strip()
+
+
+def test_tlv_probe_guidance_names_the_takeover_and_the_single_client() -> None:
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "custom_components"
+        / "deepal"
+        / "strings.json"
+    )
+    common = json.loads(path.read_text(encoding="utf-8"))["common"]
+    guidance = common["tlv_probe_result_broker_disconnected"]
+
+    assert "session" in guidance.lower()
+    assert "single client" in guidance.lower()
+    assert "another Home Assistant instance" in guidance
+
+
+@pytest.mark.asyncio
 async def test_start_rejects_a_second_running_probe(tmp_path: Path) -> None:
     coordinator = SimpleNamespace(client=object.__new__(DeepalIntlClient))
     coordinator.client.user_id = "test-user-1"

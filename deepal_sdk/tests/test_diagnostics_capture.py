@@ -253,6 +253,142 @@ async def test_capture_ignores_events_after_stop(tmp_path):
     assert "after" not in content
 
 
+def _probe_report(directory: Path, name: str = "deepal_tlv_probe_1.jsonl") -> Path:
+    """Write a minimal probe report in the shared diagnostics directory."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(
+        '{"type": "probe_header"}\n'
+        '{"type": "probe_summary", "result": "broker_disconnected"}\n'
+        '{"type": "probe_report", "result": "broker_disconnected"}\n',
+        encoding="utf-8",
+    )
+    return path
+
+
+def _capture_segment(directory: Path, stamp: str) -> Path:
+    """Write a minimal capture segment in the diagnostics directory."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"deepal_{stamp}.jsonl"
+    path.write_text(
+        '{"type": "header", "integration_version": "test"}\n'
+        '{"ts": "2026-01-01T00:00:00+00:00", "note": "old"}\n',
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.mark.asyncio
+async def test_capture_does_not_adopt_a_probe_report(tmp_path):
+    """A probe report must never become the active capture segment."""
+    directory = tmp_path / "deepal_diagnostics" / "entry-1"
+    probe = _probe_report(directory)
+    before = probe.read_text(encoding="utf-8")
+
+    hass = _FakeHass(tmp_path)
+    capture = DiagnosticsCapture(hass, _FakeEntry(), enabled=True)
+    await capture.async_start()
+    capture.record(_event(note="capture-event"))
+    await capture.async_flush()
+    status = await capture.async_status()
+    await capture.async_stop()
+
+    assert status["active_file"] is not None
+    assert status["active_file"] != probe.name
+    assert [item["name"] for item in status["files"]] == [status["active_file"]]
+    assert probe.read_text(encoding="utf-8") == before
+    assert "capture-event" not in probe.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_retention_prunes_only_capture_segments(tmp_path, monkeypatch):
+    monkeypatch.setattr(diagnostics_capture, "DIAGNOSTICS_MAX_FILES", 2)
+    directory = tmp_path / "deepal_diagnostics" / "entry-1"
+    probe = _probe_report(directory)
+    for stamp in ("20260101-000000-000000", "20260102-000000-000000", "20260103-000000-000000"):
+        _capture_segment(directory, stamp)
+
+    hass = _FakeHass(tmp_path)
+    capture = DiagnosticsCapture(hass, _FakeEntry(), enabled=False)
+    await capture.async_new_segment()
+    status = await capture.async_status()
+
+    assert probe.exists()
+    assert len(status["files"]) == 2
+    assert all(not item["name"].startswith("deepal_tlv_probe_") for item in status["files"])
+
+
+@pytest.mark.asyncio
+async def test_delete_all_keeps_probe_reports(tmp_path):
+    """The options delete action removes capture segments, not probe reports."""
+    directory = tmp_path / "deepal_diagnostics" / "entry-1"
+    probe = _probe_report(directory)
+    before = probe.read_text(encoding="utf-8")
+
+    hass = _FakeHass(tmp_path)
+    capture = DiagnosticsCapture(hass, _FakeEntry(), enabled=True)
+    await capture.async_start()
+    capture.record(_event(note="before-delete"))
+    await capture.async_flush()
+
+    await capture.async_delete_all()
+    status = await capture.async_status()
+    await capture.async_stop()
+
+    assert probe.exists()
+    assert probe.read_text(encoding="utf-8") == before
+    assert [item["name"] for item in status["files"]] == [status["active_file"]]
+    content = (
+        Path(status["directory"]) / status["active_file"]
+    ).read_text(encoding="utf-8")
+    assert "before-delete" not in content
+
+
+@pytest.mark.asyncio
+async def test_remove_deletes_every_diagnostics_file(tmp_path):
+    """Entry removal drops the whole directory, stray files included."""
+    directory = tmp_path / "deepal_diagnostics" / "entry-1"
+    probe = _probe_report(directory)
+    stray = directory / "owner-note.txt"
+    stray.write_text("kept outside the capture namespace\n", encoding="utf-8")
+
+    hass = _FakeHass(tmp_path)
+    capture = DiagnosticsCapture(hass, _FakeEntry(), enabled=True)
+    await capture.async_start()
+    capture.record(_event(note="remove-me"))
+    await capture.async_flush()
+    assert capture.active_path is not None
+
+    await capture.async_remove()
+
+    assert not probe.exists()
+    assert not stray.exists()
+    assert not directory.exists()
+    assert capture.active_path is None
+
+
+@pytest.mark.asyncio
+async def test_download_view_includes_capture_segments_and_probe_reports(tmp_path):
+    import io
+    import zipfile
+
+    directory = tmp_path / "deepal_diagnostics" / "entry-1"
+    probe = _probe_report(directory)
+    segment = _capture_segment(directory, "20261211-120000-000000")
+
+    hass = _FakeHass(tmp_path)
+    response = await DiagnosticsDownloadView(hass).get(None, hass.entry.entry_id)
+
+    assert response.headers["Content-Type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
+        names = archive.namelist()
+        manifest = json.loads(archive.read("manifest.json"))
+    assert probe.name in names
+    assert segment.name in names
+    assert manifest["probe_reports"] == [probe.name]
+    assert manifest["capture_segments"] == [segment.name]
+
+
 @pytest.mark.asyncio
 async def test_capture_write_failure_does_not_raise(tmp_path):
     hass = _FakeHass(tmp_path)
@@ -281,6 +417,38 @@ async def test_new_segment_without_a_writer_creates_a_file(tmp_path):
         )
     )
     assert header["type"] == "header"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected", "confirm"),
+    [
+        ("strings.json", "capture files", "capture file"),
+        ("translations/en.json", "capture files", "capture file"),
+        ("translations/es.json", "archivos de captura", "archivos de captura"),
+        ("translations/de.json", "Aufzeichnungsdateien", "Aufzeichnungsdateien"),
+        ("translations/fr.json", "fichiers de capture", "fichiers de capture"),
+        ("translations/it.json", "file di cattura", "file di cattura"),
+        ("translations/pt.json", "ficheiros de captura", "ficheiros de captura"),
+    ],
+)
+def test_delete_action_label_names_capture_files(
+    name: str, expected: str, confirm: str
+) -> None:
+    """The delete action keeps probe reports, so its label says capture files."""
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "custom_components"
+        / "deepal"
+        / name
+    )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    label = data["selector"]["diagnostics_action"]["options"]["delete"]
+    description = data["options"]["step"]["init"]["sections"]["diagnostics"][
+        "data_description"
+    ]["diagnostics_confirm_delete"]
+
+    assert expected in label
+    assert confirm in description
 
 
 def test_redact_event_masks_nested_values_and_urls():

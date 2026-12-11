@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import re
+import shutil
 import zipfile
 from collections import deque
 from collections.abc import Mapping
@@ -56,6 +57,15 @@ DATA_CAPTURES = "diagnostics_captures"
 DATA_VIEW_REGISTERED = "diagnostics_view_registered"
 
 REDACTED = "[redacted]"
+#: Capture segments are ``deepal_<timestamp>[_<n>].jsonl``. TLV probe reports
+#: live in the same directory but have their own lifecycle, so the segment
+#: glob only matches a timestamp directly after the prefix and never adopts a
+#: ``deepal_tlv_probe_*`` report as the active segment.
+CAPTURE_SEGMENT_GLOB = "deepal_[0-9]*.jsonl"
+#: TLV probe report filename prefix.
+TLV_PROBE_PREFIX = "deepal_tlv_probe_"
+#: The download bundle includes both capture segments and probe reports.
+DIAGNOSTICS_DOWNLOAD_GLOB = "deepal_*.jsonl"
 # MQTT ``sers``/``rs`` are the encrypted request/response service blobs. They
 # are opaque without the redacted secret key and request id, so the capture
 # masks them; the decoded ``services``/``params``/``decoded`` fields remain
@@ -276,10 +286,15 @@ class DiagnosticsCapture:
         return path
 
     def _files(self) -> list[Path]:
-        """Return the capture segments, oldest first."""
+        """Return the capture segments, oldest first.
+
+        Probe reports share the directory but are not capture segments: a
+        narrowed glob keeps the retention from adopting, appending to or
+        pruning ``deepal_tlv_probe_*`` files.
+        """
         if not self._directory.is_dir():
             return []
-        return sorted(self._directory.glob("deepal_*.jsonl"))
+        return sorted(self._directory.glob(CAPTURE_SEGMENT_GLOB))
 
     def _latest_path(self) -> Path | None:
         files = self._files()
@@ -332,9 +347,9 @@ class DiagnosticsCapture:
         self._write_header(self._active_path)
         self._prune()
 
-    def _delete(self) -> None:
-        """Delete every segment for the entry."""
-        for path in self._files():
+    def _unlink(self, files: list[Path]) -> None:
+        """Remove the given diagnostics files and the directory when empty."""
+        for path in files:
             try:
                 path.unlink()
             except OSError as err:
@@ -345,12 +360,29 @@ class DiagnosticsCapture:
         except OSError:
             pass
 
+    def _delete_capture_segments(self) -> None:
+        """Delete the entry capture segments; probe reports are kept.
+
+        The options "delete all capture files" action uses this path because a
+        TLV probe report is not a capture segment.
+        """
+        self._unlink(self._files())
+
+    def _delete_diagnostics_directory(self) -> None:
+        """Delete the diagnostics directory and everything inside it.
+
+        Entry removal passes through here so the whole directory goes away,
+        probe reports and any stray file included.
+        """
+        shutil.rmtree(self._directory, ignore_errors=True)
+        self._active_path = None
+
     async def _handle_control(self, control: str) -> None:
         """Apply a file-management command in the writer task."""
         if control == "new":
             await asyncio.to_thread(self._rotate)
         elif control == "delete":
-            await asyncio.to_thread(self._delete)
+            await asyncio.to_thread(self._delete_capture_segments)
             self._recent.clear()
             self._recent_bytes = 0
             self._dropped = 0
@@ -463,7 +495,7 @@ class DiagnosticsCapture:
         if control == "new":
             self._rotate()
         elif control == "delete":
-            self._delete()
+            self._delete_capture_segments()
             self._recent.clear()
             self._recent_bytes = 0
             self._dropped = 0
@@ -477,7 +509,7 @@ class DiagnosticsCapture:
         await self._control("new")
 
     async def async_delete_all(self) -> None:
-        """Delete every capture segment for the entry."""
+        """Delete every capture segment for the entry; probe reports are kept."""
         await self._control("delete")
 
     async def async_flush(self) -> None:
@@ -518,10 +550,10 @@ class DiagnosticsCapture:
         }
 
     async def async_remove(self) -> None:
-        """Stop the writer and delete every segment for the entry."""
+        """Stop the writer and delete every diagnostics file for the entry."""
         await self.async_stop()
         try:
-            await asyncio.to_thread(self._delete)
+            await asyncio.to_thread(self._delete_diagnostics_directory)
         except Exception as err:  # noqa: BLE001 - removal must not fail
             self._record_error(err)
 
@@ -647,13 +679,13 @@ class DiagnosticsDownloadView(HomeAssistantView):
         self.hass = hass
 
     async def get(self, request: web.Request, entry_id: str) -> web.StreamResponse:
-        """Serve the active JSONL segment or a ZIP of all segments."""
+        """Serve the active JSONL segment or a ZIP of every diagnostics file."""
         entry = self.hass.config_entries.async_get_entry(entry_id)
         if entry is None:
             raise web.HTTPNotFound()
         directory = capture_directory(self.hass, entry_id)
         files = await asyncio.to_thread(
-            lambda: sorted(directory.glob("deepal_*.jsonl"))
+            lambda: sorted(directory.glob(DIAGNOSTICS_DOWNLOAD_GLOB))
         )
         if not files:
             raise web.HTTPNotFound()
@@ -678,6 +710,16 @@ class DiagnosticsDownloadView(HomeAssistantView):
                 "entry_title": getattr(entry, "title", ""),
                 "created_at": datetime.now(UTC).isoformat(),
                 "files": [path.name for path in files],
+                "capture_segments": [
+                    path.name
+                    for path in files
+                    if not path.name.startswith(TLV_PROBE_PREFIX)
+                ],
+                "probe_reports": [
+                    path.name
+                    for path in files
+                    if path.name.startswith(TLV_PROBE_PREFIX)
+                ],
             }
             archive.writestr(
                 "manifest.json",

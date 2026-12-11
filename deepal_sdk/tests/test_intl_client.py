@@ -31,6 +31,7 @@ from deepal import (
     SeatCapabilities,
     Vehicle,
     VehicleCapabilities,
+    WindowOpeningsCondition,
     FLASH_HONK_BEE,
     FLASH_HONK_FLASH,
     FLASH_HONK_FLASH_BEE,
@@ -46,6 +47,7 @@ from deepal.mqtt import (
     build_publish_packet,
     drop_stale_s05_light_bits,
     normalize_s05_params,
+    normalize_s07_params,
     parse_publish,
     sda_condition_plan,
 )
@@ -2849,6 +2851,79 @@ def test_vehicle_capabilities_without_front_ventilation_hints_pro():
     assert capabilities.seats["front_left"].ventilation is False
 
 
+@pytest.mark.parametrize(
+    ("codes", "expected"),
+    [
+        (["DriverSeatHeaterSW"], ("heating", "front_left")),
+        (["DriverSeatHeaterLevel"], ("heating", "front_left")),
+        (["FronSeatHeaterSW"], ("heating", "front_right")),
+        (["FronSeatHeaterLevel"], ("heating", "front_right")),
+        (["DriverSeatVentilatorSW"], ("ventilation", "front_left")),
+        (["DriverSeatVentilatorLevel"], ("ventilation", "front_left")),
+        (["FronSeatVentilationSW"], ("ventilation", "front_right")),
+        (["FronSeatVentilationLevel"], ("ventilation", "front_right")),
+    ],
+)
+def test_vehicle_capabilities_recognize_the_s07_front_seat_codes(codes, expected):
+    function, position = expected
+    capabilities = VehicleCapabilities.from_codes(codes)
+
+    for seat_position, seat in capabilities.seats.items():
+        for seat_function in ("heating", "ventilation"):
+            assert getattr(seat, seat_function) is (
+                seat_position == position and seat_function == function
+            )
+    # The S07 aliases do not feed the S05-only trim hint.
+    assert capabilities.trim_hint == "pro"
+
+
+def test_vehicle_capabilities_s07_vent_aliases_do_not_change_the_trim_hint():
+    capabilities = VehicleCapabilities.from_codes(
+        ["FronSeatVentilationSW", "DriverSeatVentilatorLevel"]
+    )
+
+    assert capabilities.seats["front_left"].ventilation is True
+    assert capabilities.seats["front_right"].ventilation is True
+    assert capabilities.trim_hint == "pro"
+
+
+def test_vehicle_capabilities_s07_without_seat_codes_keeps_the_defaults():
+    capabilities = VehicleCapabilities.from_codes([])
+
+    assert set(capabilities.seats) == {
+        "front_left",
+        "front_right",
+        "rear_left",
+        "rear_right",
+    }
+    assert all(
+        not seat.heating and not seat.ventilation
+        for seat in capabilities.seats.values()
+    )
+
+
+def test_vehicle_capabilities_s07_unknown_seat_codes_keep_the_defaults():
+    capabilities = VehicleCapabilities.from_codes(["#heat3", "#vent3", "#ota"])
+
+    assert all(
+        not seat.heating and not seat.ventilation
+        for seat in capabilities.seats.values()
+    )
+
+
+def test_vehicle_capabilities_s05_seat_codes_are_unchanged():
+    capabilities = VehicleCapabilities.from_codes(
+        ["#driverSeatHeat", "#passengerSeatHeat", "#driverSeatVent"]
+    )
+
+    assert capabilities.seats["front_left"].heating is True
+    assert capabilities.seats["front_left"].ventilation is True
+    assert capabilities.seats["front_right"].heating is True
+    assert capabilities.seats["front_right"].ventilation is False
+    assert capabilities.seats["rear_left"] == SeatCapabilities()
+    assert capabilities.seats["rear_right"] == SeatCapabilities()
+
+
 def test_vehicle_capabilities_charge_limit_flags_the_supported_codes():
     assert VehicleCapabilities.from_codes(["BatteryMaxSoc"]).has_charge_limit is True
     assert VehicleCapabilities.from_codes(["#chargeSet"]).has_charge_limit is True
@@ -2866,20 +2941,146 @@ def test_vehicle_capabilities_charge_limit_is_false_without_the_codes():
 
 
 @pytest.mark.parametrize(
-    ("protocol_type", "is_mqtt", "is_sda"),
+    ("protocol_type", "is_mqtt", "is_sda", "has_push"),
     [
-        ("MQTT", True, False),
-        ("SDA-MQTT", True, True),
-        ("sda-mqtt", True, True),
-        ("REST", False, False),
-        (None, False, False),
+        ("MQTT", True, False, True),
+        ("SDA-MQTT", True, True, False),
+        ("sda-mqtt", True, True, False),
+        ("TLV", True, False, True),
+        ("tlv", True, False, True),
+        ("REST", False, False, False),
+        (None, False, False, False),
     ],
 )
-def test_mqtt_protocol_detection(protocol_type, is_mqtt, is_sda):
+def test_mqtt_protocol_detection(protocol_type, is_mqtt, is_sda, has_push):
     vehicle = Vehicle(car_id="car-1", vin="VIN", protocol_type=protocol_type)
 
     assert DeepalIntlClient.is_mqtt_vehicle(vehicle) is is_mqtt
+    assert DeepalIntlClient.has_live_push(vehicle) is has_push
     assert DeepalIntlClient.is_sda_mqtt_vehicle(vehicle) is is_sda
+
+
+@pytest.mark.parametrize(
+    ("protocol_type", "uses_condition"),
+    [
+        ("MQTT", True),
+        ("SDA-MQTT", True),
+        ("TLV", False),
+        ("tlv", False),
+        ("REST", False),
+        (None, False),
+    ],
+)
+def test_only_s05_and_sda_request_the_condition_over_mqtt(
+    protocol_type, uses_condition
+):
+    vehicle = Vehicle(car_id="car-1", vin="VIN", protocol_type=protocol_type)
+
+    assert DeepalIntlClient.uses_mqtt_condition(vehicle) is uses_condition
+
+
+def test_s07_lamp_three_stays_unknown_after_parsing():
+    client = DeepalIntlClient.__new__(DeepalIntlClient)
+
+    condition = client.parse_condition(
+        normalize_s07_params(
+            {"highBeam": 3, "lowBeam": 0, "positionLamp": 1}
+        ),
+        "car-1",
+        model_code="C673",
+    )
+
+    assert condition.lamps.high_beam is None
+    assert condition.lamps.low_beam is False
+    assert condition.lamps.position_lamp is True
+
+
+def test_s07_active_charge_current_stays_unverified():
+    client = DeepalIntlClient.__new__(DeepalIntlClient)
+
+    condition = client.parse_condition(
+        normalize_s07_params(
+            {"BattACChrgInCurr": 16.2, "obcChrgInpAcI": 6.2}
+        ),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+
+    assert condition.battery.charge_current_a is None
+    assert condition.battery.ac_charge_current_a == 6.2
+
+
+@pytest.mark.parametrize(
+    ("ac", "dc", "ac_expected", "dc_expected"),
+    [
+        (0, 1, False, True),
+        (1, 1, True, True),
+        (0, 0, False, False),
+    ],
+)
+def test_s07_mqtt_gun_flags_are_trusted(ac, dc, ac_expected, dc_expected):
+    client = DeepalIntlClient.__new__(DeepalIntlClient)
+
+    condition = client.parse_condition(
+        normalize_s07_params(
+            {
+                "acChargeGunConnectionState": ac,
+                "dcDhargeGunConnectionState": dc,
+            }
+        ),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+
+    assert condition.battery.ac_gun_connected is ac_expected
+    assert condition.battery.dc_gun_connected is dc_expected
+
+
+def test_s07_series_code_only_uses_the_s07_normalizer():
+    from deepal.intl_mqtt import _VehicleContext
+    from deepal.mqtt import MqttTopics
+
+    client = _client(_mqtt_http_handler())
+    vehicle = Vehicle(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        series_name="S07",
+        series_code="C673",
+        model_code=None,
+        protocol_type="TLV",
+    )
+    session = client.create_mqtt_session([vehicle])
+    context = _VehicleContext(
+        vehicle=vehicle,
+        config={},
+        topics=MqttTopics(),
+        basic_info={},
+        login_did="device-did",
+        device_did="device-did",
+        dids=("device-did",),
+        model_code=None,
+    )
+    context.accumulated = {
+        "lastUpdatedAt": 1796983200000,
+        "soc": 48,
+        "chargeSoc": 90,
+        "highBeam": 3,
+        "lowBeam": 0,
+        "positionLamp": 1,
+        "insidePm25": 1023,
+        "trunk": 3,
+    }
+
+    condition = session._parse_condition(context, None)
+
+    assert condition.battery.soc_percentage == 48
+    assert condition.battery.charge_limit_percent == 90
+    assert condition.lamps.high_beam is None
+    assert condition.lamps.low_beam is False
+    assert condition.lamps.position_lamp is True
+    assert condition.climate.inside_pm25 is None
+    assert condition.mqtt_raw_data["trunk"] == 3
+    assert condition.last_updated_timestamp == 1796983200
 
 
 @pytest.mark.asyncio
@@ -3073,6 +3274,35 @@ async def test_read_s05_params_skips_discovery_log_when_debug_disabled(
 
     assert result.params["soc"] == 71
     assert "chargeCoverStatus" not in caplog.text
+
+
+def test_plain_sers_list_is_merged_without_aes():
+    payload = {
+        "e": 0,
+        "z": "unzip",
+        "r": "req-1",
+        "sers": [
+            {"service_code": "car_condition", "params": {"soc": 48}},
+            {"service_code": "BMS_Service", "data": {"chargeSoc": 90}},
+            {"service_code": "Unknown_Service", "params": {"ignored": 1}},
+        ],
+    }
+
+    params = DeepalIntlClient._s05_params_from_payload(payload, "secret-key-12345")
+
+    assert params == {"soc": 48, "chargeSoc": 90}
+
+
+def test_plain_sers_list_requires_a_known_condition_service():
+    payload = {
+        "e": 0,
+        "r": "req-1",
+        "sers": [{"service_code": "Unknown_Service", "params": {"soc": 48}}],
+    }
+
+    assert DeepalIntlClient._s05_params_from_payload(
+        payload, "secret-key-12345"
+    ) == {}
 
 
 def test_s05_payload_logs_unknown_service_code(caplog):
@@ -5406,6 +5636,202 @@ def test_parse_condition_maps_warnings_and_window_openings():
     assert condition.window_openings.front_right is None
 
 
+S07_MODEL_CODE = "C673"
+
+
+def _parse_condition(raw, model_code):
+    client = _client(lambda request: httpx.Response(200, json={}))
+    return client.parse_condition(raw, "car-1", model_code=model_code)
+
+
+def test_parse_condition_s07_maps_the_lamp_sentinel_to_unknown():
+    condition = _parse_condition(
+        {
+            "lamp": {
+                "highBeam": 3,
+                "lowBeam": 1,
+                "positionLamp": 1,
+                "frontFoglamp": 0,
+            }
+        },
+        S07_MODEL_CODE,
+    )
+
+    assert condition.lamps.high_beam is None
+    assert condition.lamps.low_beam is True
+    assert condition.lamps.position_lamp is True
+    assert condition.lamps.front_fog is False
+    assert condition.lamps.rear_fog is False
+    assert condition.raw_data["lamp"]["highBeam"] == 3
+
+
+@pytest.mark.parametrize("model_code", ["SC6464AAKBEV", "SC6501ABABEV", None])
+def test_parse_condition_other_models_keep_the_lamp_mapping(model_code):
+    condition = _parse_condition(
+        {"lamp": {"highBeam": 3, "lowBeam": 0}}, model_code
+    )
+
+    assert condition.lamps.high_beam is True
+    assert condition.lamps.low_beam is False
+
+
+@pytest.mark.parametrize("raw", [1023, 1001, 1500])
+def test_parse_condition_s07_maps_the_pm25_sentinel_to_unknown(raw):
+    sentinel = _parse_condition({"hvac": {"insidePm25": raw}}, S07_MODEL_CODE)
+    normal = _parse_condition({"hvac": {"insidePm25": 35}}, S07_MODEL_CODE)
+
+    assert sentinel.climate.inside_pm25 is None
+    assert normal.climate.inside_pm25 == 35
+
+
+def test_parse_condition_other_models_keep_the_pm25_mapping():
+    condition = _parse_condition({"hvac": {"insidePm25": 1023}}, "SC6464AAKBEV")
+
+    assert condition.climate.inside_pm25 == 1023
+
+
+def test_parse_condition_s07_maps_the_rest_opening_degrees():
+    condition = _parse_condition(
+        {"window": {"openDegree": [20, 0, 11, 0]}}, "C673-ASE"
+    )
+
+    assert (
+        condition.window_openings.front_left,
+        condition.window_openings.front_right,
+        condition.window_openings.rear_left,
+        condition.window_openings.rear_right,
+    ) == (20, 0, 11, 0)
+
+
+def test_parse_condition_s07_keeps_the_opening_degree_order():
+    condition = _parse_condition(
+        {"window": {"openDegree": [10, 20, 30, 40]}}, S07_MODEL_CODE
+    )
+
+    assert (
+        condition.window_openings.front_left,
+        condition.window_openings.front_right,
+        condition.window_openings.rear_left,
+        condition.window_openings.rear_right,
+    ) == (10, 20, 30, 40)
+
+
+def test_parse_condition_s07_without_opening_degrees_leaves_them_unknown():
+    condition = _parse_condition({"window": {}}, S07_MODEL_CODE)
+
+    assert condition.window_openings == WindowOpeningsCondition()
+
+
+@pytest.mark.parametrize(
+    "degrees",
+    [
+        [20, 0, 11],
+        [20, 0, 11, 0, 5],
+        [20, 0, "x", 0],
+        [20, 0, None, 0],
+        "20,0,11,0",
+        None,
+    ],
+)
+def test_parse_condition_s07_malformed_opening_degrees_are_unknown(degrees):
+    condition = _parse_condition(
+        {"window": {"openDegree": degrees}}, S07_MODEL_CODE
+    )
+
+    assert condition.window_openings == WindowOpeningsCondition()
+
+
+def test_parse_condition_normalized_window_openings_win_over_rest_degrees():
+    condition = _parse_condition(
+        {
+            "windowOpenings": {"frontLeft": 7},
+            "window": {"openDegree": [20, 0, 11, 0]},
+        },
+        S07_MODEL_CODE,
+    )
+
+    assert condition.window_openings.front_left == 7
+    assert condition.window_openings.front_right is None
+    assert condition.window_openings.rear_left is None
+    assert condition.window_openings.rear_right is None
+
+
+def test_parse_condition_other_models_ignore_the_rest_opening_degrees():
+    condition = _parse_condition(
+        {"window": {"openDegree": [20, 0, 11, 0]}}, "SC6464AAKBEV"
+    )
+
+    assert condition.window_openings == WindowOpeningsCondition()
+
+
+def test_parse_condition_s07_keeps_the_unverified_humidity_unknown():
+    condition = _parse_condition(
+        {"hvac": {"insideHumidity": 12.0, "insideTemp": 180}}, S07_MODEL_CODE
+    )
+
+    assert condition.climate.inside_temperature_c == 18.0
+    assert condition.climate.absolute_humidity is None
+    assert condition.climate.relative_humidity is None
+    assert condition.raw_data["hvac"]["insideHumidity"] == 12.0
+
+
+def test_parse_condition_other_models_keep_the_humidity_mapping():
+    condition = _parse_condition(
+        {"hvac": {"insideHumidity": 111, "insideTemp": 260}}, "SC6464AAKBEV"
+    )
+
+    assert condition.climate.absolute_humidity == 11.1
+    assert condition.climate.relative_humidity is not None
+
+
+_S07_AC_CHARGE = {
+    "charge": {
+        "chargeStatus": 1,
+        "chargeConStatus": 1,
+        "acChargeCurrent": 0,
+        "dcChargeGunConnectStatus": 1,
+        "dcChargeCurrent": 5.1,
+    }
+}
+
+
+def test_parse_condition_s07_does_not_infer_dc_from_an_ac_session():
+    condition = _parse_condition(_S07_AC_CHARGE, S07_MODEL_CODE)
+    battery = condition.battery
+
+    assert battery.charger_connected is True
+    assert battery.dc_gun_connected is None
+    assert battery.dc_charge_current_a is None
+    assert battery.ac_charge_current_a == 0.0
+    assert condition.raw_data["charge"]["dcChargeGunConnectStatus"] == 1
+    assert condition.raw_data["charge"]["dcChargeCurrent"] == 5.1
+
+
+def test_parse_condition_s07_keeps_a_confirmed_dc_session():
+    battery = _parse_condition(
+        {
+            "charge": {
+                "chargeStatus": 4,
+                "dcChargeGunConnectStatus": 1,
+                "dcChargeCurrent": 120.5,
+            }
+        },
+        S07_MODEL_CODE,
+    ).battery
+
+    assert battery.charger_connected is True
+    assert battery.dc_gun_connected is True
+    assert battery.dc_charge_current_a == 120.5
+
+
+def test_parse_condition_s05_keeps_the_rest_dc_charging_mapping():
+    battery = _parse_condition(_S07_AC_CHARGE, "SC6464AAKBEV").battery
+
+    assert battery.charger_connected is True
+    assert battery.dc_gun_connected is True
+    assert battery.dc_charge_current_a == 5.1
+
+
 def test_parse_condition_gates_warnings_when_the_rest_reports_off():
     client = _client(lambda request: httpx.Response(200, json={}))
 
@@ -7614,6 +8040,28 @@ def _feed_live_report(
     )
 
 
+def _feed_plain_s07_report(
+    broker: Any,
+    *,
+    request_id: str,
+    params: dict[str, Any],
+    model_code: Optional[str] = "SC6471EAHBEV",
+    topic: str = "$vdp/device-did/properties/report",
+    sent_at: Optional[str] = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "r": request_id,
+        "e": 0,
+        "z": "unzip",
+        "sers": [{"service_code": "car_condition", "params": params}],
+    }
+    if model_code:
+        payload["b"] = {"mc": model_code}
+    if sent_at:
+        payload["dt"] = sent_at
+    broker.reader.feed_data(build_publish_packet(topic, payload))
+
+
 def _live_vehicle() -> Vehicle:
     return Vehicle(
         car_id="car-1",
@@ -7622,6 +8070,65 @@ def _live_vehicle() -> Vehicle:
         model_code="SC6464AAKBEV",
         protocol_type="MQTT",
     )
+
+
+def _live_s07_vehicle() -> Vehicle:
+    return Vehicle(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        series_name="S07",
+        model_code="SC6471EAHBEV",
+        protocol_type="TLV",
+    )
+
+
+_THREE_DID_TOPICS = [
+    {
+        "msgType": "loginout",
+        "pubTopics": ["$vdp/login-did/client/loginout"],
+        "subTopics": ["$vdp/login-did/server/loginout"],
+    },
+    {
+        "msgType": "properties",
+        "pubTopics": ["$vdp/device-did/properties/get/req"],
+        "subTopics": [
+            "$vdp/device-did/properties/get/res",
+            "$vdp/third-did/properties/report",
+        ],
+    },
+    {
+        "msgType": "event",
+        "subTopics": ["$vdp/third-did/third-did/server/event"],
+    },
+]
+
+
+def _three_did_handler():
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/getConnConf"):
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "000000",
+                    "data": _mqtt_config(topicInfos=_THREE_DID_TOPICS),
+                },
+            )
+        if path.endswith("/getAuthTokenByUserId"):
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "000000",
+                    "data": {"authToken": "test-mqtt-token"},
+                },
+            )
+        return httpx.Response(
+            200, json={"success": True, "code": "000000", "data": {}}
+        )
+
+    return handler
 
 
 def _live_session_recorder(
@@ -7705,6 +8212,124 @@ async def test_live_session_accumulates_partial_reports(monkeypatch):
     assert "session_open" in names
     assert "receive" in names
     assert "session_close" in names
+
+
+@pytest.mark.asyncio
+async def test_s07_live_push_routes_a_report_from_the_third_device_id(monkeypatch):
+    broker = _FakeMqttBroker({})
+    _install_fake_broker(monkeypatch, broker)
+    client = _client(_three_did_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    received: list[tuple[str, Any]] = []
+    session = client.create_mqtt_session(
+        [_live_s07_vehicle()],
+        on_condition=lambda vehicle_id, condition: received.append(
+            (vehicle_id, condition)
+        ),
+    )
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    assert "$vdp/third-did/properties/report" in session.stats().subscriptions
+    assert "$vdp/third-did/third-did/server/event" in session.stats().subscriptions
+
+    broker.reader.feed_data(
+        build_publish_packet(
+            "$vdp/third-did/properties/report",
+            {
+                "r": "s07-report-1",
+                "dt": "2026-12-11T10:00:00Z",
+                "e": 0,
+                "z": "unzip",
+                "b": {"mc": "SC6471EAHBEV"},
+                "sers": [
+                    {
+                        "service_code": "car_condition",
+                        "params": {
+                            "soc": 48,
+                            "vehicleSpeed": 72,
+                            "chargeSoc": 90,
+                            "chargeStatus": 3,
+                        },
+                    }
+                ],
+            },
+        )
+    )
+    await _wait_until(lambda: len(received) >= 1)
+
+    vehicle_id, condition = received[-1]
+    assert vehicle_id == "car-1"
+    assert condition.condition_source == "mqtt-push"
+    assert condition.battery.soc_percentage == 48
+    assert condition.speed_kmh == 72
+    assert condition.battery.charge_limit_percent == 90
+    assert condition.battery.charging_status is None
+    assert condition.last_updated_timestamp == 1796983200
+    assert condition.mqtt_raw_data["chargeStatus"] == 3
+    # The S07 live push never requests a condition or wakes the car.
+    assert broker.condition_topic is None
+    assert broker.wake_topic is None
+    assert session.stats().reports >= 1
+
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_s07_live_session_accumulates_and_stamps_arrival_time(monkeypatch):
+    broker = _FakeMqttBroker({})
+    _install_fake_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    received: list[tuple[str, Any]] = []
+    session = client.create_mqtt_session(
+        [_live_s07_vehicle()],
+        on_condition=lambda vehicle_id, condition: received.append(
+            (vehicle_id, condition)
+        ),
+    )
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    _feed_plain_s07_report(
+        broker,
+        request_id="s07-full",
+        params={
+            "soc": 48,
+            "vehicleSpeed": 72,
+            "chargeSoc": 90,
+            "insidePm25": 35,
+        },
+    )
+    await _wait_until(lambda: len(received) >= 1)
+    first = received[-1][1]
+    assert first.last_updated_timestamp is not None
+    assert abs(first.last_updated_timestamp - time.time()) < 10
+    assert first.battery.soc_percentage == 48
+    assert first.speed_kmh == 72
+    assert first.battery.charge_limit_percent == 90
+    assert first.climate.inside_pm25 == 35
+
+    # A delta without a timestamp gets the arrival time and is not dropped.
+    _feed_plain_s07_report(
+        broker,
+        request_id="s07-delta",
+        params={"driverDoor": 1},
+    )
+    await _wait_until(lambda: len(received) >= 2)
+    latest = received[-1][1]
+    assert latest.battery.soc_percentage == 48
+    assert latest.speed_kmh == 72
+    assert latest.battery.charge_limit_percent == 90
+    assert latest.doors.driver_door_open is True
+    assert latest.last_updated_timestamp is not None
+    assert abs(latest.last_updated_timestamp - time.time()) < 10
+
+    await session.stop()
+    await client.close()
 
 
 def test_drop_stale_s05_light_bits_only_on_the_ready_transition():

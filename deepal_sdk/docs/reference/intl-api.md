@@ -333,10 +333,10 @@ Mapping:
 | `vehicleStatus.connectStatus` | Cloud connection (`== 1`) | `connected` |
 | `vehicleStatus.steeringWheelHeater` | Steering wheel heater (`!= 0`) | `climate.steering_wheel_heater_on` |
 | `vehicleStatus.steeringWheelHeaterLevel` | Heater level | `climate.steering_wheel_heater_level` |
-| `charge.chargeStatus` | Charging state (S05 `ChrgSts` enum: `0` not charging, `1` AC connected, `2` DC connected, `3` AC charging, `4` DC charging, `5` charging stopped/finished, `8` AC connected and waiting for the scheduled charge window; anything else unknown) | `battery.charging_status` (raw string) |
+| `charge.chargeStatus` | Charging state (S05 `ChrgSts` enum: `0` not charging, `1` AC connected, `2` DC connected, `3` AC charging, `4` DC charging, `5` charging stopped/finished, `8` AC connected and waiting for the scheduled charge window; anything else unknown). The S07 REST enum is unverified; `2`/`4` are used provisionally as its DC states | `battery.charging_status` (raw string) |
 | `charge.chargeConStatus` | Cable state (`0` not connected, any nonzero value connected; `1` is the DC connected state and `3` the AC connected state). The S05 BEV and PHEV ignore it for the cable state because both report it while unplugged; the MQTT `ChrgSts` path is authoritative | `battery.charger_connected` fallback (`false` for an S05 without a reliable status) |
-| `charge.dcChargeGunConnectStatus` | DC gun (`0` not connected, any nonzero value connected) | `battery.dc_gun_connected` |
-| `charge.chargeCurrent` / `acChargeCurrent` / `dcChargeCurrent` | Charging currents (A), validated by magnitude to `0-600 A`, or to `0-250 A` for an S05 PHEV identified by a `HEV` model code without `BEV`; negative readings are exposed as their magnitude because the API uses the battery sign convention; the S05 normalization resolves the active field from the state | `battery.charge_current_a` / `ac_charge_current_a` / `dc_charge_current_a` |
+| `charge.dcChargeGunConnectStatus` | DC gun (`0` not connected, any nonzero value connected). For an S07 the field is ambiguous: it stays unknown unless `chargeStatus` is `2`/`4`, because the car can report it while AC charging | `battery.dc_gun_connected` (`Optional[bool]`) |
+| `charge.chargeCurrent` / `acChargeCurrent` / `dcChargeCurrent` | Charging currents (A), validated by magnitude to `0-600 A`, or to `0-250 A` for an S05 PHEV identified by a `HEV` model code without `BEV`; negative readings are exposed as their magnitude because the API uses the battery sign convention; the S05 normalization resolves the active field from the state. For an S07, `dc_charge_current_a` stays unknown unless `chargeStatus` is `2`/`4` | `battery.charge_current_a` / `ac_charge_current_a` / `dc_charge_current_a` |
 | `charge.remainChargeTime` | Remaining minutes; `8191` = no estimate | `battery.remaining_charge_time_min` (`8191` becomes `None`) |
 | `charge.maxSocPercent` | Charge limit (%). The S05 PHEV condition does not return it; its charge-limit entities are not created until a readable source is verified | `battery.charge_limit_percent` |
 | `charge.chargePlanList[0]` | `startSwitch`, `endSwitch`, `startTime`, `endTime`, `planId`, `planType`, `timeFormat`, `timeZone`. The list is newest first and `planId` is not unique. The SDK uses the entry the official app shows: for an S05 PHEV the first entry (on or off, and a missing `endTime` is a "continue to full charge" plan), otherwise the first `isValid` `1` entry | `battery.charge_schedule_*` (`charge_schedule_enabled` requires both switches `1`) and `battery.charge_plan_*` |
@@ -350,11 +350,11 @@ Mapping:
 | `hvac.acStatus` | AC (`!= 0` on; absent stays unknown) | `climate.power_on` |
 | `hvac.remoteTemp` | Target temperature (tenths of degree) | `climate.target_temperature_c` |
 | `hvac.insideTemp` / `outsideTemp` | Cabin / outside temperature (tenths) | `climate.inside_temperature_c` / `outside_temperature_c` |
-| `hvac.insideHumidity` | Cabin absolute humidity (fixed-point tenths of a gram per cubic metre, `1-1000`; `0` is a no-reading placeholder and becomes unknown) | `climate.absolute_humidity` |
+| `hvac.insideHumidity` | Cabin absolute humidity (fixed-point tenths of a gram per cubic metre, `1-1000`; `0` is a no-reading placeholder and becomes unknown). For an S07 the scale is unverified, so the derived humidity stays unknown and the raw value remains in `raw_data` | `climate.absolute_humidity` |
 | `hvac.insideTemp` (same report) | Used with the absolute humidity to derive the percentage (Magnus) | `climate.relative_humidity` |
-| `hvac.insidePm25` / `insideAirQualityLevel` | Air quality | `climate.inside_pm25` / `air_quality_level` |
+| `hvac.insidePm25` / `insideAirQualityLevel` | Air quality; an S07 `insidePm25` of `1023` or above the plausible range (`> 1000`) becomes unknown | `climate.inside_pm25` / `air_quality_level` |
 | `hvac.defrostStatus` / `fanLevel` | Defrost / fan | `climate.defrost_on` / `fan_level` |
-| `lamp.highBeam`, `lowBeam`, `positionLamp`, `frontFoglamp`, `rearFoglamp`, `leftTurn`, `rightTurn` | Exterior lamps | `lamps.*` |
+| `lamp.highBeam`, `lowBeam`, `positionLamp`, `frontFoglamp`, `rearFoglamp`, `leftTurn`, `rightTurn` | Exterior lamps; an S07 value `3` is a per-field no-reading marker and becomes unknown while `0`/`1` keep their meaning | `lamps.*` (`Optional[bool]`) |
 | `window.windows[0..3]` | Front left, front right, rear left, rear right | `windows.*_open` |
 | `seat.leftFront` / `rightFront` | `heatStatus`, `ventStatus` | `seats.front_left` / `front_right` |
 | `seat.leftBack` / `rightBack` | `level` (heating) | `seats.rear_left` / `rear_right` |
@@ -387,6 +387,20 @@ Notes:
   S05 PHEV (`HEV` without `BEV`); the S05 BEV and a caller that omits `model_code` keep `600 A`.
   The tighter bound rejects the `400 A` reading observed on 2026-11-13 while the real current was
   about `17-18 A`, and keeps the PHEV's real peak of about `200 A`.
+- **S07 REST no-reading values:** the S07 sends `3` in lamp fields as a per-field no-reading
+  marker, even while the car is awake; it maps to unknown, not "on". `hvac.insidePm25` `1023` (the
+  10-bit ceiling) and any value above the plausible range (`> 1000`) also map to unknown. The raw
+  values stay in `raw_data`, and every other model keeps its previous lamp and PM2.5 mapping.
+- **S07 REST humidity:** the `insideHumidity` scale is unverified (percent, tenths of g/m³ and g/m³
+  are all possible: `12.0` at 18.0 °C derived ~7.8 %RH while the owner's app showed ~29 %).
+  `climate.absolute_humidity` and `climate.relative_humidity` therefore stay unknown for an S07
+  and the raw `insideHumidity` remains in `raw_data`. Other models keep the mapping above.
+- **S07 REST charging:** an AC session can report `chargeStatus` `1`, `acChargeCurrent` `0`,
+  `dcChargeGunConnectStatus` `1` and `dcChargeCurrent` `5.1`, which made the DC gun and current look
+  active. For an S07 `charger_connected` stays true, but `battery.dc_gun_connected` (`Optional[bool]`)
+  and `battery.dc_charge_current_a` stay `None` unless `chargeStatus` is `2` or `4`. Those two values
+  are the documented S05 enum, used provisionally because the S07 enum is unverified; the raw values
+  remain in `raw_data`, and the S05 mapping is unchanged.
 
 ## 8. Vehicle capabilities
 
@@ -399,8 +413,9 @@ function is non-fatal: authentication failures, rate limits and unavailable endp
 `None`; rejected body candidates are tried in turn.
 
 `VehicleCapabilities` exposes `raw_codes`, per-seat `seats` (`heating`/`ventilation`), `has_fuel`
-(the `#oilMileage` function code) and `trim_hint` (`max` when a front seat has ventilation, else
-`pro`, else `unknown`).
+(the `#oilMileage` function code) and `trim_hint` (the S05 hint: `max` when an S05 front-seat
+ventilation code is present, else `pro`, else `unknown`; the S07 alias codes populate the seat flags
+but do not change this hint).
 
 ## 9. Digital key (read-only)
 

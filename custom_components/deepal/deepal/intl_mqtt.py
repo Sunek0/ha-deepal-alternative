@@ -1,9 +1,11 @@
 """Supervised live MQTT session for the international Deepal platform.
 
 The one-shot exchange in :mod:`deepal.intl` is still the fallback. This module
-keeps one connection open for the ``protocolType: MQTT`` vehicles of an account,
-subscribes to their telemetry topics, logs in once and dispatches unsolicited
-reports without blocking the socket reader.
+keeps one connection open for the ``protocolType: MQTT`` and ``TLV`` vehicles of
+an account, subscribes to their telemetry topics, logs in once and dispatches
+unsolicited reports without blocking the socket reader. ``SDA-MQTT`` vehicles are
+handled by the SDA condition path and are not bootstrapped here; a ``TLV`` (S07)
+vehicle uses the live push while keeping the REST condition.
 
 The car publishes full snapshots and small deltas. The session accumulates the
 raw parameters per vehicle before parsing, so a two-field window report does
@@ -41,8 +43,9 @@ from .mqtt import (
     condition_request_services,
     config_mqtt_identity,
     drop_stale_s05_light_bits,
+    is_s07_model,
     new_request_id,
-    normalize_s05_params,
+    normalize_condition_params,
     parse_publish,
     parse_suback,
     read_packet,
@@ -61,6 +64,27 @@ StateCallback = Callable[[str, dict[str, Any]], None]
 RefreshCallback = Callable[[str], Awaitable[bool]]
 
 
+def _apply_report_timestamp(
+    params: dict[str, Any], payload: Mapping[str, Any]
+) -> None:
+    """Stamp an S07 report that carries no parameter timestamp.
+
+    The plain S07 ``sers`` parameters carry no ``lastUpdatedAt``. The envelope
+    ``dt`` is an ISO timestamp, so it is injected as ``lastUpdatedAt`` before
+    normalization; when it is absent the arrival time is used. ``st`` is not
+    used because its unit is not verified.
+    """
+    if any(
+        key in params for key in ("lastUpdatedTime", "lastUpdatedAt", "latestDate")
+    ):
+        return
+    sent_at = payload.get("dt")
+    if isinstance(sent_at, str) and sent_at.strip():
+        params["lastUpdatedAt"] = sent_at.strip()
+    else:
+        params["lastUpdatedAt"] = int(time.time() * 1000)
+
+
 @dataclass
 class _VehicleContext:
     """Per-vehicle bootstrap material and accumulated telemetry."""
@@ -71,6 +95,7 @@ class _VehicleContext:
     basic_info: dict[str, Any]
     login_did: str
     device_did: str
+    dids: tuple[str, ...] = ()
     accumulated: dict[str, Any] = field(default_factory=dict)
     latest_condition: Optional[VehicleCondition] = None
     last_report_timestamp: Optional[int] = None
@@ -612,6 +637,12 @@ class DeepalIntlMqttSession:
                     basic_info=basic_info,
                     login_did=topics.login_did,
                     device_did=topics.device_did,
+                    dids=topics.dids
+                    or tuple(
+                        did
+                        for did in (topics.login_did, topics.device_did)
+                        if did
+                    ),
                     model_code=vehicle.model_code,
                 )
             )
@@ -792,8 +823,12 @@ class DeepalIntlMqttSession:
                 )
                 return
             model_code = (
-                self.client._model_code_from_payload(payload) or context.model_code
+                self.client._model_code_from_payload(payload)
+                or context.model_code
+                or context.vehicle.series_code
             )
+            if is_s07_model(model_code):
+                _apply_report_timestamp(params, payload)
             pending_condition = (
                 pending is not None
                 and pending[2] == "condition"
@@ -900,11 +935,13 @@ class DeepalIntlMqttSession:
         source: str = "mqtt-push",
     ) -> VehicleCondition:
         raw = dict(context.accumulated)
+        effective_model_code = model_code or context.vehicle.series_code
+        normalized = normalize_condition_params(raw, effective_model_code)
         condition = self.client.parse_condition(
-            normalize_s05_params(raw, model_code=model_code),
+            normalized,
             context.vehicle.car_id,
             vin=context.vehicle.vin,
-            model_code=model_code,
+            model_code=effective_model_code,
         )
         location = find_location(raw)
         if location is not None:
@@ -922,17 +959,23 @@ class DeepalIntlMqttSession:
         basic = payload.get("b")
         if isinstance(basic, Mapping):
             car_id = basic.get("cid")
-            if isinstance(car_id, str) and car_id in self._contexts:
-                return self._contexts[car_id]
+            if isinstance(car_id, str):
+                # The S07 login/properties DIDs differ from the cloud car id;
+                # ``cid`` also names the DID on some envelopes.
+                if car_id in self._contexts:
+                    return self._contexts[car_id]
+                for context in self._contexts.values():
+                    if car_id in context.dids:
+                        return context
         did = payload.get("did")
         if isinstance(did, str):
             for context in self._contexts.values():
-                if did in (context.device_did, context.login_did):
+                if did in context.dids:
                     return context
         topic_did = topic_device_id(topic)
         if topic_did:
             for context in self._contexts.values():
-                if topic_did in (context.device_did, context.login_did):
+                if topic_did in context.dids:
                     return context
         if pending is not None:
             return self._contexts.get(pending[0])

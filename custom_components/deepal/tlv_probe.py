@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from homeassistant.components import persistent_notification
+from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.translation import async_get_translations
@@ -17,7 +18,11 @@ from homeassistant.helpers.translation import async_get_translations
 from .const import DOMAIN, VERSION
 from .deepal import DeepalIntlClient
 from .deepal.tlv_probe import DEFAULT_PROBE_SECONDS, probe_mqtt_vehicle
-from .diagnostics_capture import async_download_url, capture_directory
+from .diagnostics_capture import (
+    TLV_PROBE_PREFIX,
+    async_download_url,
+    capture_directory,
+)
 from .runtime_data import DeepalConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
@@ -107,7 +112,9 @@ def _report_text(
         "type": "probe_header",
         "created_at": datetime.now(UTC).isoformat(),
         "integration_version": VERSION,
-        "ha_version": getattr(getattr(hass, "config", None), "version", ""),
+        "ha_version": (
+            getattr(getattr(hass, "config", None), "version", "") or HA_VERSION
+        ),
         "entry_title": getattr(entry, "title", ""),
         "vehicle": _vehicle_summary(vehicle),
         "probe_seconds": report.get("seconds"),
@@ -133,7 +140,7 @@ async def async_write_probe_report(
     directory = capture_directory(hass, entry.entry_id)
     await hass.async_add_executor_job(_ensure_directory, directory)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
-    path = directory / f"deepal_tlv_probe_{stamp}.jsonl"
+    path = directory / f"{TLV_PROBE_PREFIX}{stamp}.jsonl"
     text = _report_text(hass, entry, vehicle, report, summary)
     await hass.async_add_executor_job(_write_private, path, text)
     return path

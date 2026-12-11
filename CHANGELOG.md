@@ -4,6 +4,47 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.9.2-b4 - 2026-12-11
+
+### Added
+
+- **Live MQTT telemetry for the S07 on the ASEAN cluster.** A `protocolType: TLV` vehicle now keeps
+  the supervised CA MQTT session open and overlays the car's unsolicited `car_condition` reports on
+  the REST snapshot. The live session covers every device id announced by `getConnConf`, so a report
+  published under a different id is routed correctly. REST remains the initial and fallback source
+  for the charge plan, charge limit and any field the push omits; remote commands stay on the signed
+  REST path and no MQTT command or wake is sent. Verified on an Australian S07; the European broker
+  is still pending validation and falls back to REST.
+
+### Improved
+
+- **S07 real-time connection test report.** The read-only probe now decodes the plain `sers` list,
+  records the envelope encoding and the non-sensitive signal keys, omits the JSON payload bytes,
+  reports a post-login broker close as a separate `broker_disconnected` result, and writes a clean
+  report that is no longer mixed with capture segments. The `ha_version` header is filled in and the
+  capture "delete all" action keeps probe reports while removing an entry deletes the full
+  diagnostics directory.
+
+### Fixed
+
+- **S07 REST no-reading values and charging fields.** Lamps reporting `3` are unknown instead of on;
+  PM2.5 `1023` and out-of-range values are unknown; the REST `window.openDegree` list feeds the
+  window-opening sensors; the S07 front-seat function codes are recognized. Cabin humidity stays
+  unknown while its scale is unverified, and the ambiguous DC gun/current fields are no longer shown
+  as a DC connection during AC charging. Trunk/front-lock `3` values keep the last REST state;
+  `3` is a per-signal no-reading value, not a sleep flag.
+- **Location option text.** The option no longer says European vehicles never report a location;
+  the ASEAN S07 returns it over REST when location sharing is enabled.
+
+### Notes
+
+- The S07 live session is opt-in (the existing live MQTT option). If the broker is unavailable, the
+  token is rejected or the payload is not JSON, the car stays on the REST condition without marking
+  the entities as failed. Run one Home Assistant instance with the live option enabled: a session
+  takeover from the app or another instance is handled by the shared conflict backoff.
+- `positionLamp=1` and seat `ventStatus=3` remain under owner evidence; the current mapping is
+  unchanged until they are confirmed.
+
 ## 1.9.2-b3 - 2026-12-09
 
 ### Fixed

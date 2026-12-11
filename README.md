@@ -48,10 +48,8 @@ models; Chinese SDA accounts can also be configured by pasting an access token.
 | Model | Notes |
 | --- | --- |
 | S05 EV / S05 PHEV | Telemetry and signed remote controls over MQTT and the REST API. |
-| S07 | Telemetry and signed remote controls through the REST API. |
+| S07 | Live MQTT push on the ASEAN car (`protocolType: TLV`) with the REST snapshot as the base and fallback; signed remote controls over REST. European broker validation pending. |
 | E07 | Only tested on SDA API. Telemetry through the REST API. |
-| SL03 | Not tested. Telemetry and signed remote controls through the REST API. |
-| L07 | Not tested. Telemetry and signed remote controls through the REST API. |
 
 ## Supported features
 
@@ -73,6 +71,14 @@ models; Chinese SDA accounts can also be configured by pasting an access token.
   connection open and publishes the car's unsolicited reports within seconds, merging partial
   deltas instead of waiting for the next poll. It is enabled by default and falls back to the
   one-shot exchange when it is disabled or the connection drops.
+- **Live MQTT push for the S07** (`protocolType: TLV`, verified on an ASEAN car): the same
+  supervised session receives the car's plain JSON `car_condition` report and overlays it on the
+  REST snapshot. REST remains the initial and fallback source and supplies the charge plan and,
+  when the push omits it, the charge limit; remote commands stay on the signed REST path and no
+  MQTT wake or condition request is sent. Unverified signals (`environmentalTemp`, `innerHumidity`,
+  `totalCurrent`, `totalVoltage`, `vehicleTemperature`, `chargeStatus`/`batteryChargeStatus`/
+  `dcStatus`) stay raw. `3` is a per-signal no-reading value, not a sleep state: `3` lamps are
+  unknown, while `3` on the trunk, front locks or charge state keeps the last REST value.
 - MQTT telemetry for MQTT-backed vehicles (S05) through the CA gateway, including the mileage
   fields, the dashboard warning lights (12 V battery, tire pressure, ABS, airbag, brake fluid,
   brakes, power steering, power limit, power system, traction battery low and coolant
@@ -104,8 +110,8 @@ models; Chinese SDA accounts can also be configured by pasting an access token.
 - While a charging session is open, the integration reads only the charging vehicles every 10
   minutes and stops as soon as the session closes.
 - Waking the vehicle can take up to 20 seconds before it reports again.
-- REST-backed and `SDA-MQTT` vehicles keep using the signed condition request; the MQTT wake is only
-  available for CA/MQTT vehicles.
+- REST-backed, `TLV` (S07 live push) and `SDA-MQTT` vehicles keep using the signed condition
+  request; the MQTT wake is only available for CA/MQTT vehicles.
 
 ### Remote controls
 
@@ -361,6 +367,11 @@ automation:
 - **A telemetry field is missing**: download the diagnostics from the device page and check
   `unmapped_mqtt_keys`; enable debug logging for `deepal_sdk` to see the candidate values in the
   Home Assistant log. Credentials, VIN and location-like values are redacted in the report.
+- **S07 live telemetry does not appear**: the S07 (`protocolType: TLV`) keeps the REST
+  snapshot when the broker is unavailable or rejects the account token, so charging fields and
+  commands keep working. The ASEAN car is verified; the European broker is still pending
+  validation, so an ES car may stay on REST. The session state and any connection error are shown
+  in the diagnostics report; the investigation note lists the confirmed and unverified signals.
 - **SDA vehicle (E07) remote controls or MQTT telemetry misbehave**: remote controls are not
   supported on the SDA platform yet. For telemetry or MQTT reports, the release ships two helpers
   under [`tools/`](tools): the [`sda-mqtt-probe`](tools/sda-mqtt-probe) runs on your computer with no

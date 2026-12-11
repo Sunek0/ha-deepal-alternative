@@ -66,7 +66,7 @@ from custom_components.deepal.deepal import (
     DeepalRateLimitError,
     VehicleCapabilities,
 )
-from custom_components.deepal.deepal.mqtt import MqttExchangeResult
+from custom_components.deepal.deepal.mqtt import MqttExchangeResult, normalize_s07_params
 from custom_components.deepal.vehicle_model import (
     is_bev,
     is_phev,
@@ -1249,6 +1249,118 @@ def test_charging_binary_sensor_exposes_the_session_attributes() -> None:
         coordinator, vehicle, descriptions["front_left_seat_heating"]
     )
     assert other.extra_state_attributes is None
+
+
+def test_s07_ac_charging_snapshot_does_not_show_a_dc_gun_or_current() -> None:
+    client = DeepalIntlClient.__new__(DeepalIntlClient)
+    condition = client.parse_condition(
+        {
+            "charge": {
+                "chargeStatus": 1,
+                "acChargeCurrent": 0,
+                "dcChargeGunConnectStatus": 1,
+                "dcChargeCurrent": 5.1,
+            }
+        },
+        "car-1",
+        model_code="C673",
+    )
+    coordinator = FakeCoordinator()
+    coordinator.data["car-1"] = condition
+    vehicle = _fake_vehicle()
+    descriptions = {d.key: d for d in binary_sensor.BINARY_SENSORS}
+    sensor_descriptions = {d.key: d for d in sensor.SENSORS}
+
+    dc_gun = binary_sensor.DeepalBinarySensor(
+        coordinator, vehicle, descriptions["dc_gun_connected"]
+    )
+    dc_current = sensor.DeepalSensor(
+        coordinator, vehicle, sensor_descriptions["dc_charge_current"]
+    )
+    charge_mode = sensor.DeepalChargeModeSensor(coordinator, vehicle)
+
+    assert dc_gun.is_on is None
+    assert dc_current.native_value is None
+    assert charge_mode.native_value == "ac"
+    assert condition.raw_data["charge"]["dcChargeCurrent"] == 5.1
+
+
+def test_s07_mqtt_snapshot_feeds_confirmed_entities_and_keeps_raw_values() -> None:
+    client = DeepalIntlClient.__new__(DeepalIntlClient)
+    raw = {
+        "soc": 48,
+        "vehicleSpeed": 72,
+        "chargeSoc": 90,
+        "obcChrgInpAcI": 6.2,
+        "environmentalTemp": 155,
+        "innerHumidity": 12,
+        "totalCurrent": 8.5,
+        "totalVoltage": 395,
+    }
+    condition = client.parse_condition(
+        normalize_s07_params(raw),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+    condition.mqtt_raw_data = raw
+    coordinator = FakeCoordinator()
+    coordinator.data["car-1"] = condition
+    vehicle = _model_vehicle(
+        "car-1",
+        series_name="S07",
+        series_code="C673-EU",
+        model_code="SC6471EAHBEV",
+    )
+    descriptions = {d.key: d for d in sensor.SENSORS}
+
+    def value(key: str):
+        return sensor.DeepalSensor(
+            coordinator, vehicle, descriptions[key]
+        ).native_value
+
+    assert value("speed") == 72
+    assert value("charge_limit") == 90
+    assert value("outside_temperature") is None
+    assert value("cabin_humidity") is None
+    assert value("absolute_humidity") is None
+    assert value("inside_temperature") is None
+    assert value("charge_status") is None
+    assert condition.mqtt_raw_data["environmentalTemp"] == 155
+    assert condition.mqtt_raw_data["innerHumidity"] == 12
+    assert condition.mqtt_raw_data["totalCurrent"] == 8.5
+    assert condition.mqtt_raw_data["totalVoltage"] == 395
+
+
+def test_unknown_lamp_and_dc_gun_render_unknown() -> None:
+    coordinator = FakeCoordinator()
+    vehicle = _fake_vehicle()
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    coordinator.data["car-1"] = condition
+    descriptions = {d.key: d for d in binary_sensor.BINARY_SENSORS}
+
+    high_beam = binary_sensor.DeepalBinarySensor(
+        coordinator, vehicle, descriptions["high_beam"]
+    )
+    position_lamp = binary_sensor.DeepalBinarySensor(
+        coordinator, vehicle, descriptions["position_lamp"]
+    )
+    dc_gun = binary_sensor.DeepalBinarySensor(
+        coordinator, vehicle, descriptions["dc_gun_connected"]
+    )
+
+    condition.lamps.high_beam = None
+    condition.lamps.position_lamp = None
+    condition.battery.dc_gun_connected = None
+    assert high_beam.is_on is None
+    assert position_lamp.is_on is None
+    assert dc_gun.is_on is None
+
+    condition.lamps.high_beam = True
+    condition.lamps.position_lamp = False
+    condition.battery.dc_gun_connected = False
+    assert high_beam.is_on is True
+    assert position_lamp.is_on is False
+    assert dc_gun.is_on is False
 
 
 def test_seat_and_steering_entity_contract() -> None:
@@ -3779,6 +3891,8 @@ def test_charge_mode_sensor_derives_the_type() -> None:
     condition.battery.dc_gun_connected = True
     assert entity.native_value == "dc"
     condition.battery.dc_gun_connected = False
+    assert entity.native_value is None
+    condition.battery.dc_gun_connected = None
     assert entity.native_value is None
 
 

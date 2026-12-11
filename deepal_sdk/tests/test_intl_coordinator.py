@@ -28,6 +28,7 @@ from custom_components.deepal.coordinator import (
     WakeResult,
 )
 from custom_components.deepal.deepal.models import TireStatus, TiresCondition
+from custom_components.deepal.deepal.mqtt import normalize_s07_params
 from custom_components.deepal.deepal import (
     AuthToken,
     BatteryCondition,
@@ -261,6 +262,16 @@ def _s05_vehicle() -> Vehicle:
         vin="VIN",
         protocol_type="MQTT",
         model_code="SC6464AAKBEV",
+    )
+
+
+def _s07_vehicle() -> Vehicle:
+    return Vehicle(
+        car_id="car-1",
+        vin="VIN",
+        series_name="S07",
+        protocol_type="TLV",
+        model_code="SC6471EAHBEV",
     )
 
 
@@ -5224,6 +5235,319 @@ async def test_poll_does_not_replace_a_newer_pushed_condition(monkeypatch):
     assert data["car-1"].last_updated_timestamp == 2000
     assert data["car-1"].battery.charge_plan_id == "9"
     assert data["car-1"].battery.charge_schedule_start == "0100"
+
+
+@pytest.mark.asyncio
+async def test_tlv_uses_rest_condition_but_is_a_live_push_vehicle():
+    client = _FakeIntlClient([])
+    coordinator, _updates = _coordinator(client)
+    s07 = _s07_vehicle()
+    coordinator.vehicles = [s07]
+
+    assert client.is_mqtt_vehicle(s07) is True
+    assert client.has_live_push(s07) is True
+    assert client.uses_mqtt_condition(s07) is False
+    assert coordinator._uses_mqtt(s07) is False
+    assert coordinator._has_live_push(s07) is True
+
+    sda = Vehicle(
+        car_id="car-2", vin="VIN-2", protocol_type="SDA-MQTT"
+    )
+    assert coordinator._has_live_push(sda) is False
+    assert client.has_live_push(sda) is False
+
+    condition = await coordinator._async_fetch_condition("car-1")
+
+    assert condition.car_id == "car-1"
+    assert "condition" in client.events
+    assert "mqtt_condition" not in client.events
+    assert client.mqtt_sda_flags == []
+    assert client.condition_model_codes == ["SC6471EAHBEV"]
+
+
+@pytest.mark.asyncio
+async def test_tlv_refresh_uses_the_signed_rest_inquiry_without_a_wake():
+    client = _FakeIntlClient([])
+    coordinator, _updates = _coordinator(client)
+    coordinator.vehicles = [_s07_vehicle()]
+
+    result = await coordinator.async_refresh_vehicle("car-1")
+
+    assert result is WakeResult.NOT_NEEDED
+    assert "condition_inquiry" in client.events
+    assert "wake" not in client.events
+    assert "mqtt_condition" not in client.events
+    assert client.wake_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_tlv_command_preparation_does_not_wake_over_mqtt():
+    client = _FakeIntlClient([])
+    coordinator, _updates = _coordinator(client)
+    coordinator.vehicles = [_s07_vehicle()]
+
+    await coordinator._async_prepare_pin_command("car-1")
+
+    assert client.wake_calls == 0
+    assert client.events == []
+
+
+@pytest.mark.asyncio
+async def test_tlv_live_push_overlays_and_keeps_rest_only_fields():
+    client = _FakeIntlClient([])
+    base = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(
+            soc_percentage=40,
+            charge_plan_id="9",
+            charge_schedule_start="0100",
+            charge_schedule_end="0200",
+            charge_limit_percent=80,
+            charging_status="1",
+        ),
+        last_updated_timestamp=1000,
+    )
+    base.doors.trunk_open = True
+    coordinator, updates = _coordinator(client, data={"car-1": base})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    raw = {
+        "lastUpdatedAt": 1001000,
+        "soc": 48,
+        "vehicleSpeed": 72,
+        "chargeSoc": 90,
+        "chargeStatus": 3,
+        "trunk": 3,
+    }
+    pushed = client.parse_condition(
+        normalize_s07_params(raw),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+    pushed.mqtt_raw_data = raw
+    pushed.condition_source = "mqtt-push"
+    coordinator._on_live_condition("car-1", pushed)
+    await asyncio.sleep(0.7)
+
+    latest = updates[-1]["car-1"]
+    assert latest.battery.soc_percentage == 48
+    assert latest.speed_kmh == 72
+    assert latest.battery.charge_limit_percent == 90
+    assert latest.battery.charge_plan_id == "9"
+    assert latest.battery.charge_schedule_start == "0100"
+    assert latest.battery.charge_schedule_end == "0200"
+    # chargeStatus 3 is the unverified no-reading value: REST wins.
+    assert latest.battery.charging_status == "1"
+    # trunk 3 keeps the last REST value.
+    assert latest.doors.trunk_open is True
+
+
+@pytest.mark.asyncio
+async def test_tlv_poll_merge_uses_has_live_push(monkeypatch):
+    client = _FakeIntlClient([])
+    newer = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(soc_percentage=72),
+        last_updated_timestamp=2000,
+    )
+    newer.speed_kmh = 72
+    older = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(
+            soc_percentage=40,
+            charge_plan_id="9",
+            charge_schedule_start="0100",
+            charge_schedule_end="0200",
+            charge_schedule_enabled=True,
+            charge_limit_percent=80,
+        ),
+        last_updated_timestamp=1000,
+    )
+    coordinator, _updates = _coordinator(client, data={"car-1": newer})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    async def noop() -> None:
+        return None
+
+    async def fake_fetch() -> dict[str, VehicleCondition]:
+        return {"car-1": older}
+
+    monkeypatch.setattr(coordinator, "_async_load_snapshot", noop)
+    monkeypatch.setattr(coordinator, "_async_maybe_refresh_tokens", noop)
+    monkeypatch.setattr(coordinator, "_async_fetch", fake_fetch)
+
+    data = await coordinator._async_update_data()
+
+    assert data["car-1"].speed_kmh == 72
+    assert data["car-1"].battery.soc_percentage == 72
+    assert data["car-1"].battery.charge_plan_id == "9"
+    assert data["car-1"].battery.charge_limit_percent == 80
+
+
+@pytest.mark.asyncio
+async def test_tlv_rest_poll_updates_the_charging_state_and_trunk():
+    client = _FakeIntlClient([])
+    base = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(charging_status="3"),
+        last_updated_timestamp=1000,
+    )
+    base.doors.trunk_open = False
+    coordinator, _updates = _coordinator(client, data={"car-1": base})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    rest = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(charging_status="1"),
+        last_updated_timestamp=2000,
+    )
+    rest.doors.trunk_open = True
+    rest.raw_data = {
+        "door": {"trunk": 1, "doors": [0, 0, 0, 0]},
+        "charge": {"chargeStatus": 1},
+    }
+
+    merged = coordinator._merge_condition("car-1", rest)
+
+    assert merged.battery.charging_status == "1"
+    assert merged.doors.trunk_open is True
+
+
+@pytest.mark.asyncio
+async def test_s07_front_lock_no_reading_keeps_the_rest_locked_state():
+    client = _FakeIntlClient([])
+    base = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        last_updated_timestamp=1000,
+    )
+    base.doors.driver_locked = True
+    base.doors.passenger_locked = True
+    base.doors.locked = True
+    coordinator, _updates = _coordinator(client, data={"car-1": base})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    raw = {"lastUpdatedAt": 1001000, "driverDoorLock": 3}
+    pushed = client.parse_condition(
+        normalize_s07_params(raw),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+    pushed.mqtt_raw_data = raw
+    pushed.condition_source = "mqtt-push"
+
+    merged = coordinator._merge_condition("car-1", pushed)
+
+    assert merged.doors.locked is True
+    assert merged.doors.driver_locked is True
+
+
+@pytest.mark.asyncio
+async def test_s07_push_keeps_the_rest_climate_values():
+    client = _FakeIntlClient([])
+    base = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        last_updated_timestamp=1000,
+    )
+    base.climate.inside_temperature_c = 18.0
+    base.climate.outside_temperature_c = 10.0
+    base.climate.absolute_humidity = 12.0
+    base.climate.relative_humidity = 20.0
+    base.climate.target_temperature_c = 22.5
+    base.climate.fan_level = 3
+    base.climate.inside_pm25 = 35.0
+    coordinator, _updates = _coordinator(client, data={"car-1": base})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    raw = {
+        "lastUpdatedAt": 1001000,
+        "environmentalTemp": 155,
+        "vehicleTemperature": 22,
+        "innerHumidity": 12,
+        "insidePm25": 1023,
+    }
+    pushed = client.parse_condition(
+        normalize_s07_params(raw),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+    pushed.mqtt_raw_data = raw
+    pushed.condition_source = "mqtt-push"
+
+    merged = coordinator._merge_condition("car-1", pushed)
+
+    assert merged.climate.inside_temperature_c == 18.0
+    assert merged.climate.outside_temperature_c == 10.0
+    assert merged.climate.absolute_humidity == 12.0
+    assert merged.climate.relative_humidity == 20.0
+    assert merged.climate.target_temperature_c == 22.5
+    assert merged.climate.fan_level == 3
+    assert merged.climate.inside_pm25 == 35.0
+
+
+@pytest.mark.asyncio
+async def test_tlv_push_stream_does_not_starve_the_rest_only_fields(monkeypatch):
+    client = _FakeIntlClient([])
+    base = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(charge_plan_id="1", charge_limit_percent=80),
+        last_updated_timestamp=1000,
+    )
+    coordinator, updates = _coordinator(client, data={"car-1": base})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    for index in range(3):
+        raw = {
+            "lastUpdatedAt": (1001 + index) * 1000,
+            "vehicleSpeed": 40 + index,
+        }
+        pushed = client.parse_condition(
+            normalize_s07_params(raw),
+            "car-1",
+            model_code="SC6471EAHBEV",
+        )
+        pushed.mqtt_raw_data = raw
+        pushed.condition_source = "mqtt-push"
+        coordinator._on_live_condition("car-1", pushed)
+        await asyncio.sleep(0.6)
+
+    assert updates
+    assert updates[-1]["car-1"].speed_kmh == 42
+
+    rest = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(
+            charge_plan_id="2",
+            charge_schedule_start="0300",
+            charge_schedule_end="0400",
+            charge_limit_percent=85,
+        ),
+        last_updated_timestamp=2000,
+    )
+
+    async def noop() -> None:
+        return None
+
+    async def fake_fetch() -> dict[str, VehicleCondition]:
+        return {"car-1": rest}
+
+    monkeypatch.setattr(coordinator, "_async_load_snapshot", noop)
+    monkeypatch.setattr(coordinator, "_async_maybe_refresh_tokens", noop)
+    monkeypatch.setattr(coordinator, "_async_fetch", fake_fetch)
+
+    data = await coordinator._async_update_data()
+
+    assert data["car-1"].battery.charge_plan_id == "2"
+    assert data["car-1"].battery.charge_schedule_start == "0300"
+    assert data["car-1"].battery.charge_schedule_end == "0400"
 
 
 @pytest.mark.asyncio

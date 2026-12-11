@@ -22,6 +22,20 @@ SEAT_VENT_FUNCTION_CODES = {
     "rear_right": "#RightRearSeatVent",
 }
 
+# The S07 gateway spells the front-seat functions with its own code family:
+# ``DriverSeatHeater*``/``FronSeatHeater*`` for heating and
+# ``DriverSeatVentilator*``/``FronSeatVentilation*`` for ventilation. The
+# ``SW`` and ``Level`` suffixes both mean the function exists. ``Driver`` is the
+# front-left position and ``Fron`` (a gateway typo) the front-right one. The
+# rear ``#heat3``/``#vent3`` codes stay unmapped because their position is not
+# verified.
+S07_FRONT_SEAT_FUNCTION_PREFIXES = {
+    ("front_left", "heating"): "DriverSeatHeater",
+    ("front_right", "heating"): "FronSeatHeater",
+    ("front_left", "ventilation"): "DriverSeatVentilator",
+    ("front_right", "ventilation"): "FronSeatVentilation",
+}
+
 # Charge-limit function codes: the S05 PHEV reports them (its AC charge limit
 # can be set) while the S05 EV does not. The backend serves them with and
 # without a leading ``#``, so they are matched normalized.
@@ -97,15 +111,32 @@ class VehicleCapabilities(BaseModel):
         """Build the typed capabilities from the raw function code list."""
         known = {str(code) for code in codes}
         normalized = {_normalized_code(code) for code in codes}
+
+        def supports_s07_seat_function(position: str, function: str) -> bool:
+            raw_prefix = S07_FRONT_SEAT_FUNCTION_PREFIXES.get((position, function))
+            if raw_prefix is None:
+                return False
+            prefix = _normalized_code(raw_prefix)
+            return any(code.startswith(prefix) for code in normalized)
+
         seats = {
             position: SeatCapabilities(
-                heating=heat_code in known,
-                ventilation=SEAT_VENT_FUNCTION_CODES[position] in known,
+                heating=(
+                    heat_code in known
+                    or supports_s07_seat_function(position, "heating")
+                ),
+                ventilation=(
+                    SEAT_VENT_FUNCTION_CODES[position] in known
+                    or supports_s07_seat_function(position, "ventilation")
+                ),
             )
             for position, heat_code in SEAT_HEAT_FUNCTION_CODES.items()
         }
-        front_ventilation = (
-            seats["front_left"].ventilation or seats["front_right"].ventilation
+        # ``trim_hint`` is S05-only: derive it from the original S05 ventilation
+        # codes so an S07 alias never flips the S05 trim.
+        front_ventilation = any(
+            SEAT_VENT_FUNCTION_CODES[position] in known
+            for position in ("front_left", "front_right")
         )
         return cls(
             raw_codes=[str(code) for code in codes],
@@ -140,7 +171,13 @@ class BatteryCondition(BaseModel):
     remaining_range_km: Optional[int] = Field(default=None, description="Estimated remaining range in km")
     charging_status: Optional[str] = Field(default=None, description="Charging / Discharging / Idle")
     charger_connected: bool = Field(default=False, description="Is charging cable plugged in")
-    dc_gun_connected: bool = Field(default=False, description="Is the DC charging gun connected")
+    dc_gun_connected: Optional[bool] = Field(
+        default=False,
+        description=(
+            "Is the DC charging gun connected; None when the vehicle did not "
+            "report a confirmed DC state"
+        ),
+    )
     ac_gun_connected: Optional[bool] = Field(
         default=None,
         description="Is the AC charging gun connected; None when the vehicle did not report it",
@@ -268,14 +305,14 @@ class WarningLightsCondition(BaseModel):
 
 
 class LampsCondition(BaseModel):
-    """Exterior lamp status."""
-    high_beam: bool = False
-    low_beam: bool = False
-    position_lamp: bool = False
-    front_fog: bool = False
-    rear_fog: bool = False
-    left_turn: bool = False
-    right_turn: bool = False
+    """Exterior lamp status; ``None`` when the vehicle reports no reading."""
+    high_beam: Optional[bool] = False
+    low_beam: Optional[bool] = False
+    position_lamp: Optional[bool] = False
+    front_fog: Optional[bool] = False
+    rear_fog: Optional[bool] = False
+    left_turn: Optional[bool] = False
+    right_turn: Optional[bool] = False
 
 
 class VehicleCondition(BaseModel):

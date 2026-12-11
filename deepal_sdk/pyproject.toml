@@ -10,7 +10,7 @@ authors = [
     { name = "David Barreiro", email = "dbarreiro@example.com" }
 ]
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 dependencies = [
     "httpx>=0.25.0",
     "pydantic>=2.0.0",
@@ -21,6 +21,7 @@ dependencies = [
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
+    "ruff>=0.17.6",
 ]
 ha = [
     "homeassistant>=2026.11.0",

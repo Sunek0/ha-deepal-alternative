@@ -45,7 +45,10 @@ from .deepal.mqtt import (
     REST_SUBSYSTEM_WARNING_KEYS,
     S05_CHARGE_GUN_KEYS,
     S05_DC_GUN_KEYS,
+    S07_NO_READING_VALUE,
+    _as_int,
     is_s05_model,
+    is_s07_model,
     rest_subsystem_warnings,
 )
 from .const import (
@@ -1510,8 +1513,13 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 condition.longitude = previous.longitude
             self._retain_unknown_warnings(condition, previous)
             _retain_unreported_groups(previous, condition, pending)
-            _retain_odometer(previous, condition)
             vehicle = self._vehicle(vehicle_id)
+            if vehicle is not None and (
+                is_s07_model(vehicle.model_code)
+                or is_s07_model(vehicle.series_code)
+            ):
+                self._retain_s07_no_readings(previous, condition)
+            _retain_odometer(previous, condition)
             phev = vehicle is not None and is_s05_phev(vehicle)
             # S05 PHEV: only restore the end with the start; a start without an
             # end is a "continue to full charge" plan, not a missing value.
@@ -1569,6 +1577,67 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 condition.climate.defrost_on = previous.climate.defrost_on
             _retain_seat_levels(previous.seats, condition.seats, pending)
         return condition
+
+    @staticmethod
+    def _retain_s07_no_readings(
+        previous: VehicleCondition, condition: VehicleCondition
+    ) -> None:
+        """Keep the REST values the S07 marks as "no reading".
+
+        The S07 sends ``3`` for the trunk, the front lock fields and the
+        unverified charging state while the car is awake; ``3`` is a per-signal
+        no-reading marker, not a sleep flag. The normalizer leaves those fields
+        unknown, so this restores the last REST value instead of publishing a
+        parser default. The MQTT report never replaces the charging state until
+        the S07 enum is verified.
+        """
+        raw = condition.mqtt_raw_data
+        if not raw:
+            # A REST condition is the source of truth for these fields; only an
+            # MQTT report goes through the no-reading retention.
+            return
+        if _as_int(raw.get("trunk")) == S07_NO_READING_VALUE:
+            condition.doors.trunk_open = previous.doors.trunk_open
+        driver_retained = (
+            _as_int(raw.get("driverDoorLock")) == S07_NO_READING_VALUE
+        )
+        passenger_retained = (
+            _as_int(raw.get("passengerDoorLock")) == S07_NO_READING_VALUE
+        )
+        if driver_retained:
+            condition.doors.driver_locked = previous.doors.driver_locked
+        if passenger_retained:
+            condition.doors.passenger_locked = previous.doors.passenger_locked
+        if driver_retained or passenger_retained:
+            # ``parse_condition`` sets ``locked`` and the per-side flags from
+            # ``lock == 0`` (they are equal, not opposite).
+            if condition.doors.driver_locked is not None:
+                condition.doors.locked = condition.doors.driver_locked
+            elif condition.doors.passenger_locked is not None:
+                condition.doors.locked = condition.doors.passenger_locked
+            else:
+                condition.doors.locked = previous.doors.locked
+        condition.battery.charging_status = previous.battery.charging_status
+
+        # The S07 report does not verify these climate values. The normalizer
+        # leaves them unknown, so the last REST value is kept when there is one.
+        climate = condition.climate
+        previous_climate = previous.climate
+        climate.inside_temperature_c = previous_climate.inside_temperature_c
+        climate.outside_temperature_c = previous_climate.outside_temperature_c
+        climate.absolute_humidity = previous_climate.absolute_humidity
+        climate.relative_humidity = previous_climate.relative_humidity
+        if "airConditioningSetTemperature" not in raw:
+            climate.target_temperature_c = (
+                previous_climate.target_temperature_c
+            )
+        if not any(
+            key in raw
+            for key in ("frontReqWindLevel", "airConditioningHairRatings")
+        ):
+            climate.fan_level = previous_climate.fan_level
+        if climate.inside_pm25 is None:
+            climate.inside_pm25 = previous_climate.inside_pm25
 
     def _retain_valid_tire_pressures(
         self,
@@ -1651,7 +1720,12 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         return condition.last_updated_timestamp > current.last_updated_timestamp
 
     def _uses_mqtt(self, vehicle: Vehicle) -> bool:
-        """Return whether this vehicle should use the MQTT telemetry path.
+        """Return whether this vehicle should use the MQTT condition path.
+
+        Only the S05 ``MQTT`` and ``SDA-MQTT`` protocols request their condition
+        over MQTT. A ``TLV`` vehicle (S07) is a live-push vehicle: it keeps the
+        REST condition and must never call ``s05_mqtt_condition`` or publish an
+        MQTT wake.
 
         MQTT needs the account user id returned by login; without it (today,
         entries configured with pasted tokens) the REST condition is used so the
@@ -1659,7 +1733,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         """
         if not isinstance(self.client, DeepalIntlClient):
             return False
-        if not self.client.is_mqtt_vehicle(vehicle):
+        if not self.client.uses_mqtt_condition(vehicle):
             return False
         if not self.client.user_id:
             warned = getattr(self, "_mqtt_user_id_warned", None)
@@ -1675,6 +1749,19 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 )
             return False
         return True
+
+    def _has_live_push(self, vehicle: Vehicle) -> bool:
+        """Return whether the vehicle may deliver unsolicited MQTT reports.
+
+        This is the predicate for the push merge/coalescing paths. It is true
+        for ``MQTT`` and for ``TLV`` even though ``_uses_mqtt`` is false: the S07
+        push covers the REST-only fields through the overlay, and the REST poll
+        must not replace it while it is in flight. ``SDA-MQTT`` is excluded
+        because the live session does not bootstrap it.
+        """
+        if not isinstance(self.client, DeepalIntlClient):
+            return False
+        return self.client.has_live_push(vehicle)
 
     async def _async_maybe_refresh_tokens(self) -> None:
         """Refresh proactively when the token is close to expiry.
@@ -2159,7 +2246,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             if (
                 current is not None
                 and vehicle is not None
-                and self._uses_mqtt(vehicle)
+                and self._has_live_push(vehicle)
                 and (
                     self._is_older_condition(current, condition)
                     or (

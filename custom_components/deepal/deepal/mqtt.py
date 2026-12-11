@@ -44,6 +44,24 @@ SDA_CONDITION_SERVICE = "CarCondition"
 SDA_CONDITION_COMMAND = "Get_CarCondition"
 SDA_SERVICE_CODES = (SDA_CONDITION_SERVICE, SDA_CONDITION_COMMAND)
 
+
+def is_condition_service_code(code: Any) -> bool:
+    """Return whether a service code names a known condition service.
+
+    Used by the client's plain service-list decoder and by the TLV probe to
+    summarize a plain ``sers`` service list: only a non-empty code from the S05
+    or SDA family qualifies. ``S05_SERVICE_CODES`` retains a ``None`` entry for
+    compatibility with older payloads, but it is not a wildcard here, so an item
+    without a code is not a condition service. The encrypted S05 path keeps its
+    own membership check.
+    """
+    return (
+        isinstance(code, str)
+        and bool(code)
+        and (code in S05_SERVICE_CODES or code in SDA_SERVICE_CODES)
+    )
+
+
 # The app's condition sections (CarConditionStrategy.buildStrategy), used as the
 # SignalList probe for SDA vehicles.
 SDA_CONDITION_SECTIONS = (
@@ -749,6 +767,7 @@ class MqttTopics:
     subscriptions: tuple[str, ...] = ()
     login_did: Optional[str] = None
     device_did: Optional[str] = None
+    dids: tuple[str, ...] = ()
 
     @property
     def did(self) -> Optional[str]:
@@ -1103,6 +1122,12 @@ def resolve_mqtt_topics(
     """
     entries = _config_topic_entries(config)
 
+    configured_dids: list[str] = []
+    for topic, _msg_type, _direction in entries:
+        topic_did = topic_device_id(topic)
+        if topic_did and topic_did not in configured_dids:
+            configured_dids.append(topic_did)
+
     selected: dict[str, str] = {}
     subscriptions: list[str] = []
     for topic, msg_type, direction in entries:
@@ -1179,6 +1204,20 @@ def resolve_mqtt_topics(
         if topic:
             subscriptions.append(topic)
 
+    dids = tuple(
+        value
+        for value in dict.fromkeys(
+            (
+                *configured_dids,
+                login_did,
+                device_did,
+                explicit_did,
+                did,
+            )
+        )
+        if value
+    )
+
     return MqttTopics(
         login_publish=selected.get("login_publish"),
         login_subscribe=selected.get("login_subscribe"),
@@ -1188,6 +1227,7 @@ def resolve_mqtt_topics(
         subscriptions=tuple(dict.fromkeys(subscriptions)),
         login_did=login_did,
         device_did=device_did,
+        dids=dids,
     )
 
 
@@ -2299,13 +2339,28 @@ def is_s05_model(model_code: Any) -> bool:
     The S05 family uses the ``SC6460`` (PHEV) and ``SC6464`` (BEV) model codes
     and the ``C857`` series code. The check normalizes the alphanumerics so a
     series name (``S05``), a series code (``C857-EU``) or a model code with
-    punctuation still matches. Other models (for example the S07 ``SC6501``)
+    punctuation still matches. Other models (for example the E07 ``SC6501``)
     return false.
     """
     text = "".join(
         character for character in str(model_code or "").upper() if character.isalnum()
     )
     return "S05" in text or text.startswith("SC646") or "C857" in text
+
+
+def is_s07_model(model_code: Any) -> bool:
+    """Return whether a wire model or series code identifies an S07.
+
+    The S07 family uses the ``C673`` series code (``C673-ASE``) and the
+    ``SC6471`` model code (``SC6471EAHBEV``). The check normalizes the
+    alphanumerics so a series name (``S07``), a series code with punctuation or
+    a lower-case value still matches. ``SC6501`` is the E07 (``CD701-G2``), not
+    an S07, and does not match.
+    """
+    text = "".join(
+        character for character in str(model_code or "").upper() if character.isalnum()
+    )
+    return "S07" in text or text.startswith("SC6471") or "C673" in text
 
 
 def _gun_code_connected(value: Any) -> Optional[bool]:
@@ -2592,6 +2647,130 @@ def normalize_s05_params(
             },
         },
     }
+
+
+# S07 plausibility bounds for the unverified ``vehicleSpeed`` unit. The first
+# beta only publishes a speed inside a plausible km/h range; anything else stays
+# unknown and raw.
+S07_MIN_SPEED_KMH = 0.0
+S07_MAX_SPEED_KMH = 300.0
+# Per-field no-reading sentinels the S07 modules publish while the car is awake.
+S07_NO_READING_VALUE = 3
+S07_PM25_SENTINEL = 1023.0
+
+
+def _s07_speed(value: Any) -> Optional[float]:
+    """Return an S07 speed inside the plausible km/h range, else unknown."""
+    speed = _as_float(value)
+    if speed is None or not S07_MIN_SPEED_KMH <= speed <= S07_MAX_SPEED_KMH:
+        return None
+    return speed
+
+
+def _s07_pm25(value: Any) -> Optional[float]:
+    """Return the cabin PM2.5, or None for the ``1023`` no-reading value."""
+    reading = _as_float(value)
+    if reading is None or reading >= S07_PM25_SENTINEL:
+        return None
+    return reading
+
+
+def _s07_gun_state(value: Any) -> Optional[bool]:
+    """Map an S07 gun ``0``/``1`` field; any other value is unknown."""
+    code = _as_int(value)
+    if code not in (0, 1):
+        return None
+    return code == 1
+
+
+def normalize_s07_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Map an S07 plain MQTT report into the shared condition shape.
+
+    The S07 shares the S05 JSON envelope and most parameter groups, so the
+    shared mapping provides doors, windows, lamps, tires, seats and climate.
+    The S07-only rules are applied afterwards:
+
+    - ``chargeSoc`` is the charge limit, not the state of charge.
+    - ``obcChrgInpAcI`` is the AC charge current.
+    - ``vehicleSpeed`` is only published inside a plausible km/h range.
+    - ``carStatus`` and ``connectStatus`` are the REST vehicle-status fields.
+    - ``frontReqWindLevel`` is the fan level.
+    - ``environmentalTemp``, ``innerHumidity``, ``totalCurrent``,
+      ``totalVoltage`` and ``vehicleTemperature`` stay raw: their scale is not
+      verified, so no outside temperature, humidity or power is invented.
+    - ``chargeStatus``/``batteryChargeStatus``/``dcStatus`` never replace the
+      REST charging state; the coordinator keeps the last REST value.
+    - ``3`` is a per-signal no-reading marker for lamps, trunk and the front
+      locks; ``155``/``1023``/``8191`` are sentinels. A report is not a sleep
+      flag: the values it does carry are still mapped. The raw lamp ``3`` stays
+      in the normalized lamp group so ``parse_condition`` maps it to unknown
+      instead of ``False``. Seat ``6`` keeps the shared S05 mapping to off.
+    """
+    normalized = normalize_s05_params(params, model_code=None)
+
+    status = normalized["vehicleStatus"]
+    status["speed"] = _s07_speed(params.get("vehicleSpeed"))
+    status["status"] = _as_int(params.get("carStatus"))
+    status["connectStatus"] = _as_int(params.get("connectStatus"))
+
+    hvac = normalized["hvac"]
+    # The scales are unverified: keep vehicleTemperature and innerHumidity raw
+    # in mqtt_raw_data instead of publishing a guessed temperature or humidity.
+    hvac["insideTemp"] = None
+    hvac["insideHumidity"] = None
+    # environmentalTemp (155) is not the outside temperature.
+    hvac["outsideTemp"] = None
+    hvac["insidePm25"] = _s07_pm25(_first(params, "insidePm25", "pm25"))
+    hvac["fanLevel"] = _as_int(
+        _first(params, "frontReqWindLevel", "airConditioningHairRatings")
+    )
+
+    charge = normalized["charge"]
+    charge["chargeStatus"] = None
+    charge["maxSocPercent"] = _as_int(params.get("chargeSoc"))
+    # Only the AC input current is confirmed; the inherited S05 active current
+    # comes from ``BattACChrgInCurr``/``BattDCChrgInCurr``, which the S07 signal
+    # table does not verify.
+    charge["chargeCurrent"] = None
+    charge["acChargeCurrent"] = clean_charge_current_magnitude(
+        params.get("obcChrgInpAcI"), "obcChrgInpAcI"
+    )
+    charge["dcChargeCurrent"] = None
+    charge["remainChargeTime"] = _as_charge_time(
+        _first(params, "remainChargeTime", "chargDeltMins")
+    )
+    ac_gun = _s07_gun_state(params.get("acChargeGunConnectionState"))
+    dc_gun = _s07_gun_state(_first(params, *S05_DC_GUN_KEYS))
+    charge["acChargeGunConnectStatus"] = ac_gun
+    charge["dcChargeGunConnectStatus"] = dc_gun
+    charge["chargeConStatus"] = (
+        bool(ac_gun or dc_gun) if ac_gun is not None or dc_gun is not None else None
+    )
+
+    door = normalized["door"]
+    if _as_int(params.get("trunk")) == S07_NO_READING_VALUE:
+        door["trunk"] = None
+    for key, lock_field in (
+        ("driverDoorLock", "driverLock"),
+        ("passengerDoorLock", "passengerLock"),
+    ):
+        if _as_int(params.get(key)) == S07_NO_READING_VALUE:
+            door[lock_field] = None
+
+    return normalized
+
+
+def normalize_condition_params(
+    params: dict[str, Any], model_code: Optional[str]
+) -> dict[str, Any]:
+    """Normalize an MQTT report with the model-specific mapping.
+
+    ``TLV``/S07 models use :func:`normalize_s07_params`; every other model
+    keeps :func:`normalize_s05_params` and its PHEV charge rules.
+    """
+    if is_s07_model(model_code):
+        return normalize_s07_params(params)
+    return normalize_s05_params(params, model_code=model_code)
 
 
 # Every S05 parameter ``normalize_s05_params`` consumes, including the aliases
