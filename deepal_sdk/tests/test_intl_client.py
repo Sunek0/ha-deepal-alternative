@@ -89,7 +89,6 @@ from deepal.endpoints import (
     INTL_CONTROL_TRUNK,
     INTL_CONTROL_WINDOWS,
     INTL_GET_VEHICLE_CONDITION,
-    INTL_LOGIN_BY_EMAIL_CODE,
     INTL_LOGIN_BY_EMAIL_PASSWORD,
     INTL_LOGIN_BY_MOBILE_PASSWORD,
     INTL_LOGOUT,
@@ -8332,6 +8331,108 @@ async def test_s07_live_session_accumulates_and_stamps_arrival_time(monkeypatch)
     await client.close()
 
 
+@pytest.mark.asyncio
+async def test_s07_live_session_ignores_keepalive_reports(monkeypatch):
+    broker = _FakeMqttBroker({})
+    _install_fake_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    received: list[tuple[str, Any]] = []
+    session = client.create_mqtt_session(
+        [_live_s07_vehicle()],
+        on_condition=lambda vehicle_id, condition: received.append(
+            (vehicle_id, condition)
+        ),
+    )
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    _feed_plain_s07_report(
+        broker,
+        request_id="keepalive-1",
+        params={"latestDate": "2026-12-11T06:11:57Z", "connectStatus": 1},
+    )
+    await asyncio.sleep(0.05)
+    assert received == []
+    assert session.stats().pushes == 0
+
+    _feed_plain_s07_report(
+        broker,
+        request_id="real-1",
+        params={
+            "latestDate": "2026-12-11T06:11:57Z",
+            "connectStatus": 1,
+            "vehicleSpeed": 0,
+        },
+    )
+    await _wait_until(lambda: len(received) >= 1)
+    assert received[-1][1].speed_kmh == 0
+    assert session.stats().pushes == 1
+    assert session.stats().last_push_at is not None
+
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_s07_live_accumulation_survives_a_new_context(monkeypatch):
+    broker = _FakeMqttBroker({})
+    _install_fake_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    session = client.create_mqtt_session([_live_s07_vehicle()])
+
+    contexts = await session._bootstrap_contexts()
+    assert session._accumulate(
+        contexts[0], {"soc": 48, "vehicleSpeed": 72}, "SC6471EAHBEV"
+    )
+    contexts = await session._bootstrap_contexts()
+    assert contexts[0].accumulated["soc"] == 48
+    assert contexts[0].accumulated["vehicleSpeed"] == 72
+
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_s07_live_pushes_respect_the_drive_side(monkeypatch):
+    broker = _FakeMqttBroker({})
+    _install_fake_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    received: list[tuple[str, Any]] = []
+    vehicle = _live_s07_vehicle()
+    vehicle.drive_seat_position = "RHD"
+    session = client.create_mqtt_session(
+        [vehicle],
+        on_condition=lambda vehicle_id, condition: received.append(
+            (vehicle_id, condition)
+        ),
+    )
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    _feed_plain_s07_report(
+        broker,
+        request_id="rhd-doors",
+        params={
+            "driverDoor": 1,
+            "passengerDoor": 0,
+            "leftRearDoor": 0,
+            "rightRearDoor": 0,
+        },
+    )
+    await _wait_until(lambda: len(received) >= 1)
+    condition = received[-1][1]
+    assert condition.doors.passenger_door_open is True
+    assert condition.doors.driver_door_open is False
+
+    await session.stop()
+    await client.close()
+
+
 def test_drop_stale_s05_light_bits_only_on_the_ready_transition():
     self_check = {
         "powerStatusFeedBack": "0",
@@ -8757,8 +8858,6 @@ async def test_live_session_condition_request_resolves_with_an_async_report(monk
 async def test_live_session_second_authentication_rejection_does_not_refresh_again(
     monkeypatch,
 ):
-    from deepal.intl_mqtt import _SessionOutcome
-
     client = _client(_mqtt_http_handler())
     client.access_token = "test_token_123"
     client.user_id = "test-user-1"

@@ -13,9 +13,12 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
+    MATCH_ALL,
     EntityCategory,
     UnitOfElectricCurrent,
+    UnitOfElectricPotential,
     UnitOfLength,
+    UnitOfPower,
     UnitOfSpeed,
     UnitOfTemperature,
     UnitOfTime,
@@ -49,16 +52,20 @@ from .deepal.mqtt import (
     CHARGE_STATE_WAITING_SCHEDULE,
     charge_is_active,
     charge_state,
+    unmapped_s05_keys,
+    unmapped_s07_keys,
 )
+from .deepal.redact import redact_for_log
 from .entity import remove_entity_registry_entries
+from .values import as_number
 from .runtime_data import DeepalConfigEntry
 from .vehicle_model import (
     is_s05,
     is_s05_phev,
+    is_s07,
     seat_function_supported,
     supports_charge_limit,
     supports_charge_plan,
-    supports_charge_schedule,
     supports_fuel,
 )
 
@@ -128,6 +135,10 @@ FUEL_SENSOR_KEYS = frozenset(
 # a fuel tank capacity (the entity stayed unknown on a live car), so it does not
 # get that sensor.
 S05_PHEV_UNSUPPORTED_SENSOR_KEYS = frozenset({"fuel_tank_capacity"})
+
+# Pack voltage/current come from the S07 live telemetry only. Other models keep
+# the entity set they already had.
+S07_SENSOR_KEYS = frozenset({"battery_current", "battery_voltage"})
 
 # Charge-schedule sensors exist only on models with the schedule option.
 CHARGE_SCHEDULE_SENSOR_KEYS = frozenset(
@@ -211,12 +222,18 @@ def build_sensors(
     ]
 
     s05 = is_s05(vehicle)
+    s07 = is_s07(vehicle)
 
     if isinstance(coordinator.client, DeepalIntlClient):
         entities.append(DeepalPowerStatusSensor(coordinator, vehicle))
         if s05:
             entities.append(DeepalChargeStatusSensor(coordinator, vehicle))
             entities.append(DeepalChargeModeSensor(coordinator, vehicle))
+        if s07:
+            entities.append(DeepalBatteryPowerSensor(coordinator, vehicle))
+            entities.append(DeepalChargingPowerSensor(coordinator, vehicle))
+        if s05 or s07:
+            entities.append(DeepalMqttDataSensor(coordinator, vehicle))
 
         for key in CORNER_POSITIONS:
             entities.append(DeepalTirePressureSensor(coordinator, vehicle, key))
@@ -245,6 +262,8 @@ def build_sensors(
             if description.key in CHARGE_SCHEDULE_SENSOR_KEYS and not schedule:
                 return False
             if description.key in FUEL_SENSOR_KEYS and not fuel:
+                return False
+            if description.key in S07_SENSOR_KEYS and not s07:
                 return False
             if description.key in S05_PHEV_UNSUPPORTED_SENSOR_KEYS and is_s05_phev(
                 vehicle
@@ -600,6 +619,175 @@ class DeepalChargeModeSensor(DeepalBaseSensor):
         return None
 
 
+def _pack_readings(condition: Any) -> tuple[float | None, float | None]:
+    """Return the S07 traction-pack voltage and current."""
+    battery = condition.battery
+    return (
+        as_number(battery.battery_voltage_v),
+        as_number(battery.battery_current_a),
+    )
+
+
+def _s07_plugged_in(condition: Any) -> bool | None:
+    """Return whether an S07 charging gun is connected, or None when unknown."""
+    battery = condition.battery
+    if battery.ac_gun_connected is False and battery.dc_gun_connected is False:
+        return False
+    if battery.ac_gun_connected is True or battery.dc_gun_connected is True:
+        return True
+    if battery.charging_active is not None:
+        return battery.charging_active
+    return None
+
+
+class DeepalBatteryPowerSensor(DeepalBaseSensor):
+    """Power in or out of the traction battery, from the S07 live pack values.
+
+    ``totalVoltage × totalCurrent``: positive while the battery supplies power
+    (driving or the car just being on), negative while power goes in
+    (regenerative braking or charging). Reads 0 when the car is parked, off and
+    not charging and the live readings have stopped.
+    """
+
+    _attr_translation_key = "battery_power"
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
+    _attr_suggested_display_precision = 1
+
+    def __init__(self, coordinator: DeepalDataUpdateCoordinator, vehicle: Any) -> None:
+        super().__init__(coordinator, vehicle)
+        self._attr_unique_id = f"deepal_{vehicle.car_id}_battery_power"
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the signed pack power in kW."""
+        cond = self.coordinator.data.get(self._car_id)
+        if not cond:
+            return None
+        voltage, current = _pack_readings(cond)
+        if voltage is not None and current is not None:
+            return round(voltage * current / 1000, 2)
+        if (
+            cond.vehicle_status == 2
+            and cond.power_status == 0
+            and (
+                _s07_plugged_in(cond) is False
+                or cond.battery.charging_active is False
+            )
+        ):
+            return 0.0
+        return None
+
+
+class DeepalChargingPowerSensor(DeepalBaseSensor):
+    """Power going into the traction battery, from the S07 live pack values.
+
+    ``totalVoltage × totalCurrent``: the pack current is negative while
+    charging. Reads 0 when the car has no gun connected or is moving, so
+    regenerative braking cannot look like charging, and when the live charge
+    flag says the car is not charging. The signed pack power is available on
+    the Battery Power sensor.
+    """
+
+    _attr_translation_key = "charging_power"
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, coordinator: DeepalDataUpdateCoordinator, vehicle: Any) -> None:
+        super().__init__(coordinator, vehicle)
+        self._attr_unique_id = f"deepal_{vehicle.car_id}_charging_power"
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the charging power in watts, 0 when not charging."""
+        cond = self.coordinator.data.get(self._car_id)
+        if not cond:
+            return None
+        if _s07_plugged_in(cond) is False:
+            return 0.0
+        if cond.battery.charging_active is False:
+            return 0.0
+        speed = as_number(cond.speed_kmh)
+        if speed is not None and speed > 0:
+            return 0.0
+        voltage, current = _pack_readings(cond)
+        if voltage is None or current is None:
+            return None
+        return round(max(-voltage * current, 0.0))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Expose the pack readings behind the power value."""
+        cond = self.coordinator.data.get(self._car_id)
+        if not cond:
+            return None
+        voltage, current = _pack_readings(cond)
+        return {
+            "battery_voltage": voltage,
+            "battery_current": current,
+            "battery_power": (
+                None
+                if voltage is None or current is None
+                else round(-voltage * current)
+            ),
+            "plugged_in": _s07_plugged_in(cond),
+        }
+
+
+class DeepalMqttDataSensor(DeepalBaseSensor):
+    """Raw MQTT signals no entity reads yet, one flat attribute per signal.
+
+    The state is the number of unmapped signals. The attributes change with
+    every report and can be large, so they stay out of the recorder; the
+    credentials and location-like keys are redacted.
+    """
+
+    _attr_translation_key = "mqtt_data"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_native_unit_of_measurement = "signals"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _unrecorded_attributes = frozenset({MATCH_ALL})
+
+    def __init__(self, coordinator: DeepalDataUpdateCoordinator, vehicle: Any) -> None:
+        super().__init__(coordinator, vehicle)
+        self._s07 = is_s07(vehicle)
+        self._attr_unique_id = f"deepal_{vehicle.car_id}_mqtt_data"
+        self._signals_for: Any = None
+        self._signals_cache: dict[str, Any] = {}
+
+    def _signals(self) -> dict[str, Any]:
+        cond = self.coordinator.data.get(self._car_id)
+        raw = cond.mqtt_raw_data if cond else None
+        if not isinstance(raw, dict):
+            return {}
+        if self._signals_for is raw:
+            return self._signals_cache
+        keys = (
+            unmapped_s07_keys(raw) if self._s07 else unmapped_s05_keys(raw)
+        )
+        self._signals_for = raw
+        self._signals_cache = redact_for_log(
+            {key: raw[key] for key in sorted(keys)}
+        )
+        return self._signals_cache
+
+    @property
+    def native_value(self) -> int | None:
+        """Return how many raw signals no entity reads."""
+        cond = self.coordinator.data.get(self._car_id)
+        if cond is None or not isinstance(cond.mqtt_raw_data, dict):
+            return None
+        return len(self._signals())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the redacted unmapped signals."""
+        return self._signals()
+
+
 @dataclass(frozen=True, kw_only=True)
 class DeepalSensorDescription(SensorEntityDescription):
     """Description of an extended international sensor."""
@@ -698,6 +886,24 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         device_class=SensorDeviceClass.CURRENT,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+    ),
+    DeepalSensorDescription(
+        key="battery_voltage",
+        name="Battery Voltage",
+        value_fn=lambda cond, vehicle: cond.battery.battery_voltage_v,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    DeepalSensorDescription(
+        key="battery_current",
+        name="Battery Current",
+        value_fn=lambda cond, vehicle: cond.battery.battery_current_a,
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     DeepalSensorDescription(
         key="remaining_charge_time",

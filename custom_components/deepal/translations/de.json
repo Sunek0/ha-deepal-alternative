@@ -426,6 +426,21 @@
       },
       "window_opening_rear_right": {
         "name": "Fenster hinten rechts Öffnung"
+      },
+      "battery_voltage": {
+        "name": "Batteriespannung"
+      },
+      "battery_current": {
+        "name": "Batteriestrom"
+      },
+      "battery_power": {
+        "name": "Batterieleistung"
+      },
+      "charging_power": {
+        "name": "Ladeleistung"
+      },
+      "mqtt_data": {
+        "name": "MQTT-Daten"
       }
     },
     "binary_sensor": {
@@ -578,6 +593,12 @@
       },
       "warning_coolant_temperature": {
         "name": "Warnleuchte Kühlmitteltemperatur"
+      },
+      "front_trunk": {
+        "name": "Vorderer Kofferraum"
+      },
+      "front_fog_lamp": {
+        "name": "Nebelscheinwerfer"
       }
     },
     "button": {

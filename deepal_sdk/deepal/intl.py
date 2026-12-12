@@ -138,7 +138,6 @@ from deepal.mqtt import (
     build_puback_packet,
     build_publish_packet,
     build_subscribe_packet,
-    clean_charge_current,
     clean_charge_current_magnitude,
     condition_request_payload,
     condition_request_services,
@@ -1452,6 +1451,10 @@ class DeepalIntlClient:
                     protocol_type=_text(
                         item.get("protocolType") or item.get("protocol_type")
                     ),
+                    drive_seat_position=_text(
+                        item.get("driveSeatPosition")
+                        or item.get("drive_seat_position")
+                    ),
                 )
             )
         return vehicles
@@ -2027,6 +2030,12 @@ class DeepalIntlClient:
                 max_current=max_charge_current,
             ),
             dc_charge_current_a=dc_charge_current,
+            battery_voltage_v=(
+                _as_float(charge.get("liveBatteryVoltage")) if s07 else None
+            ),
+            battery_current_a=(
+                _as_float(charge.get("liveBatteryCurrent")) if s07 else None
+            ),
             remaining_charge_time_min=remaining_charge_time,
             charge_limit_percent=_percent(charge.get("maxSocPercent")),
             charge_schedule_enabled=(
@@ -2085,6 +2094,11 @@ class DeepalIntlClient:
             rear_right_door_open=door_open(3),
             trunk_open=_flag_active(door.get("trunk")),
             hood_open=_flag_active(door.get("hood")),
+            front_trunk_open=(
+                None
+                if not s07 or door.get("liveFrontTrunk") is None
+                else _flag_active(door.get("liveFrontTrunk"))
+            ),
         )
 
         window_list = window.get("windows") or []
@@ -2161,12 +2175,19 @@ class DeepalIntlClient:
         defrost = _as_int(hvac.get("defrostStatus"))
         ac_status = hvac.get("acStatus")
         inside_temperature_c = _tenths(hvac.get("insideTemp"))
-        # The S07 insideHumidity scale is unverified (percent, tenths of g/m³
-        # and g/m³ are all possible: 12.0 at 18 °C derived ~7.8 %RH while the
-        # owner's app showed ~29 %), so the derived values stay unknown and the
-        # raw value remains in raw_data. Other models keep the mapping.
+        # The S07 live report carries a verified relative-humidity percentage
+        # (22 = 22 %), not the S05 absolute-humidity fixed point. The REST S07
+        # humidity scale remains unverified, so only the normalizer-provided
+        # relative value is used for this model.
         absolute_humidity = (
             None if s07 else _absolute_humidity(hvac.get("insideHumidity"))
+        )
+        relative_humidity = (
+            _as_float(hvac.get("relativeHumidity"))
+            if s07
+            else relative_humidity_from_absolute(
+                absolute_humidity, inside_temperature_c
+            )
         )
 
         climate = ClimateCondition(
@@ -2177,9 +2198,7 @@ class DeepalIntlClient:
             inside_temperature_c=inside_temperature_c,
             outside_temperature_c=_tenths(hvac.get("outsideTemp")),
             absolute_humidity=absolute_humidity,
-            relative_humidity=relative_humidity_from_absolute(
-                absolute_humidity, inside_temperature_c
-            ),
+            relative_humidity=relative_humidity,
             inside_pm25=_pm25(hvac.get("insidePm25")),
             air_quality_level=_as_int(hvac.get("insideAirQualityLevel")),
             defrost_on=None if defrost is None else defrost != 0,

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from .deepal.mqtt import is_s05_model
+from .deepal.mqtt import is_s05_model, is_s07_model
 
 
 def normalize_model(*values: str | None) -> str:
@@ -24,6 +24,23 @@ def is_s05(vehicle: Any) -> bool:
     """
     return any(
         is_s05_model(value)
+        for value in (
+            vehicle.series_name,
+            vehicle.series_code,
+            vehicle.model_name,
+            vehicle.model_code,
+        )
+    )
+
+
+def is_s07(vehicle: Any) -> bool:
+    """Return whether the vehicle is an S07.
+
+    Delegates to the SDK classifier so the entity gates and the S07 live
+    normalizer agree on series names, series codes and model codes.
+    """
+    return any(
+        is_s07_model(value)
         for value in (
             vehicle.series_name,
             vehicle.series_code,

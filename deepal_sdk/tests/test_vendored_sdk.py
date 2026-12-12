@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,9 +38,12 @@ class _BlockTopLevelDeepal:
 sys.meta_path.insert(0, _BlockTopLevelDeepal())
 
 from custom_components.deepal.deepal.intl import DeepalIntlClient
+from custom_components.deepal.deepal.intl_mqtt import DeepalIntlMqttSession
 
 session = DeepalIntlClient.create_mqtt_session(SimpleNamespace(), [])
-assert session is not None
+assert type(session) is DeepalIntlMqttSession, (
+    f"expected the bundled session class, got {type(session)!r}"
+)
 """
 
 
@@ -93,3 +97,20 @@ def test_live_session_creation_only_needs_the_bundled_package() -> None:
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_live_session_uses_the_bundled_session_class() -> None:
+    """The session class comes from the bundle, not from an installed SDK copy.
+
+    The development and CI environments install the standalone SDK, so an
+    absolute import would return ``deepal.intl_mqtt.DeepalIntlMqttSession``
+    instead of failing: the class identity is the only signal in that layout.
+    """
+    pytest.importorskip("homeassistant")
+
+    from custom_components.deepal.deepal.intl import DeepalIntlClient
+    from custom_components.deepal.deepal.intl_mqtt import DeepalIntlMqttSession
+
+    session = DeepalIntlClient.create_mqtt_session(SimpleNamespace(), [])
+
+    assert type(session) is DeepalIntlMqttSession

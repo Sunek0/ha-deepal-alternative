@@ -1321,9 +1321,11 @@ def test_s07_mqtt_snapshot_feeds_confirmed_entities_and_keeps_raw_values() -> No
     assert value("speed") == 72
     assert value("charge_limit") == 90
     assert value("outside_temperature") is None
-    assert value("cabin_humidity") is None
+    assert value("cabin_humidity") == 12.0
     assert value("absolute_humidity") is None
     assert value("inside_temperature") is None
+    assert value("battery_voltage") == 395
+    assert value("battery_current") == 8.5
     assert value("charge_status") is None
     assert condition.mqtt_raw_data["environmentalTemp"] == 155
     assert condition.mqtt_raw_data["innerHumidity"] == 12
@@ -1775,6 +1777,11 @@ def test_build_sensors_skips_s05_unsupported_entities() -> None:
     assert "power_status" in s05_keys and "power_status" in s07_keys
     assert "charge_mode" in s05_keys
     assert "charge_mode" not in s07_keys
+    assert {"battery_current", "battery_voltage"}.isdisjoint(s05_keys)
+    assert {"battery_current", "battery_voltage"} <= s07_keys
+    assert {"battery_power", "charging_power"} <= s07_keys
+    assert {"battery_power", "charging_power"}.isdisjoint(s05_keys)
+    assert "mqtt_data" in s05_keys and "mqtt_data" in s07_keys
     assert isinstance(
         next(
             entity
@@ -1790,6 +1797,70 @@ def test_build_sensors_skips_s05_unsupported_entities() -> None:
             if entity.translation_key == "charge_status"
         )
     ) is sensor.DeepalSensor
+
+
+def test_s07_power_sensors_use_the_pack_readings() -> None:
+    coordinator = FakeCoordinator()
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    condition.battery.battery_voltage_v = 363.2
+    condition.battery.battery_current_a = -27.4
+    condition.battery.charging_active = True
+    coordinator.data["car-1"] = condition
+    vehicle = _model_vehicle("car-1", series_name="S07", series_code="C673-EU")
+
+    charging = sensor.DeepalChargingPowerSensor(coordinator, vehicle)
+    battery = sensor.DeepalBatteryPowerSensor(coordinator, vehicle)
+
+    assert charging.native_value == 9952
+    assert battery.native_value == -9.95
+    assert charging.extra_state_attributes["battery_voltage"] == 363.2
+
+    condition.speed_kmh = 40.0
+    assert charging.native_value == 0.0
+    condition.speed_kmh = 0.0
+    condition.battery.ac_gun_connected = False
+    condition.battery.dc_gun_connected = False
+    assert charging.native_value == 0.0
+
+
+def test_mqtt_data_sensor_lists_and_redacts_unmapped_signals() -> None:
+    coordinator = FakeCoordinator()
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    condition.mqtt_raw_data = {
+        "carStatus": 2,
+        "chargeStatus": 3,
+        "environmentalTemp": 155,
+        "lat": 41.65,
+        "heading": 90,
+        "sentryModeSwitchSts": 1,
+    }
+    coordinator.data["car-1"] = condition
+    vehicle = _model_vehicle("car-1", series_name="S07", series_code="C673-EU")
+    entity = sensor.DeepalMqttDataSensor(coordinator, vehicle)
+
+    assert entity.native_value == 4
+    attrs = entity.extra_state_attributes
+    assert attrs["chargeStatus"] == 3
+    assert attrs["sentryModeSwitchSts"] == 1
+    assert "lat" not in attrs  # mapped to the tracker
+    assert attrs["heading"] == "[redacted]"
+
+
+def test_s07_front_boot_and_front_fog_entities() -> None:
+    coordinator = FakeCoordinator()
+    coordinator.client = object.__new__(DeepalIntlClient)
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    condition.doors.front_trunk_open = True
+    condition.lamps.front_fog = False
+    coordinator.data["car-1"] = condition
+    vehicle = _model_vehicle("car-1", series_name="S07", series_code="C673-EU")
+    entities = {
+        entity.translation_key: entity
+        for entity in binary_sensor.build_binary_sensors(coordinator, vehicle)
+    }
+
+    assert entities["front_trunk"].is_on is True
+    assert entities["front_fog_lamp"].is_on is False
 
 
 def test_build_sensors_follow_the_reported_seat_capabilities() -> None:
@@ -2020,6 +2091,10 @@ def test_build_binary_sensors_skips_s05_unsupported_entities() -> None:
     assert binary_sensor.S05_UNSUPPORTED_BINARY_SENSOR_KEYS <= s07_keys
     assert "front_left_seat_heating" in s05_keys
     assert "front_left_seat_heating" in s07_keys
+    assert "front_trunk" not in s05_keys
+    assert "front_trunk" in s07_keys
+    assert "front_fog_lamp" in s05_keys
+    assert "front_fog_lamp" in s07_keys
 
 
 def test_sda_entries_get_the_charging_binary_sensor() -> None:
@@ -2489,6 +2564,56 @@ def test_location_tracker_exposes_the_condition_coordinates() -> None:
     assert entity.longitude is None
 
 
+def test_location_jump_filter_holds_a_parked_wake_glitch() -> None:
+    from custom_components.deepal.device_tracker import _JumpFilter
+
+    home = (41.65, -0.89)
+    glitch = (42.3167, -0.89)  # 40 arc-minutes of latitude north
+    jumps = _JumpFilter()
+
+    assert jumps.update(*home, 100.0, parked=True, moving=False) == home
+    assert jumps.update(*glitch, 130.0, parked=True, moving=False) == home
+    assert jumps.update(*glitch, 160.0, parked=True, moving=False) == home
+    # A minute of agreeing readings is believed.
+    assert jumps.update(*glitch, 195.0, parked=True, moving=False) == glitch
+
+
+def test_location_jump_filter_holds_a_parked_glitch_after_a_long_sleep() -> None:
+    from custom_components.deepal.device_tracker import _JumpFilter
+
+    home = (41.65, -0.89)
+    glitch = (42.3167, -0.89)
+    jumps = _JumpFilter()
+
+    jumps.update(*home, 100.0, parked=True, moving=False)
+    # 30 minutes later: the parked car wakes and its first fix is 74 km off.
+    assert jumps.update(*glitch, 1900.0, parked=True, moving=False) == home
+    assert jumps.update(*glitch, 1960.0, parked=True, moving=False) == glitch
+
+
+def test_location_jump_filter_lets_a_drive_move_at_once() -> None:
+    from custom_components.deepal.device_tracker import _JumpFilter
+
+    home = (41.65, -0.89)
+    far = (41.75, -0.89)
+    jumps = _JumpFilter()
+
+    jumps.update(*home, 100.0, parked=True, moving=False)
+    assert jumps.update(*far, 110.0, parked=True, moving=True) == far
+
+
+def test_location_jump_filter_holds_an_impossible_speed() -> None:
+    from custom_components.deepal.device_tracker import _JumpFilter
+
+    home = (41.65, -0.89)
+    far = (42.3167, -0.89)
+    jumps = _JumpFilter()
+
+    jumps.update(*home, 100.0, parked=False, moving=False)
+    assert jumps.update(*far, 110.0, parked=False, moving=False) == home
+    assert jumps.update(*far, 170.0, parked=False, moving=False) == far
+
+
 def test_tire_alarm_sensors_are_diagnostic() -> None:
     from homeassistant.const import EntityCategory
 
@@ -2945,6 +3070,49 @@ async def test_diagnostics_report_lists_capabilities_and_unmapped_keys() -> None
         "chargeCoverStatus",
         "latitude",
     ]
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_report_uses_the_s07_unmapped_key_set() -> None:
+    vehicle = Vehicle(
+        car_id="car-1",
+        vin="VIN-REAL-1",
+        series_name="S07",
+        model_code="SC6471EAHBEV",
+        protocol_type="TLV",
+    )
+    condition = VehicleCondition(car_id="car-1", vin="VIN-REAL-1")
+    condition.mqtt_raw_data = {
+        "carStatus": 2,
+        "chargeSoc": 90,
+        "chargeStatus": 3,
+        "environmentalTemp": 155,
+        "frontReqWindLevel": 3,
+        "totalCurrent": -12.5,
+        "totalVoltage": 373.5,
+        "vehicleSpeed": 0,
+        "alti": 40.5,
+        "heading": 90,
+        "gpsTime": "2026-12-11 12:00:00",
+    }
+    coordinator = _DiagnosticsCoordinator(
+        [vehicle], {"car-1": condition}, {"car-1": None}
+    )
+
+    report = await diagnostics.async_get_config_entry_diagnostics(
+        None, _diagnostics_entry(coordinator)
+    )
+
+    assert report["unmapped_mqtt_keys"]["car-1"] == [
+        "alti",
+        "chargeStatus",
+        "environmentalTemp",
+        "gpsTime",
+        "heading",
+    ]
+    assert report["raw_mqtt"]["car-1"]["alti"] == REDACTED
+    assert report["raw_mqtt"]["car-1"]["heading"] == REDACTED
+    assert report["raw_mqtt"]["car-1"]["gpsTime"] == REDACTED
 
 
 @pytest.mark.asyncio

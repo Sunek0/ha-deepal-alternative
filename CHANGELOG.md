@@ -4,6 +4,30 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.9.2-b6 - 2026-12-12
+
+### Improved
+
+- **S07 live MQTT alignment with the b4-b23 evidence.** The parked keep-alive is ignored instead
+  of restamping the condition, the accumulated signals survive a reconnect, live-only values
+  (speed, pack voltage/current and fan) expire after five quiet minutes, and a newer REST poll
+  keeps them while pushes are fresh. Live `airStatus`/`frontDefrostStatus` no longer drive the
+  climate; the fan level does.
+- **S07 cabin and pack telemetry.** `vehicleTemperature` and `innerHumidity` now feed the cabin
+  temperature and relative humidity, and `totalVoltage`/`totalCurrent` feed new battery voltage,
+  battery current, battery power and charging power sensors.
+- **S07 unplugging clears a stale charge.** Both live guns at `0` turn the charging flag, cable
+  and remaining time off, hold through unchanged REST polls and are released when a gun reconnects
+  or the REST charge block changes. The raw regional charging enum is never rewritten.
+- **S07 body and warning entities.** Front boot (`energytrunk`), the front fog lamp and the
+  dashboard warning lights (`3` is unknown, only `1` is lit) are exposed. Four zero tyre pressures
+  keep the last real values.
+- **S07 diagnostics and location.** The unmapped-key list uses the S07-specific set, and the
+  `MQTT data` sensor is available for the S05 and S07. The tracker holds parked location jumps
+  until they are confirmed. Altitude, heading and GPS time are redacted in diagnostics.
+- **S07 RHD doors.** `driveSeatPosition` places the role-based live front doors in the correct
+  left/right slots.
+
 ## 1.9.2-b5 - 2026-12-12
 
 ### Fixed

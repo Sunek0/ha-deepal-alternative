@@ -25,8 +25,8 @@ from .runtime_data import DeepalConfigEntry
 from .vehicle_model import (
     is_s05,
     is_s05_phev,
+    is_s07,
     supports_charge_plan,
-    supports_charge_schedule,
     uses_s05_charge_enum,
 )
 
@@ -52,6 +52,10 @@ PHEV_UNSUPPORTED_BINARY_SENSOR_KEYS = frozenset(
 
 # Charge-schedule entities exist only on models with the schedule option.
 CHARGE_SCHEDULE_BINARY_SENSOR_KEYS = frozenset({"charge_schedule_enabled"})
+
+# Front boot (frunk) telemetry is an S07 live signal; other models do not report
+# the ``energytrunk`` key and would keep the entity unknown forever.
+S07_BINARY_SENSOR_KEYS = frozenset({"front_trunk"})
 
 # Keys retired from the platform. Their entity-registry entries are removed on
 # setup so they do not linger as orphaned entities: the reference S05 does not
@@ -82,6 +86,7 @@ def build_binary_sensors(
         entities.extend(_international_binary_sensors(coordinator, vehicle))
 
     s05 = is_s05(vehicle)
+    s07 = is_s07(vehicle)
     phev = is_s05_phev(vehicle)
     schedule = supports_charge_plan(vehicle)
     entities.extend(
@@ -92,6 +97,9 @@ def build_binary_sensors(
         and not (phev and description.key in PHEV_UNSUPPORTED_BINARY_SENSOR_KEYS)
         and not (
             not schedule and description.key in CHARGE_SCHEDULE_BINARY_SENSOR_KEYS
+        )
+        and not (
+            not s07 and description.key in S07_BINARY_SENSOR_KEYS
         )
     )
     return entities
@@ -409,6 +417,12 @@ BINARY_SENSORS: tuple[DeepalBinarySensorDescription, ...] = (
         device_class=BinarySensorDeviceClass.DOOR,
     ),
     DeepalBinarySensorDescription(
+        key="front_trunk",
+        name="Front Boot",
+        value_fn=lambda cond, vehicle: cond.doors.front_trunk_open,
+        device_class=BinarySensorDeviceClass.DOOR,
+    ),
+    DeepalBinarySensorDescription(
         key="ac_gun_connected",
         name="AC Gun Connected",
         value_fn=lambda cond, vehicle: cond.battery.ac_gun_connected,
@@ -479,6 +493,12 @@ BINARY_SENSORS: tuple[DeepalBinarySensorDescription, ...] = (
         name="Air Recirculation",
         value_fn=lambda cond, vehicle: cond.air_recirculation,
         device_class=None,
+    ),
+    DeepalBinarySensorDescription(
+        key="front_fog_lamp",
+        name="Front Fog Lamp",
+        value_fn=lambda cond, vehicle: cond.lamps.front_fog,
+        device_class=BinarySensorDeviceClass.LIGHT,
     ),
     DeepalBinarySensorDescription(
         key="rear_fog_lamp",

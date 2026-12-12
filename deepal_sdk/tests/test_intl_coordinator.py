@@ -1,7 +1,6 @@
 """Tests for the Home Assistant coordinator command flow."""
 
 import asyncio
-import inspect
 import math
 import time
 from datetime import timedelta
@@ -15,7 +14,10 @@ pytest.importorskip("homeassistant")
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from custom_components.deepal.charging import ChargingSessionManager
+from custom_components.deepal.charging import (
+    ChargingSessionManager,
+    charging_flag,
+)
 from custom_components.deepal.const import (
     CONF_ACCESS_TOKEN,
     CONF_CAC_TOKEN,
@@ -24,6 +26,7 @@ from custom_components.deepal.const import (
 )
 from custom_components.deepal.coordinator import (
     _S05_WARNING_SETTLE_SECONDS,
+    LIVE_VALUES_STALE_SECONDS,
     DeepalDataUpdateCoordinator,
     WakeResult,
 )
@@ -5353,6 +5356,7 @@ async def test_tlv_poll_merge_uses_has_live_push(monkeypatch):
         last_updated_timestamp=2000,
     )
     newer.speed_kmh = 72
+    newer.condition_source = "mqtt-push"
     older = VehicleCondition(
         car_id="car-1",
         vin="VIN-PLACEHOLDER-1",
@@ -5368,6 +5372,8 @@ async def test_tlv_poll_merge_uses_has_live_push(monkeypatch):
     )
     coordinator, _updates = _coordinator(client, data={"car-1": newer})
     coordinator.vehicles = [_s07_vehicle()]
+    coordinator._ensure_s07_live_state()
+    coordinator._s07_live.last_push_at["car-1"] = time.monotonic()
 
     async def noop() -> None:
         return None
@@ -5448,7 +5454,7 @@ async def test_s07_front_lock_no_reading_keeps_the_rest_locked_state():
 
 
 @pytest.mark.asyncio
-async def test_s07_push_keeps_the_rest_climate_values():
+async def test_s07_push_maps_verified_climate_and_keeps_rest_fields():
     client = _FakeIntlClient([])
     base = VehicleCondition(
         car_id="car-1",
@@ -5482,13 +5488,233 @@ async def test_s07_push_keeps_the_rest_climate_values():
 
     merged = coordinator._merge_condition("car-1", pushed)
 
-    assert merged.climate.inside_temperature_c == 18.0
+    assert merged.climate.inside_temperature_c == 22.0
     assert merged.climate.outside_temperature_c == 10.0
     assert merged.climate.absolute_humidity == 12.0
-    assert merged.climate.relative_humidity == 20.0
+    assert merged.climate.relative_humidity == 12.0
     assert merged.climate.target_temperature_c == 22.5
     assert merged.climate.fan_level == 3
     assert merged.climate.inside_pm25 == 35.0
+
+
+@pytest.mark.asyncio
+async def test_s07_unplugged_live_guns_clear_a_stale_rest_charge():
+    client = _FakeIntlClient([])
+    base = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(
+            charging_status="6",
+            charger_connected=True,
+            dc_gun_connected=True,
+            remaining_charge_time_min=89,
+        ),
+        last_updated_timestamp=1000,
+    )
+    base.raw_data = {
+        "charge": {
+            "chargeStatus": 6,
+            "chargeConStatus": 3,
+            "dcChargeGunConnectStatus": 1,
+            "remainChargeTime": 89,
+        }
+    }
+    coordinator, _updates = _coordinator(client, data={"car-1": base})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    raw = {
+        "lastUpdatedAt": 1001000,
+        "acChargeGunConnectionState": 0,
+        "dcDhargeGunConnectionState": 0,
+    }
+    pushed = client.parse_condition(
+        normalize_s07_params(raw),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+    pushed.mqtt_raw_data = raw
+    pushed.condition_source = "mqtt-push"
+    unplugged = coordinator._merge_condition("car-1", pushed)
+
+    assert unplugged.battery.charging_active is False
+    assert unplugged.battery.charger_connected is False
+    assert unplugged.battery.remaining_charge_time_min == 0
+
+    # A REST poll with the same stale charge block must not revive charging.
+    coordinator.data["car-1"] = unplugged
+    poll = base.model_copy(deep=True)
+    poll.condition_source = "rest"
+    held = coordinator._merge_condition("car-1", poll)
+    assert held.battery.charging_active is False
+    assert held.battery.remaining_charge_time_min == 0
+
+    # Reconnecting the AC gun releases the hold and restores the old estimate.
+    replug_raw = {
+        "lastUpdatedAt": 1002000,
+        "acChargeGunConnectionState": 1,
+        "dcDhargeGunConnectionState": 0,
+    }
+    replugged = client.parse_condition(
+        normalize_s07_params(replug_raw),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+    replugged.mqtt_raw_data = replug_raw
+    replugged.condition_source = "mqtt-push"
+    coordinator.data["car-1"] = held
+    restored = coordinator._merge_condition("car-1", replugged)
+    assert restored.battery.charging_active is None
+    assert restored.battery.remaining_charge_time_min == 89
+
+    # A real REST change (a new estimate) releases any stale state.
+    coordinator.data["car-1"] = restored
+    changed = base.model_copy(deep=True)
+    changed.condition_source = "rest"
+    changed.battery.remaining_charge_time_min = 100
+    changed.raw_data = {
+        "charge": {
+            "chargeStatus": 6,
+            "chargeConStatus": 3,
+            "dcChargeGunConnectStatus": 1,
+            "remainChargeTime": 100,
+        }
+    }
+    changed_merge = coordinator._merge_condition("car-1", changed)
+    assert changed_merge.battery.remaining_charge_time_min == 100
+
+
+def test_s07_invalid_car_status_and_warning_three_keep_unknown():
+    client = _FakeIntlClient([])
+    base = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        vehicle_status=2,
+    )
+    base.warnings.tpms = True
+    coordinator, _updates = _coordinator(client, data={"car-1": base})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    raw = {
+        "lastUpdatedAt": 1001000,
+        "carStatus": 7,
+        "tpmsLightStatus": 3,
+    }
+    pushed = client.parse_condition(
+        normalize_s07_params(raw),
+        "car-1",
+        model_code="SC6471EAHBEV",
+    )
+    pushed.mqtt_raw_data = raw
+    pushed.condition_source = "mqtt-push"
+
+    merged = coordinator._merge_condition("car-1", pushed)
+
+    assert merged.vehicle_status == 2
+    assert merged.warnings.tpms is None
+
+
+def test_s07_live_only_values_expire_after_five_quiet_minutes():
+    client = _FakeIntlClient([])
+    condition = VehicleCondition(car_id="car-1", vin="VIN-PLACEHOLDER-1")
+    condition.speed_kmh = 60.0
+    condition.battery.battery_voltage_v = 373.5
+    condition.battery.battery_current_a = 50.0
+    condition.climate.fan_level = 5
+    condition.mqtt_raw_data = {
+        "vehicleSpeed": 60.0,
+        "totalVoltage": 373.5,
+        "totalCurrent": 50.0,
+        "frontReqWindLevel": 5,
+    }
+    coordinator, _updates = _coordinator(client, data={"car-1": condition})
+    coordinator.vehicles = [_s07_vehicle()]
+    coordinator._ensure_s07_live_state()
+    coordinator._s07_live.last_push_at["car-1"] = time.monotonic()
+
+    coordinator._expire_s07_live_values("car-1", condition)
+    assert condition.speed_kmh == 60.0
+    assert condition.battery.battery_voltage_v == 373.5
+
+    coordinator._s07_live.last_push_at["car-1"] = (
+        time.monotonic() - LIVE_VALUES_STALE_SECONDS - 1
+    )
+    coordinator._expire_s07_live_values("car-1", condition)
+    assert condition.speed_kmh is None
+    assert condition.battery.battery_voltage_v is None
+    assert condition.battery.battery_current_a is None
+    assert condition.climate.fan_level is None
+    assert condition.mqtt_raw_data == {}
+
+
+def test_s07_live_climate_follows_the_fan_instead_of_air_status():
+    client = _FakeIntlClient([])
+    condition = VehicleCondition(car_id="car-1", vin="VIN-PLACEHOLDER-1")
+    condition.condition_source = "mqtt-push"
+    condition.mqtt_raw_data = {"frontReqWindLevel": 7, "airStatus": 1}
+    condition.climate.fan_level = 7
+    coordinator, _updates = _coordinator(client, data={"car-1": condition})
+    coordinator.vehicles = [_s07_vehicle()]
+    coordinator._ensure_s07_live_state()
+    coordinator._s07_live.last_push_at["car-1"] = time.monotonic()
+
+    coordinator._apply_s07_live_climate("car-1", condition)
+    assert condition.climate.power_on is True
+
+    stopped = VehicleCondition(car_id="car-1", vin="VIN-PLACEHOLDER-1")
+    stopped.condition_source = "mqtt-push"
+    stopped.mqtt_raw_data = {"frontReqWindLevel": 0, "airStatus": 1}
+    stopped.climate.fan_level = 0
+    coordinator._apply_s07_live_climate("car-1", stopped)
+    assert stopped.climate.power_on is False
+
+
+def test_s07_four_zero_tire_pressures_keep_the_last_real_values():
+    client = _FakeIntlClient([])
+    previous = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        tires=TiresCondition(
+            **{
+                "front_left": TireStatus(pressure_bar=2.5),
+                "front_right": TireStatus(pressure_bar=2.6),
+                "rear_left": TireStatus(pressure_bar=2.7),
+                "rear_right": TireStatus(pressure_bar=2.8),
+            }
+        ),
+    )
+    condition = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        tires=TiresCondition(
+            **{
+                "front_left": TireStatus(pressure_bar=0.0),
+                "front_right": TireStatus(pressure_bar=0.0),
+                "rear_left": TireStatus(pressure_bar=0.0),
+                "rear_right": TireStatus(pressure_bar=0.0),
+            }
+        ),
+    )
+    condition.mqtt_raw_data = {"lfTyrePressure": 0, "rfTyrePressure": 0}
+    coordinator, _updates = _coordinator(client)
+    coordinator.vehicles = [_s07_vehicle()]
+
+    coordinator._retain_valid_tire_pressures(
+        "car-1", previous, condition, now=time.monotonic()
+    )
+
+    assert condition.tires.front_left.pressure_bar == 2.5
+    assert condition.tires.rear_right.pressure_bar == 2.8
+
+
+def test_charging_flag_honours_the_s07_live_override():
+    condition = VehicleCondition(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        battery=BatteryCondition(charging_status="6", charging_active=False),
+    )
+    assert charging_flag(condition) is False
+    condition.battery.charging_active = True
+    assert charging_flag(condition) is True
 
 
 @pytest.mark.asyncio

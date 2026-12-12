@@ -138,6 +138,12 @@
       },
       "warning_coolant_temperature": {
         "default": "mdi:coolant-temperature"
+      },
+      "front_trunk": {
+        "default": "mdi:car-door"
+      },
+      "front_fog_lamp": {
+        "default": "mdi:car-light-fog"
       }
     },
     "button": {
@@ -312,6 +318,21 @@
       },
       "window_opening_rear_right": {
         "default": "mdi:window-open-variant"
+      },
+      "battery_voltage": {
+        "default": "mdi:car-battery"
+      },
+      "battery_current": {
+        "default": "mdi:current-dc"
+      },
+      "battery_power": {
+        "default": "mdi:car-battery"
+      },
+      "charging_power": {
+        "default": "mdi:flash"
+      },
+      "mqtt_data": {
+        "default": "mdi:code-json"
       }
     },
     "switch": {

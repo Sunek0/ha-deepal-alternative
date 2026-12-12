@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, NoReturn
@@ -40,15 +40,15 @@ from .snapshot import (
     conditions_from_snapshot,
     conditions_to_snapshot,
 )
-from .vehicle_model import is_s05_phev, uses_s05_charge_enum
+from .vehicle_model import is_s05_phev, is_s07, uses_s05_charge_enum
 from .deepal.mqtt import (
     REST_SUBSYSTEM_WARNING_KEYS,
     S05_CHARGE_GUN_KEYS,
+    S05_DASHBOARD_LIGHT_KEYS,
     S05_DC_GUN_KEYS,
     S07_NO_READING_VALUE,
     _as_int,
     is_s05_model,
-    is_s07_model,
     rest_subsystem_warnings,
 )
 from .const import (
@@ -59,10 +59,8 @@ from .const import (
     CONF_REFRESH_TOKEN,
     CONF_CAC_TOKEN,
     CONF_USER_ID,
-    CONF_MQTT_LIVE_SESSION,
     DEFAULT_ENABLE_LOCATION,
     CORNER_POSITIONS,
-    DEFAULT_MQTT_LIVE_SESSION,
     WAKE_BEFORE_COMMAND_TIMEOUT,
     WAKE_COOLDOWN,
     WAKE_REPORT_TIMEOUT,
@@ -88,6 +86,20 @@ _OPTIMISTIC_HOLD_SECONDS = 120.0
 _PLAN_HOLD_SECONDS = 30.0
 _PLAN_HOLD_PREFIXES = ("battery.charge_schedule", "battery.charge_plan")
 _CHARGING_READ_INTERVAL = 600.0
+#: Live-only S07 values REST cannot replace. Five minutes without a real push
+#: means the car or the session stopped; body states are kept.
+LIVE_VALUES_STALE_SECONDS = 300.0
+_LIVE_ONLY_RAW_KEYS = frozenset(
+    {
+        "vehicleSpeed",
+        "totalVoltage",
+        "totalCurrent",
+        "frontReqWindLevel",
+        "airConditioningHairRatings",
+    }
+)
+_LIVE_PUSH_SOURCES = frozenset({"mqtt-push", "legacy-mqtt"})
+
 # A rejected CA/MQTT token triggers a forced session refresh, which bypasses the
 # SDK's own INTL_REFRESH_THROTTLE_SECONDS window (1800 s) because the refresh no
 # longer depends on the JWT expiry. This coarser per-entry cap keeps that
@@ -137,6 +149,27 @@ class _OptimisticFieldHold:
 
     expires: float
     value: Any
+
+
+@dataclass
+class _S07ChargeState:
+    """The unplugged hold and the REST charge block it was captured against."""
+
+    before_remaining: int | None
+    rest_charge: tuple[Any, ...] | None
+
+
+@dataclass
+class _S07LiveState:
+    """In-memory live state for the TLV/S07 overlay."""
+
+    last_push_at: dict[str, float] = dataclass_field(default_factory=dict)
+    charge_state: dict[str, _S07ChargeState] = dataclass_field(default_factory=dict)
+    rest_charge_fingerprints: dict[str, tuple[Any, ...]] = dataclass_field(
+        default_factory=dict
+    )
+    last_fan: dict[str, float] = dataclass_field(default_factory=dict)
+    fan_stopped: set[str] = dataclass_field(default_factory=set)
 
 
 # How long the vehicle needs to complete a command's physical cycle before it
@@ -502,6 +535,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         self._vehicle_generation: dict[str, int] = {}
         self._push_pending: dict[str, VehicleCondition] = {}
         self._push_tasks: dict[str, asyncio.Task[None]] = {}
+        # S07 live-only state: last real push, explicit unplugged override,
+        # the REST charge fingerprint it was captured against, and fan state.
+        self._s07_live = _S07LiveState()
         self.vehicles: list[Vehicle] = []
         self._last_vehicle_refresh: float = 0.0
         self._last_ca_refresh_at: float | None = None
@@ -601,6 +637,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
 
     async def async_stop_mqtt_session(self) -> None:
         """Stop the live session and wait for its pending publication tasks."""
+        self._ensure_s07_live_state()
         self._live_session_stopping = True
         tasks = [
             task
@@ -611,6 +648,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             task.cancel()
         self._push_tasks.clear()
         self._push_pending.clear()
+        self._s07_live = _S07LiveState()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         session = self._mqtt_session
@@ -655,11 +693,13 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         self, vehicle_id: str, condition: VehicleCondition
     ) -> None:
         """Merge and publish one pushed condition without waiting for REST."""
+        self._ensure_s07_live_state()
         if self._live_session_stopping:
             return
         current = (self.data or {}).get(vehicle_id)
         if self._is_older_condition(current, condition):
             return
+        self._s07_live.last_push_at[vehicle_id] = time.monotonic()
         try:
             condition = self._merge_condition(vehicle_id, condition)
             # A push does not carry the REST registers. Force every S05
@@ -1515,8 +1555,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             _retain_unreported_groups(previous, condition, pending)
             vehicle = self._vehicle(vehicle_id)
             if vehicle is not None and (
-                is_s07_model(vehicle.model_code)
-                or is_s07_model(vehicle.series_code)
+                is_s07(vehicle)
             ):
                 self._retain_s07_no_readings(previous, condition)
             _retain_odometer(previous, condition)
@@ -1576,6 +1615,8 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             ):
                 condition.climate.defrost_on = previous.climate.defrost_on
             _retain_seat_levels(previous.seats, condition.seats, pending)
+        self._apply_s07_charge_state(vehicle_id, condition)
+        self._apply_s07_live_climate(vehicle_id, condition)
         return condition
 
     @staticmethod
@@ -1618,26 +1659,221 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             else:
                 condition.doors.locked = previous.doors.locked
         condition.battery.charging_status = previous.battery.charging_status
+        if _as_int(raw.get("carStatus")) not in (None, 1, 2):
+            # A pushed value outside the verified vehicle-status codes must not
+            # blank the REST/previous state.
+            condition.vehicle_status = previous.vehicle_status
+        for warning_field, warning_key in S05_DASHBOARD_LIGHT_KEYS.items():
+            if _as_int(raw.get(warning_key)) == S07_NO_READING_VALUE:
+                # The generic warning retention refilled this from the last
+                # report; a ``3`` means "no reading", not "still lit".
+                setattr(condition.warnings, warning_field, None)
 
-        # The S07 report does not verify these climate values. The normalizer
-        # leaves them unknown, so the last REST value is kept when there is one.
+        # The S07 cabin temperature and humidity are verified and only kept
+        # from REST when this report does not carry them. Outside temperature,
+        # absolute humidity, the target and the fan have their own rules.
         climate = condition.climate
         previous_climate = previous.climate
-        climate.inside_temperature_c = previous_climate.inside_temperature_c
+        if "vehicleTemperature" not in raw:
+            climate.inside_temperature_c = previous_climate.inside_temperature_c
         climate.outside_temperature_c = previous_climate.outside_temperature_c
         climate.absolute_humidity = previous_climate.absolute_humidity
-        climate.relative_humidity = previous_climate.relative_humidity
+        if "innerHumidity" not in raw:
+            climate.relative_humidity = previous_climate.relative_humidity
         if "airConditioningSetTemperature" not in raw:
             climate.target_temperature_c = (
                 previous_climate.target_temperature_c
             )
-        if not any(
-            key in raw
-            for key in ("frontReqWindLevel", "airConditioningHairRatings")
-        ):
+        if "frontReqWindLevel" not in raw:
             climate.fan_level = previous_climate.fan_level
         if climate.inside_pm25 is None:
             climate.inside_pm25 = previous_climate.inside_pm25
+
+    def _ensure_s07_live_state(self) -> None:
+        """Create the S07 live state on objects built without ``__init__``.
+
+        Some coordinator tests and command paths build the object directly;
+        the state is lazy so those paths keep working without a constructor.
+        """
+        if not hasattr(self, "_s07_live"):
+            self._s07_live = _S07LiveState()
+
+    def _live_pushes_are_fresh(self, vehicle_id: str) -> bool:
+        """Return whether a real S07 push arrived within the freshness window."""
+        self._ensure_s07_live_state()
+        last = self._s07_live.last_push_at.get(vehicle_id)
+        return (
+            last is not None
+            and time.monotonic() - last <= LIVE_VALUES_STALE_SECONDS
+        )
+
+    @staticmethod
+    def _charge_fingerprint(condition: VehicleCondition) -> tuple[Any, ...]:
+        """Return the normalized charge values that identify a stale block."""
+        battery = condition.battery
+        return (
+            battery.charger_connected,
+            battery.dc_gun_connected,
+            battery.charging_status,
+            battery.remaining_charge_time_min,
+        )
+
+    @staticmethod
+    def _set_s07_unplugged(condition: VehicleCondition) -> None:
+        """Apply the live "nothing plugged in" state to a condition."""
+        battery = condition.battery
+        battery.charging_active = False
+        battery.charger_connected = False
+        battery.ac_gun_connected = False
+        battery.dc_gun_connected = False
+        battery.remaining_charge_time_min = 0
+
+    def _apply_s07_charge_state(
+        self, vehicle_id: str, condition: VehicleCondition
+    ) -> None:
+        """Hold the S07 unplugged state over a stale REST charge block.
+
+        A live report with both guns at ``0`` is authoritative: REST can keep
+        saying "charging", cable connected and 89 minutes left after the car is
+        unplugged and driven away. The override is remembered with the REST
+        charge fingerprint it was captured against, so it survives unchanged
+        polls but yields to a real REST change or a reconnected gun. The raw
+        regional charging enum is never rewritten.
+        """
+        self._ensure_s07_live_state()
+        if not self._is_s07_vehicle(vehicle_id):
+            return
+        source = condition.condition_source or ""
+        if source in _LIVE_PUSH_SOURCES:
+            raw = condition.mqtt_raw_data or {}
+            if "acChargeGunConnectionState" not in raw or not any(
+                key in raw for key in S05_DC_GUN_KEYS
+            ):
+                return
+            ac = condition.battery.ac_gun_connected
+            dc = condition.battery.dc_gun_connected
+            if ac is None or dc is None:
+                return
+            if not ac and not dc:
+                state = self._s07_live.charge_state.get(vehicle_id)
+                if state is None:
+                    previous = self._previous_condition(vehicle_id)
+                    self._s07_live.charge_state[vehicle_id] = _S07ChargeState(
+                        before_remaining=(
+                            previous.battery.remaining_charge_time_min
+                            if previous is not None
+                            else None
+                        ),
+                        rest_charge=self._s07_live.rest_charge_fingerprints.get(
+                            vehicle_id
+                        ),
+                    )
+                self._set_s07_unplugged(condition)
+                return
+            if ac or dc:
+                state = self._s07_live.charge_state.pop(vehicle_id, None)
+                condition.battery.charging_active = None
+                if (
+                    state is not None
+                    and condition.battery.remaining_charge_time_min is None
+                ):
+                    condition.battery.remaining_charge_time_min = (
+                        state.before_remaining
+                    )
+                return
+            return
+
+        # REST poll: remember the charge block and keep the unplugged hold only
+        # while that block has not changed.
+        fingerprint = self._charge_fingerprint(condition)
+        self._s07_live.rest_charge_fingerprints[vehicle_id] = fingerprint
+        state = self._s07_live.charge_state.get(vehicle_id)
+        if state is None:
+            return
+        if state.rest_charge is None:
+            state.rest_charge = fingerprint
+        elif fingerprint != state.rest_charge:
+            self._s07_live.charge_state.pop(vehicle_id, None)
+            return
+        self._set_s07_unplugged(condition)
+
+    def _apply_s07_live_climate(
+        self, vehicle_id: str, condition: VehicleCondition
+    ) -> None:
+        """Track the S07 fan level and use it for the live climate state.
+
+        The live ``airStatus`` reads 1 even with the climate off, so it cannot
+        drive the entity. ``frontReqWindLevel`` was verified above 0 while the
+        climate ran and 0 when it stopped. A fan seen stopping keeps the
+        climate off after pushes end; a fan never seen running leaves REST in
+        charge.
+        """
+        self._ensure_s07_live_state()
+        if not self._is_s07_vehicle(vehicle_id):
+            return
+        source = condition.condition_source or ""
+        raw = condition.mqtt_raw_data or {}
+        if source in _LIVE_PUSH_SOURCES and "frontReqWindLevel" in raw:
+            fan = condition.climate.fan_level
+            if fan is not None:
+                previous = self._s07_live.last_fan.get(vehicle_id)
+                if fan > 0:
+                    self._s07_live.fan_stopped.discard(vehicle_id)
+                elif previous is not None and previous > 0:
+                    self._s07_live.fan_stopped.add(vehicle_id)
+                self._s07_live.last_fan[vehicle_id] = fan
+        if vehicle_id in self._s07_live.fan_stopped:
+            condition.climate.power_on = False
+        elif (
+            self._live_pushes_are_fresh(vehicle_id)
+            and (self._s07_live.last_fan.get(vehicle_id) or 0) > 0
+        ):
+            condition.climate.power_on = True
+
+    def _expire_s07_live_values(
+        self, vehicle_id: str, condition: VehicleCondition
+    ) -> None:
+        """Clear the live-only values once pushes have been quiet for five minutes."""
+        if not self._is_s07_vehicle(vehicle_id):
+            return
+        if self._live_pushes_are_fresh(vehicle_id):
+            return
+        condition.speed_kmh = None
+        condition.battery.battery_voltage_v = None
+        condition.battery.battery_current_a = None
+        condition.climate.fan_level = None
+        raw = condition.mqtt_raw_data
+        if isinstance(raw, dict):
+            for key in _LIVE_ONLY_RAW_KEYS:
+                raw.pop(key, None)
+
+    def _carry_s07_live_values(
+        self,
+        vehicle_id: str,
+        previous: VehicleCondition | None,
+        condition: VehicleCondition,
+    ) -> None:
+        """Keep the live-only values a newer REST poll cannot replace."""
+        if previous is None or not self._live_pushes_are_fresh(vehicle_id):
+            return
+        if not self._is_s07_vehicle(vehicle_id):
+            return
+        if previous.speed_kmh is not None:
+            condition.speed_kmh = previous.speed_kmh
+        if previous.battery.battery_voltage_v is not None:
+            condition.battery.battery_voltage_v = (
+                previous.battery.battery_voltage_v
+            )
+        if previous.battery.battery_current_a is not None:
+            condition.battery.battery_current_a = (
+                previous.battery.battery_current_a
+            )
+        if previous.climate.fan_level is not None:
+            condition.climate.fan_level = previous.climate.fan_level
+        if previous.vehicle_status is not None:
+            condition.vehicle_status = previous.vehicle_status
+        if previous.mqtt_raw_data and not condition.mqtt_raw_data:
+            condition.mqtt_raw_data = dict(previous.mqtt_raw_data)
 
     def _retain_valid_tire_pressures(
         self,
@@ -1657,6 +1893,11 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         ``_TIRE_ZERO_SETTLE_SECONDS``; from then on it is published, because a
         real puncture must stay visible. A positive reading clears the timer.
 
+        The S07 sends four zeros when its tyre modules have no reading at all;
+        that is not a wake burst, so the last real pressures are held
+        indefinitely (unknown when none was seen since startup). A single wheel
+        at zero still follows the 60-second settle rule and can be a puncture.
+
         The poll path merges a fetched condition twice (the fetch merges it and
         the apply merges it again). The second pass carries the value we just
         restored, so it must not be mistaken for a fresh positive reading and
@@ -1673,6 +1914,33 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             # The poll path merges the same condition twice. Reports are
             # distinct objects even when two of them share a one-second
             # timestamp, so identity is the right dedupe key.
+            return
+        s07 = self._is_s07_vehicle(vehicle_id)
+        pressures = [
+            getattr(condition.tires, position).pressure_bar
+            for position in CORNER_POSITIONS
+        ]
+        if (
+            s07
+            and all(value is not None for value in pressures)
+            and not any(pressures)
+        ):
+            for position in CORNER_POSITIONS:
+                previous_tire = (
+                    getattr(previous.tires, position, None)
+                    if previous is not None
+                    else None
+                )
+                getattr(condition.tires, position).pressure_bar = (
+                    previous_tire.pressure_bar
+                    if previous_tire is not None
+                    else None
+                )
+            self._tire_guard_condition[vehicle_id] = condition
+            _LOGGER.debug(
+                "Deepal %s: four zero tyre pressures are a no-reading value",
+                vehicle_id,
+            )
             return
         current_time = time.monotonic() if now is None else now
         zeros = self._tire_zero_since.setdefault(vehicle_id, {})
@@ -1865,6 +2133,11 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             (item for item in self.vehicles if item.car_id == vehicle_id), None
         )
 
+    def _is_s07_vehicle(self, vehicle_id: str) -> bool:
+        """Return whether the cached vehicle is an S07."""
+        vehicle = self._vehicle(vehicle_id)
+        return vehicle is not None and is_s07(vehicle)
+
     def _wake_block_reason(
         self, vehicle_id: str, report_ts: int | None
     ) -> WakeResult | None:
@@ -2001,6 +2274,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 # Keep the push's newer MQTT fields but take the REST-only
                 # fields, including a subsystem light the poll just confirmed.
                 merged = self._merge_rest_only_fields(latest, condition)
+                self._apply_s07_charge_state(vehicle_id, merged)
+                self._apply_s07_live_climate(vehicle_id, merged)
+                self._expire_s07_live_values(vehicle_id, merged)
                 self._update_ready_window(vehicle_id, merged)
                 data = dict(self.data or {})
                 data[vehicle_id] = merged
@@ -2008,6 +2284,12 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 self._sync_charging_read(data)
                 self.async_set_updated_data(data)
                 return
+        self._carry_s07_live_values(
+            vehicle_id, self._previous_condition(vehicle_id), condition
+        )
+        self._apply_s07_charge_state(vehicle_id, condition)
+        self._apply_s07_live_climate(vehicle_id, condition)
+        self._expire_s07_live_values(vehicle_id, condition)
         self._update_ready_window(vehicle_id, condition)
         data = dict(self.data or {})
         data[vehicle_id] = condition
@@ -2261,6 +2543,12 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 # poll's REST-only fields.
                 data[car_id] = self._merge_rest_only_fields(current, condition)
         for car_id, condition in data.items():
+            self._carry_s07_live_values(
+                car_id, self._previous_condition(car_id), condition
+            )
+            self._apply_s07_charge_state(car_id, condition)
+            self._apply_s07_live_climate(car_id, condition)
+            self._expire_s07_live_values(car_id, condition)
             self._update_ready_window(car_id, condition)
         self._track_charging(data)
         self._sync_charging_read(data)
@@ -2589,6 +2877,11 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             try:
                 before = current.model_dump()
                 updated = optimistic_update(current.model_copy(deep=True))
+                if updated.climate.power_on:
+                    # A climate-on command must not be held off by the last
+                    # live fan stop; the next push confirms the new state.
+                    self._ensure_s07_live_state()
+                    self._s07_live.fan_stopped.discard(vehicle_id)
                 data = dict(self.data or {})
                 data[vehicle_id] = updated
                 self.async_set_updated_data(data)

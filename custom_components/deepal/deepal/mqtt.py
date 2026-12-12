@@ -822,10 +822,12 @@ class MqttSessionStats:
     reconnects: int = 0
     messages: int = 0
     reports: int = 0
+    pushes: int = 0
     events: int = 0
     dropped: int = 0
     last_error: Optional[str] = None
     last_message_at: Optional[float] = None
+    last_push_at: Optional[float] = None
     connected_since: Optional[float] = None
     subscriptions: tuple[str, ...] = ()
 
@@ -837,10 +839,12 @@ class MqttSessionStats:
             "reconnects": self.reconnects,
             "messages": self.messages,
             "reports": self.reports,
+            "pushes": self.pushes,
             "events": self.events,
             "dropped": self.dropped,
             "last_error": self.last_error,
             "last_message_at": self.last_message_at,
+            "last_push_at": self.last_push_at,
             "connected_since": self.connected_since,
             "subscriptions": list(self.subscriptions),
         }
@@ -2161,9 +2165,9 @@ def rest_subsystem_warnings(
     if not isinstance(status, dict) or _as_int(status.get("powerStatus")) == 0:
         return unknown
     result = dict(unknown)
-    for field, key in REST_SUBSYSTEM_WARNING_KEYS.items():
+    for warning_field, key in REST_SUBSYSTEM_WARNING_KEYS.items():
         value = _as_int(status.get(key))
-        result[field] = None if value is None else value != 0
+        result[warning_field] = None if value is None else value != 0
     return result
 
 
@@ -2683,47 +2687,136 @@ def _s07_gun_state(value: Any) -> Optional[bool]:
     return code == 1
 
 
-def normalize_s07_params(params: dict[str, Any]) -> dict[str, Any]:
+def _s07_car_status(value: Any) -> Optional[int]:
+    """Return the S07 live vehicle status only for the verified codes."""
+    status = _as_int(value)
+    return status if status in (1, 2) else None
+
+
+def _s07_warning_light(value: Any) -> Optional[bool]:
+    """Return an S07 dashboard light bit; only ``1`` is lit and ``3`` is unknown."""
+    code = _as_int(value)
+    if code == 1:
+        return True
+    if code == 0:
+        return False
+    return None
+
+
+def _s07_inside_temperature(value: Any) -> Optional[float]:
+    """Return the S07 cabin temperature in tenths of a degree.
+
+    The verified wire value is Celsius (22/27 = 220/270 tenths). A value that
+    already looks like tenths is accepted as-is, so an app or cluster change
+    cannot turn 22 °C into 220 °C.
+    """
+    temperature = _as_float(value)
+    if temperature is None or temperature <= 0:
+        return None
+    if temperature <= 60:
+        return temperature * 10
+    if temperature <= 600:
+        return temperature
+    return None
+
+
+def _s07_relative_humidity(value: Any) -> Optional[float]:
+    """Return the S07 cabin humidity in percent.
+
+    The verified S07 report uses the same percent scale as the REST
+    ``insideHumidity`` (22 = 22 %). Values above 100 are read as tenths of a
+    percent, matching the reference implementation; zero and values that stay
+    outside 0-100 are unknown.
+    """
+    humidity = _as_float(value)
+    if humidity is None:
+        return None
+    if humidity > 100:
+        humidity /= 10
+    return humidity if 0 < humidity <= 100 else None
+
+
+def _s07_charge_minutes(value: Any) -> Optional[int]:
+    """Return remaining charge minutes; ``0`` and ``8191`` are no estimate."""
+    minutes = _as_int(value)
+    if minutes is None or minutes <= 0 or minutes >= CHARGE_TIME_SENTINEL:
+        return None
+    return minutes
+
+
+def _s07_front_doors(
+    doors: list[Any], drive_side: Optional[str]
+) -> list[Any]:
+    """Place the role-based S07 front doors in their positional slots.
+
+    ``driverDoor``/``passengerDoor`` are roles while the shared model stores
+    front-left/front-right positions. An RHD car has the driver on the right;
+    an unknown side keeps the legacy driver-left arrangement.
+    """
+    if len(doors) < 2 or (drive_side or "").upper() != "RHD":
+        return doors
+    return [doors[1], doors[0], *doors[2:]]
+
+
+def normalize_s07_params(
+    params: dict[str, Any], drive_side: Optional[str] = None
+) -> dict[str, Any]:
     """Map an S07 plain MQTT report into the shared condition shape.
 
     The S07 shares the S05 JSON envelope and most parameter groups, so the
     shared mapping provides doors, windows, lamps, tires, seats and climate.
     The S07-only rules are applied afterwards:
 
-    - ``chargeSoc`` is the charge limit, not the state of charge.
+    - ``chargeSoc`` is the charge limit, not the state of charge; ``socDsp`` is
+      preferred over ``soc`` when both are present.
     - ``obcChrgInpAcI`` is the AC charge current.
     - ``vehicleSpeed`` is only published inside a plausible km/h range.
-    - ``carStatus`` and ``connectStatus`` are the REST vehicle-status fields.
-    - ``frontReqWindLevel`` is the fan level.
-    - ``environmentalTemp``, ``innerHumidity``, ``totalCurrent``,
-      ``totalVoltage`` and ``vehicleTemperature`` stay raw: their scale is not
-      verified, so no outside temperature, humidity or power is invented.
+    - ``carStatus`` is limited to the verified 1/2 codes and ``connectStatus``
+      is the REST connected state.
+    - ``frontReqWindLevel`` is the fan level; ``airConditioningHairRatings`` is
+      not the fan speed.
+    - ``vehicleTemperature`` maps to inside temperature (tenths) and
+      ``innerHumidity`` to relative humidity (percent); both are verified.
+    - ``totalCurrent``/``totalVoltage`` are the traction-pack current and
+      voltage; power is derived by the integration.
+    - ``environmentalTemp`` (155) stays raw and is never the outside
+      temperature.
     - ``chargeStatus``/``batteryChargeStatus``/``dcStatus`` never replace the
-      REST charging state; the coordinator keeps the last REST value.
-    - ``3`` is a per-signal no-reading marker for lamps, trunk and the front
-      locks; ``155``/``1023``/``8191`` are sentinels. A report is not a sleep
-      flag: the values it does carry are still mapped. The raw lamp ``3`` stays
-      in the normalized lamp group so ``parse_condition`` maps it to unknown
-      instead of ``False``. Seat ``6`` keeps the shared S05 mapping to off.
+      REST charging state; the coordinator keeps the last REST value and uses
+      the live guns for an explicit charging override.
+    - ``3`` is a per-signal no-reading marker for lamps, warning lights, trunk
+      and the front locks; ``155``/``1023``/``8191`` are sentinels. A report is
+      not a sleep flag: the values it does carry are still mapped. The raw lamp
+      ``3`` stays in the normalized lamp group so ``parse_condition`` maps it to
+      unknown instead of ``False``. Seat ``6`` keeps the shared S05 mapping to
+      off.
     """
     normalized = normalize_s05_params(params, model_code=None)
 
     status = normalized["vehicleStatus"]
+    status["soc"] = _as_int(_first(params, "socDsp", "soc", "remainPower"))
     status["speed"] = _s07_speed(params.get("vehicleSpeed"))
-    status["status"] = _as_int(params.get("carStatus"))
+    status["status"] = _s07_car_status(params.get("carStatus"))
     status["connectStatus"] = _as_int(params.get("connectStatus"))
 
     hvac = normalized["hvac"]
-    # The scales are unverified: keep vehicleTemperature and innerHumidity raw
-    # in mqtt_raw_data instead of publishing a guessed temperature or humidity.
-    hvac["insideTemp"] = None
+    # Verified on an AU S07: vehicleTemperature 22/27 = 220/270 tenths and
+    # innerHumidity 22 = 22 % relative humidity.
+    hvac["insideTemp"] = _s07_inside_temperature(
+        params.get("vehicleTemperature")
+    )
     hvac["insideHumidity"] = None
+    hvac["relativeHumidity"] = _s07_relative_humidity(
+        params.get("innerHumidity")
+    )
     # environmentalTemp (155) is not the outside temperature.
     hvac["outsideTemp"] = None
     hvac["insidePm25"] = _s07_pm25(_first(params, "insidePm25", "pm25"))
-    hvac["fanLevel"] = _as_int(
-        _first(params, "frontReqWindLevel", "airConditioningHairRatings")
-    )
+    hvac["fanLevel"] = _as_int(params.get("frontReqWindLevel"))
+    # ``airStatus``/``frontDefrostStatus`` read 1 in every report, even with the
+    # climate off. They must not drive the climate or defrost state.
+    hvac["acStatus"] = None
+    hvac["defrostStatus"] = None
 
     charge = normalized["charge"]
     charge["chargeStatus"] = None
@@ -2736,7 +2829,9 @@ def normalize_s07_params(params: dict[str, Any]) -> dict[str, Any]:
         params.get("obcChrgInpAcI"), "obcChrgInpAcI"
     )
     charge["dcChargeCurrent"] = None
-    charge["remainChargeTime"] = _as_charge_time(
+    charge["liveBatteryVoltage"] = _as_float(params.get("totalVoltage"))
+    charge["liveBatteryCurrent"] = _as_float(params.get("totalCurrent"))
+    charge["remainChargeTime"] = _s07_charge_minutes(
         _first(params, "remainChargeTime", "chargDeltMins")
     )
     ac_gun = _s07_gun_state(params.get("acChargeGunConnectionState"))
@@ -2748,6 +2843,7 @@ def normalize_s07_params(params: dict[str, Any]) -> dict[str, Any]:
     )
 
     door = normalized["door"]
+    door["doors"] = _s07_front_doors(door.get("doors") or [], drive_side)
     if _as_int(params.get("trunk")) == S07_NO_READING_VALUE:
         door["trunk"] = None
     for key, lock_field in (
@@ -2756,12 +2852,24 @@ def normalize_s07_params(params: dict[str, Any]) -> dict[str, Any]:
     ):
         if _as_int(params.get(key)) == S07_NO_READING_VALUE:
             door[lock_field] = None
+    front_trunk = _as_int(params.get("energytrunk"))
+    door["liveFrontTrunk"] = (
+        None if front_trunk == S07_NO_READING_VALUE else front_trunk
+    )
+
+    warnings = {
+        field: _s07_warning_light(params.get(key))
+        for field, key in S05_DASHBOARD_LIGHT_KEYS.items()
+    }
+    normalized["warningLights"] = warnings
 
     return normalized
 
 
 def normalize_condition_params(
-    params: dict[str, Any], model_code: Optional[str]
+    params: dict[str, Any],
+    model_code: Optional[str],
+    drive_side: Optional[str] = None,
 ) -> dict[str, Any]:
     """Normalize an MQTT report with the model-specific mapping.
 
@@ -2769,7 +2877,7 @@ def normalize_condition_params(
     keeps :func:`normalize_s05_params` and its PHEV charge rules.
     """
     if is_s07_model(model_code):
-        return normalize_s07_params(params)
+        return normalize_s07_params(params, drive_side)
     return normalize_s05_params(params, model_code=model_code)
 
 
@@ -2889,9 +2997,73 @@ MAPPED_S05_KEYS: frozenset[str] = frozenset(
 )
 
 
+#: S05 keys the S07 normalizer deliberately leaves on REST or keeps raw. They
+#: must not count as "mapped" in the S07 diagnostics.
+S07_UNUSED_KEYS: frozenset[str] = frozenset(
+    {
+        "ChrgSts",
+        "BattACChrgInCurr",
+        "battACChrgInCurr",
+        "BattDCChrgInCurr",
+        "battDCChrgInCurr",
+        "remainingFuel",
+        "remainedOilMile",
+        "fuelLeftover",
+        "outsideTemperature",
+        "externalTemperature",
+        "airStatus",
+        "frontDefrostStatus",
+        "airPurifierStatus",
+        "airConditioningHairRatings",
+        "trunk",
+    }
+)
+
+#: S07-specific keys consumed by ``normalize_s07_params`` or the live parser.
+S07_EXTRA_MAPPED_KEYS: frozenset[str] = frozenset(
+    {
+        "carStatus",
+        "connectStatus",
+        "vehicleSpeed",
+        "chargeSoc",
+        "obcChrgInpAcI",
+        "remainChargeTime",
+        "totalVoltage",
+        "totalCurrent",
+        "frontReqWindLevel",
+        "energytrunk",
+        "insidePm25",
+        "pm25",
+        "lat",
+        "lng",
+    }
+)
+
+MAPPED_S07_KEYS: frozenset[str] = frozenset(
+    (MAPPED_S05_KEYS - S07_UNUSED_KEYS) | S07_EXTRA_MAPPED_KEYS
+)
+
+
 def unmapped_s05_keys(params: dict[str, Any]) -> set[str]:
     """Return the S05 parameter keys that no model field consumes."""
     return set(params) - MAPPED_S05_KEYS
+
+
+def unmapped_s07_keys(params: dict[str, Any]) -> set[str]:
+    """Return the S07 parameter keys that no model field consumes."""
+    return set(params) - MAPPED_S07_KEYS
+
+
+#: Keys a parked S07 sends in its periodic keep-alive. Such a report is not
+#: telemetry: it has no condition values and must not refresh the live state.
+S07_KEEPALIVE_KEYS: frozenset[str] = frozenset(
+    {"latestDate", "lastUpdatedTime", "lastUpdatedAt", "connectStatus"}
+)
+
+
+def is_s07_keepalive_report(params: Mapping[str, Any]) -> bool:
+    """Return whether a report carries only the S07 keep-alive fields."""
+    return bool(params) and set(params) <= S07_KEEPALIVE_KEYS
 
 
 def _sda_value(params: Mapping[str, Any], *keys: str) -> Any:

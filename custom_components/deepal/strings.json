@@ -436,6 +436,21 @@
       },
       "window_opening_rear_right": {
         "name": "Window rear right opening"
+      },
+      "battery_voltage": {
+        "name": "Battery voltage"
+      },
+      "battery_current": {
+        "name": "Battery current"
+      },
+      "battery_power": {
+        "name": "Battery power"
+      },
+      "charging_power": {
+        "name": "Charging power"
+      },
+      "mqtt_data": {
+        "name": "MQTT data"
       }
     },
     "binary_sensor": {
@@ -588,6 +603,12 @@
       },
       "warning_coolant_temperature": {
         "name": "Warning coolant temperature"
+      },
+      "front_trunk": {
+        "name": "Front boot"
+      },
+      "front_fog_lamp": {
+        "name": "Front fog lamp"
       }
     },
     "button": {

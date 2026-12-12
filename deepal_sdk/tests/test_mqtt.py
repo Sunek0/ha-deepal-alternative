@@ -35,6 +35,7 @@ from deepal.mqtt import (
     device_id_candidates,
     is_phev_model,
     is_s05_model,
+    is_s07_keepalive_report,
     is_s07_model,
     login_request_payload,
     logout_request_payload,
@@ -53,12 +54,13 @@ from deepal.mqtt import (
     resolve_mqtt_topics,
     s05_report_timestamp,
     sda_broker_session,
+    unmapped_s05_keys,
+    unmapped_s07_keys,
     sda_condition_plan,
     sda_condition_request_payload,
     sda_session_topics,
     secret_from_login_payload,
     topic_device_id,
-    unmapped_s05_keys,
 )
 
 
@@ -1041,6 +1043,9 @@ def test_normalize_s07_params_maps_the_confirmed_snapshot():
         "rfTyrePressure": 239,
         "driverSeatHeatStatus": 6,
         "driverSeatAirStatus": 6,
+        "energytrunk": 0,
+        "airStatus": 1,
+        "frontDefrostStatus": 1,
     }
 
     normalized = normalize_s07_params(params)
@@ -1051,19 +1056,25 @@ def test_normalize_s07_params_maps_the_confirmed_snapshot():
     assert normalized["vehicleStatus"]["speed"] == 72
     assert normalized["vehicleStatus"]["status"] == 2
     assert normalized["vehicleStatus"]["connectStatus"] == 1
-    assert normalized["hvac"]["insideTemp"] is None
+    assert normalized["hvac"]["insideTemp"] == 220
     assert normalized["hvac"]["outsideTemp"] is None
     assert normalized["hvac"]["insideHumidity"] is None
+    assert normalized["hvac"]["relativeHumidity"] == 12
     assert normalized["hvac"]["insidePm25"] is None
     assert normalized["hvac"]["fanLevel"] == 3
+    assert normalized["hvac"]["acStatus"] is None
+    assert normalized["hvac"]["defrostStatus"] is None
     assert normalized["charge"]["maxSocPercent"] == 90
     assert normalized["charge"]["acChargeCurrent"] == 6.2
+    assert normalized["charge"]["liveBatteryVoltage"] == 395
+    assert normalized["charge"]["liveBatteryCurrent"] == 8.5
     assert normalized["charge"]["chargeStatus"] is None
     assert normalized["charge"]["chargeConStatus"] is True
     assert normalized["charge"]["acChargeGunConnectStatus"] is True
     assert normalized["charge"]["dcChargeGunConnectStatus"] is False
     assert normalized["charge"]["remainChargeTime"] is None
     assert normalized["door"]["doors"] == [1, 0, 0, 1]
+    assert normalized["door"]["liveFrontTrunk"] == 0
     assert normalized["door"]["trunk"] is None
     assert normalized["door"]["driverLock"] is None
     assert normalized["door"]["passengerLock"] is None
@@ -1081,6 +1092,15 @@ def test_normalize_s07_params_maps_the_confirmed_snapshot():
     assert params["totalVoltage"] == 395
     assert "environmentalTemp" not in normalized
     assert "innerHumidity" not in normalized
+
+
+def test_normalize_s07_params_keeps_a_tenths_temperature_or_drops_it():
+    assert (
+        normalize_s07_params({"vehicleTemperature": 220})["hvac"]["insideTemp"]
+        == 220
+    )
+    assert normalize_s07_params({"vehicleTemperature": 900})["hvac"]["insideTemp"] is None
+    assert normalize_s07_params({"vehicleTemperature": 0})["hvac"]["insideTemp"] is None
 
 
 def test_normalize_s07_params_drops_an_implausible_speed():
@@ -1111,6 +1131,84 @@ def test_normalize_s07_params_clears_the_unverified_active_current():
 
     assert normalized["charge"]["chargeCurrent"] is None
     assert normalized["charge"]["acChargeCurrent"] == 6.2
+
+
+def test_normalize_s07_params_prefers_soc_display_and_limits_car_status():
+    normalized = normalize_s07_params({"soc": 48, "socDsp": 49, "carStatus": 7})
+
+    assert normalized["vehicleStatus"]["soc"] == 49
+    assert normalized["vehicleStatus"]["status"] is None
+
+
+def test_normalize_s07_params_only_counts_one_warning_light_as_lit():
+    normalized = normalize_s07_params(
+        {
+            "powerStatusFeedBack": 2,
+            "batt12VLightStatus": 3,
+            "tpmsLightStatus": 1,
+            "brakeLightStatus": 0,
+        }
+    )
+
+    assert normalized["warningLights"]["battery12v"] is None
+    assert normalized["warningLights"]["tpms"] is True
+    assert normalized["warningLights"]["brake"] is False
+
+
+@pytest.mark.parametrize(
+    ("side", "expected"),
+    [
+        ("RHD", [0, 1, 0, 1]),
+        ("LHD", [1, 0, 0, 1]),
+        (None, [1, 0, 0, 1]),
+    ],
+)
+def test_normalize_s07_params_places_front_doors_by_drive_side(side, expected):
+    normalized = normalize_s07_params(
+        {
+            "driverDoor": 1,
+            "passengerDoor": 0,
+            "leftRearDoor": 0,
+            "rightRearDoor": 1,
+        },
+        side,
+    )
+
+    assert normalized["door"]["doors"] == expected
+
+
+def test_s07_keepalive_report_is_recognised():
+    assert is_s07_keepalive_report(
+        {"latestDate": "2026-12-11T06:11:57Z", "connectStatus": 1}
+    )
+    assert not is_s07_keepalive_report(
+        {"latestDate": "2026-12-11T06:11:57Z", "connectStatus": 1, "vehicleSpeed": 0}
+    )
+    assert not is_s07_keepalive_report({})
+
+
+def test_s07_unmapped_keys_exclude_the_s07_specific_mapped_signals():
+    raw = {
+        "carStatus": 2,
+        "chargeSoc": 90,
+        "connectStatus": 1,
+        "frontReqWindLevel": 3,
+        "obcChrgInpAcI": 6.2,
+        "totalCurrent": 8.5,
+        "totalVoltage": 395,
+        "vehicleSpeed": 0,
+        "chargeStatus": 3,
+        "environmentalTemp": 155,
+        "trunk": 3,
+    }
+
+    assert unmapped_s07_keys(raw) == {
+        "chargeStatus",
+        "environmentalTemp",
+        "trunk",
+    }
+    # The S05 set would wrongly list the S07-specific mapped keys.
+    assert "carStatus" in unmapped_s05_keys(raw)
 
 
 def test_normalize_s05_params_picks_the_dc_current_while_dc_charging():

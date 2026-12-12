@@ -65,6 +65,13 @@ class Vehicle(BaseModel):
     protocol_type: Optional[str] = Field(
         default=None, description="Backend telemetry protocol, 'MQTT' for MQTT-backed vehicles"
     )
+    drive_seat_position: Optional[str] = Field(
+        default=None,
+        description=(
+            "Driver side reported by the vehicle list (RHD/LHD); used to place "
+            "role-based live door signals"
+        ),
+    )
 
 
 class VehicleModelAsset(BaseModel):
@@ -196,6 +203,24 @@ class BatteryCondition(BaseModel):
     charge_plan_type: Optional[int] = Field(default=None, description="Charging plan type")
     charge_plan_time_format: Optional[int] = Field(default=None, description="Charging plan time format")
     charge_plan_time_zone: Optional[str] = Field(default=None, description="Charging plan time zone")
+    battery_voltage_v: Optional[float] = Field(
+        default=None,
+        description="Traction-pack voltage in volts from the S07 live telemetry",
+    )
+    battery_current_a: Optional[float] = Field(
+        default=None,
+        description=(
+            "Traction-pack current in amperes from the S07 live telemetry; "
+            "positive while discharging, negative while charging"
+        ),
+    )
+    charging_active: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Live charging state derived from the plug evidence; None means the "
+            "region-specific charging_status is the only source"
+        ),
+    )
 
 
 class FuelCondition(BaseModel):
@@ -218,6 +243,10 @@ class DoorsCondition(BaseModel):
     rear_right_door_open: bool = False
     trunk_open: bool = False
     hood_open: bool = False
+    front_trunk_open: Optional[bool] = Field(
+        default=None,
+        description="Front boot / frunk open; None when the vehicle did not report it",
+    )
 
 
 class WindowsCondition(BaseModel):

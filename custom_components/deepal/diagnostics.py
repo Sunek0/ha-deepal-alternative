@@ -17,7 +17,8 @@ from homeassistant.components.diagnostics import REDACTED
 from homeassistant.core import HomeAssistant
 
 from .deepal import VehicleCondition
-from .deepal.mqtt import unmapped_s05_keys
+from .deepal.mqtt import unmapped_s05_keys, unmapped_s07_keys
+from .vehicle_model import is_s07
 from .deepal.redact import is_sensitive_key
 from .diagnostics_capture import async_capture_summary
 from .runtime_data import DeepalConfigEntry
@@ -70,6 +71,25 @@ def _condition_dump(condition: VehicleCondition) -> dict[str, Any]:
     return condition.model_dump(
         mode="json", exclude={"raw_data", "mqtt_raw_data", "mqtt_variants", "sda_plan"}
     )
+
+
+def _unmapped_mqtt_keys(
+    conditions: dict[str, Any], vehicles: list[Any]
+) -> dict[str, list[str]]:
+    """Return the raw MQTT keys no entity reads, with the model-specific set."""
+    by_id = {vehicle.car_id: vehicle for vehicle in vehicles}
+    report: dict[str, list[str]] = {}
+    for car_id, condition in conditions.items():
+        raw = condition.mqtt_raw_data
+        if not raw:
+            continue
+        vehicle = by_id.get(car_id)
+        report[car_id] = sorted(
+            unmapped_s07_keys(raw)
+            if vehicle is not None and is_s07(vehicle)
+            else unmapped_s05_keys(raw)
+        )
+    return report
 
 
 async def async_get_config_entry_diagnostics(
@@ -167,11 +187,9 @@ async def async_get_config_entry_diagnostics(
         ),
         "mqtt_live_session": live_session,
         "wake_results": wake_results,
-        "unmapped_mqtt_keys": {
-            car_id: sorted(unmapped_s05_keys(condition.mqtt_raw_data or {}))
-            for car_id, condition in conditions.items()
-            if condition.mqtt_raw_data
-        },
+        "unmapped_mqtt_keys": _unmapped_mqtt_keys(
+            conditions, coordinator.vehicles
+        ),
     }
     report["diagnostics_capture"] = await async_capture_summary(hass, entry)
     return _redact(report)

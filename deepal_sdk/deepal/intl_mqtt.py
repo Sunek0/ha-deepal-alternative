@@ -43,6 +43,7 @@ from deepal.mqtt import (
     condition_request_services,
     config_mqtt_identity,
     drop_stale_s05_light_bits,
+    is_s07_keepalive_report,
     is_s07_model,
     new_request_id,
     normalize_condition_params,
@@ -147,6 +148,10 @@ class DeepalIntlMqttSession:
         self._request_timeout = max(1.0, float(request_timeout))
 
         self._contexts: dict[str, _VehicleContext] = {}
+        # The car sends full snapshots and small deltas. Sustainability across
+        # reconnects matters: the first push of a new session can be a delta,
+        # and a field it does not carry must keep the previous value.
+        self._accumulated: dict[str, dict[str, Any]] = {}
         self._state = MqttSessionState.STOPPED
         self._stats = MqttSessionStats()
         self._task: Optional[asyncio.Task[None]] = None
@@ -236,6 +241,7 @@ class DeepalIntlMqttSession:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        self._accumulated.clear()
         self._set_state(MqttSessionState.STOPPED)
 
     async def request_condition(
@@ -644,6 +650,9 @@ class DeepalIntlMqttSession:
                         if did
                     ),
                     model_code=vehicle.model_code,
+                    accumulated=self._accumulated.setdefault(
+                        vehicle.car_id, {}
+                    ),
                 )
             )
         if not contexts and first_error is not None:
@@ -815,8 +824,8 @@ class DeepalIntlMqttSession:
             self._call_event(vehicle_id, topic, payload)
             return
         if params:
-            self._stats.reports += 1
             if context is None:
+                self._stats.reports += 1
                 self._stats.dropped += 1
                 logger.debug(
                     "Deepal live MQTT: condition without a matching vehicle"
@@ -827,6 +836,20 @@ class DeepalIntlMqttSession:
                 or context.model_code
                 or context.vehicle.series_code
             )
+            if is_s07_model(model_code) and is_s07_keepalive_report(params):
+                # A parked S07 sends only a date and the connection flag about
+                # every four minutes. It is not telemetry and must not restamp
+                # the condition or keep the live-only values fresh.
+                self._stats.dropped += 1
+                self._emit_receive(
+                    context.vehicle.car_id,
+                    topic,
+                    payload,
+                    params,
+                    dropped="keepalive",
+                )
+                return
+            self._stats.reports += 1
             if is_s07_model(model_code):
                 _apply_report_timestamp(params, payload)
             pending_condition = (
@@ -890,6 +913,8 @@ class DeepalIntlMqttSession:
             self._emit_receive(
                 context.vehicle.car_id, topic, payload, params
             )
+            self._stats.pushes += 1
+            self._stats.last_push_at = time.time()
             self._call_condition(context.vehicle.car_id, condition)
             return
 
@@ -936,7 +961,11 @@ class DeepalIntlMqttSession:
     ) -> VehicleCondition:
         raw = dict(context.accumulated)
         effective_model_code = model_code or context.vehicle.series_code
-        normalized = normalize_condition_params(raw, effective_model_code)
+        normalized = normalize_condition_params(
+            raw,
+            effective_model_code,
+            context.vehicle.drive_seat_position,
+        )
         condition = self.client.parse_condition(
             normalized,
             context.vehicle.car_id,

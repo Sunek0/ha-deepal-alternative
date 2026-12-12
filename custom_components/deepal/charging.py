@@ -24,6 +24,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from .deepal.mqtt import charge_is_active
+from .values import as_number
 
 CURRENT = "current"
 LAST = "last"
@@ -46,11 +47,15 @@ def charging_flag(condition: Any, s05: bool | None = None) -> Optional[bool]:
     are also off. ``s05`` identifies the vehicle model explicitly so a partial
     payload that omitted the charge group, and therefore carries a retained
     ``charging_status`` without the raw ``ChrgSts`` key, keeps the enum
-    semantics. Vehicles that do not report ``ChrgSts`` (the SDA broker, the
-    REST condition) keep the previous any-non-zero behaviour until their enum
-    is confirmed; ``s05=None`` keeps the raw-payload inference for callers that
-    only have the condition.
+    semantics. The S07 live path sets ``charging_active`` from the plug
+    evidence; that explicit flag wins over every raw enum. Vehicles that do not
+    report ``ChrgSts`` (the SDA broker, the REST condition) keep the previous
+    any-non-zero behaviour until their enum is confirmed; ``s05=None`` keeps
+    the raw-payload inference for callers that only have the condition.
     """
+    override = getattr(condition.battery, "charging_active", None)
+    if override is not None:
+        return bool(override)
     status = condition.battery.charging_status
     if status is None:
         return None
@@ -60,13 +65,6 @@ def charging_flag(condition: Any, s05: bool | None = None) -> Optional[bool]:
     if s05:
         return charge_is_active(status)
     return str(status) not in ("0", "None")
-
-
-def _number(value: Any) -> Optional[float]:
-    """Return a plain number or ``None`` (booleans do not count)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return value
 
 
 def _session(raw: Any, fields: tuple[str, ...]) -> Optional[dict[str, Any]]:
@@ -85,7 +83,7 @@ def _session(raw: Any, fields: tuple[str, ...]) -> Optional[dict[str, Any]]:
                 return None
             session[field] = value
         else:
-            session[field] = _number(value)
+            session[field] = as_number(value)
     return session
 
 
@@ -116,7 +114,7 @@ def update(
     result = clean(state)
     current = result.get(CURRENT)
     stamp = now.isoformat(timespec="seconds")
-    level, range_km = _number(level), _number(range_km)
+    level, range_km = as_number(level), as_number(range_km)
 
     if charging is True:
         if current is None:

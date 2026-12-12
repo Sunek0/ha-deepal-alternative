@@ -75,10 +75,13 @@ models; Chinese SDA accounts can also be configured by pasting an access token.
   supervised session receives the car's plain JSON `car_condition` report and overlays it on the
   REST snapshot. REST remains the initial and fallback source and supplies the charge plan and,
   when the push omits it, the charge limit; remote commands stay on the signed REST path and no
-  MQTT wake or condition request is sent. Unverified signals (`environmentalTemp`, `innerHumidity`,
-  `totalCurrent`, `totalVoltage`, `vehicleTemperature`, `chargeStatus`/`batteryChargeStatus`/
-  `dcStatus`) stay raw. `3` is a per-signal no-reading value, not a sleep state: `3` lamps are
-  unknown, while `3` on the trunk, front locks or charge state keeps the last REST value.
+  MQTT wake or condition request is sent. The parked keep-alive is ignored, live-only values
+  (speed, pack voltage/current, fan) expire five minutes after the last real push, and a live
+  unplug/replug clears a stale REST charge without rewriting the regional charging enum. Cabin
+  temperature and humidity, pack voltage/current, battery power, charging power, front boot and
+  the front fog lamp are exposed; `3` is a per-signal no-reading value (lamps, warning lights,
+  trunk, front locks), seat `6` is off, four zero tyre pressures are no reading, and
+  `environmentalTemp`/`chargeStatus`/`batteryChargeStatus`/`dcStatus` stay raw or on REST.
 - MQTT telemetry for MQTT-backed vehicles (S05) through the CA gateway, including the mileage
   fields, the dashboard warning lights (12 V battery, tire pressure, ABS, airbag, brake fluid,
   brakes, power steering, power limit, power system, traction battery low and coolant
