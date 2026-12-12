@@ -4,6 +4,18 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.9.2-b5 - 2026-12-12
+
+### Fixed
+
+- **Live MQTT starts again inside Home Assistant.** The bundled SDK shipped two absolute imports
+  (`from deepal.intl_mqtt import ...`) in `1.9.2-b4`, so enabling live telemetry logged
+  `Deepal live MQTT session could not start: No module named 'deepal'` and the vehicle stayed on
+  REST polling. The bundled copy imports its own modules relatively again, restoring the
+  supervised S05/S07 live session. A new regression test blocks the top-level `deepal` package and
+  creates the session through `custom_components.deepal.deepal`, plus a static check that rejects
+  absolute imports in the bundle (issue #13).
+
 ## 1.9.2-b4 - 2026-12-11
 
 ### Added

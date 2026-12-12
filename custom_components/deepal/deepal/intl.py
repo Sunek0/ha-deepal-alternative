@@ -177,7 +177,7 @@ from .mqtt import (
 logger = logging.getLogger("deepal_sdk")
 
 if TYPE_CHECKING:
-    from deepal.intl_mqtt import DeepalIntlMqttSession
+    from .intl_mqtt import DeepalIntlMqttSession
 
 # Charge keys the debug discovery log prints on every S05 report so a session
 # can be diagnosed from a log without downloading the diagnostics.
@@ -2589,7 +2589,7 @@ class DeepalIntlClient:
         bootstraps; ``MQTT`` (S05) and ``TLV`` (S07 live push) vehicles are
         covered. A ``TLV`` vehicle never uses the S05 condition exchange.
         """
-        from deepal.intl_mqtt import DeepalIntlMqttSession
+        from .intl_mqtt import DeepalIntlMqttSession
 
         if kwargs.get("refresh_session") is None:
 
