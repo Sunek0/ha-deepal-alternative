@@ -28,9 +28,11 @@ from .exceptions import (
     DeepalAPIError,
     DeepalMqttAuthRejected,
 )
-from .location import find_location
+from .location import apply_location
 from .models import Vehicle, VehicleCondition
 from .mqtt import (
+    S07_LIVE_STALE_SECONDS,
+    S07_VOLATILE_KEYS,
     MqttBrokerSettings,
     MqttKeepalive,
     MqttSessionState,
@@ -63,6 +65,17 @@ ConditionCallback = Callable[[str, VehicleCondition], None]
 EventCallback = Callable[[str, dict[str, Any]], None]
 StateCallback = Callable[[str, dict[str, Any]], None]
 RefreshCallback = Callable[[str], Awaitable[bool]]
+
+
+#: A failure is a warning again only after a connection this long. A broker that
+#: drops a working session every few minutes is one problem, not many.
+_FAILURE_LOG_RESET_SECONDS = 3600.0
+
+
+def _describe(err: BaseException) -> str:
+    """Return an error with its type; a timeout or a reset carries no text."""
+    name = type(err).__name__
+    return f"{name}: {err}" if str(err) else name
 
 
 def _apply_report_timestamp(
@@ -127,7 +140,7 @@ class DeepalIntlMqttSession:
         refresh_session: Optional[RefreshCallback] = None,
         backoff_initial: float = 1.0,
         backoff_max: float = 300.0,
-        conflict_window: float = 10.0,
+        conflict_window: float = 60.0,
         conflict_threshold: int = 3,
         conflict_delay: float = 300.0,
         stable_after: float = 60.0,
@@ -152,6 +165,7 @@ class DeepalIntlMqttSession:
         # reconnects matters: the first push of a new session can be a delta,
         # and a field it does not carry must keep the previous value.
         self._accumulated: dict[str, dict[str, Any]] = {}
+        self._accumulated_at: dict[str, float] = {}
         self._state = MqttSessionState.STOPPED
         self._stats = MqttSessionStats()
         self._task: Optional[asyncio.Task[None]] = None
@@ -169,6 +183,8 @@ class DeepalIntlMqttSession:
         self._keepalive_task: Optional[asyncio.Task[None]] = None
         self._pending: dict[str, tuple[str, asyncio.Future[Any], str]] = {}
         self._short_lived = 0
+        #: Failures already logged as a warning; see ``_FAILURE_LOG_RESET_SECONDS``.
+        self._reported_failures: set[str] = set()
 
     # ------------------------------------------------------------------
     # Public surface
@@ -242,6 +258,7 @@ class DeepalIntlMqttSession:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._accumulated.clear()
+        self._accumulated_at.clear()
         self._set_state(MqttSessionState.STOPPED)
 
     async def request_condition(
@@ -433,15 +450,13 @@ class DeepalIntlMqttSession:
                         and self._refresh_session is not None
                         and self._is_auth_rejection(err)
                     ):
-                        self._stats.last_error = (
-                            f"{type(err).__name__}: {err}"
-                        )
+                        self._stats.last_error = _describe(err)
                         try:
                             refreshed = await self._refresh_session(str(err))
                         except Exception as refresh_err:  # noqa: BLE001
-                            logger.warning(
+                            self._log_failure(
                                 "Deepal live MQTT session refresh failed: %s",
-                                refresh_err,
+                                _describe(refresh_err),
                             )
                             refreshed = False
                         if refreshed:
@@ -457,23 +472,24 @@ class DeepalIntlMqttSession:
                 if outcome.duration >= self._stable_after:
                     self._short_lived = 0
                     attempt = 0
+                if outcome.duration >= _FAILURE_LOG_RESET_SECONDS:
+                    self._reported_failures.clear()
                 if outcome.connected and outcome.duration < self._conflict_window:
                     self._short_lived += 1
                 elif outcome.connected:
                     self._short_lived = 0
 
                 if outcome.error is not None:
-                    self._stats.last_error = (
-                        f"{type(outcome.error).__name__}: {outcome.error}"
-                    )
+                    self._stats.last_error = _describe(outcome.error)
                     self._emit_mqtt(
                         "error",
                         stage="live",
                         error=str(outcome.error),
                         error_type=type(outcome.error).__name__,
                     )
-                    logger.warning(
-                        "Deepal live MQTT session error: %s", outcome.error
+                    self._log_failure(
+                        "Deepal live MQTT session error: %s",
+                        _describe(outcome.error),
                     )
 
                 if self._short_lived >= self._conflict_threshold:
@@ -482,6 +498,7 @@ class DeepalIntlMqttSession:
                         MqttSessionState.CONFLICT,
                         retry_in=delay,
                         short_lived=self._short_lived,
+                        repeated=not self._record_failure("conflict"),
                     )
                     self._emit_mqtt(
                         "session_conflict",
@@ -585,7 +602,7 @@ class DeepalIntlMqttSession:
     async def _bootstrap_contexts(self) -> list[_VehicleContext]:
         contexts: list[_VehicleContext] = []
         group_key: Optional[tuple[str, int, str, str]] = None
-        first_error: Optional[BaseException] = None
+        failures: list[tuple[str, Exception]] = []
         for vehicle in self._requested_vehicles:
             if not self.client.is_mqtt_vehicle(vehicle) or self.client.is_sda_mqtt_vehicle(
                 vehicle
@@ -594,13 +611,7 @@ class DeepalIntlMqttSession:
             try:
                 config = await self.client.get_mqtt_config(vehicle.car_id)
             except Exception as err:  # noqa: BLE001 - one vehicle must not kill all
-                if first_error is None:
-                    first_error = err
-                logger.warning(
-                    "Deepal live MQTT bootstrap failed for %s: %s",
-                    vehicle.car_id,
-                    err,
-                )
+                failures.append((vehicle.car_id, err))
                 continue
             topics = resolve_mqtt_topics(
                 config, fallback_did=self.client.mqtt_client_id
@@ -611,7 +622,7 @@ class DeepalIntlMqttSession:
                 or not topics.login_did
                 or not topics.device_did
             ):
-                logger.warning(
+                self._log_failure(
                     "Deepal live MQTT bootstrap for %s has no usable broker/topics",
                     vehicle.car_id,
                 )
@@ -626,7 +637,7 @@ class DeepalIntlMqttSession:
             if group_key is None:
                 group_key = key
             elif key != group_key:
-                logger.warning(
+                self._log_failure(
                     "Deepal live MQTT session ignores %s: it resolves a different "
                     "broker identity than the first vehicle",
                     vehicle.car_id,
@@ -655,8 +666,16 @@ class DeepalIntlMqttSession:
                     ),
                 )
             )
-        if not contexts and first_error is not None:
-            raise first_error
+        if contexts or len(failures) > 1:
+            # A single failure reaches the log through the supervisor.
+            for car_id, err in failures:
+                self._log_failure(
+                    "Deepal live MQTT bootstrap failed for %s: %s",
+                    car_id,
+                    _describe(err),
+                )
+        if not contexts and failures:
+            raise failures[0][1]
         self._contexts = {
             context.vehicle.car_id: context for context in contexts
         }
@@ -939,6 +958,16 @@ class DeepalIntlMqttSession:
         model_code: Optional[str],
     ) -> bool:
         before = dict(context.accumulated)
+        now = time.monotonic()
+        last = self._accumulated_at.get(context.vehicle.car_id)
+        self._accumulated_at[context.vehicle.car_id] = now
+        if (
+            last is not None
+            and now - last > S07_LIVE_STALE_SECONDS
+            and is_s07_model(model_code or context.model_code)
+        ):
+            for key in S07_VOLATILE_KEYS:
+                context.accumulated.pop(key, None)
         # A report that turns the vehicle on must not inherit the dashboard
         # bits of the wake self-check it did not carry (2026-11-21 false brake
         # warning); see ``drop_stale_s05_light_bits``.
@@ -972,9 +1001,7 @@ class DeepalIntlMqttSession:
             vin=context.vehicle.vin,
             model_code=effective_model_code,
         )
-        location = find_location(raw)
-        if location is not None:
-            condition.latitude, condition.longitude = location
+        apply_location(condition, raw)
         condition.mqtt_raw_data = raw
         condition.condition_source = source
         return condition
@@ -1121,6 +1148,22 @@ class DeepalIntlMqttSession:
             await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
         except asyncio.TimeoutError:
             pass
+
+    def _record_failure(self, failure: str) -> bool:
+        """Remember a failure and return whether it had not been logged yet."""
+        if failure in self._reported_failures:
+            return False
+        self._reported_failures.add(failure)
+        return True
+
+    def _log_failure(self, message: str, *args: Any) -> None:
+        """Warn about a failure once; its repetitions go to the debug log.
+
+        The supervisor retries for as long as the session is enabled, so a car
+        whose broker never accepts it would otherwise warn every few minutes.
+        """
+        new = self._record_failure(message % args)
+        logger.log(logging.WARNING if new else logging.DEBUG, message, *args)
 
     def _context(self, vehicle_id: str) -> _VehicleContext:
         context = self._contexts.get(vehicle_id)

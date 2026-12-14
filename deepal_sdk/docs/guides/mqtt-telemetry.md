@@ -88,8 +88,8 @@ them short (hand work off to a queue if it blocks). Always `stop()` the session 
 client; the `finally` block above is required, not optional.
 
 - The session keeps one connection per broker identity, subscribes to the configured topics, logs
-  in once and reconnects with exponential backoff. If the broker accepts and immediately closes
-  several short connections in a row, the session enters a long `conflict` backoff instead of
+  in once and reconnects with exponential backoff. If the broker accepts and closes three
+  connections in a row within 60 seconds, as when another client uses the same identity, the session enters a long `conflict` backoff instead of
   retrying in a tight loop; `on_state` reports it.
 - It accumulates full snapshots and partial deltas per vehicle before parsing, so a two-field
   window report does not reset the rest of the condition.

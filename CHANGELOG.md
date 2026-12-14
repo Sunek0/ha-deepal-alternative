@@ -4,6 +4,79 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.9.2-b7 - 2026-12-14
+
+### Changed
+
+- **S07 vehicle status reads `in_use` or `parked`** instead of `1` or `2`. Update automations that
+  compare the number; it remains in the `raw_vehicle_status` attribute.
+
+### Fixed
+
+- **S07 REST polls no longer close the hood or switch off the fog lamps.** REST does not report the
+  hood, front boot or fog lamps, so each poll overwrote what the live messages had said. They now keep
+  the last live value, and the hood and fog lamps are unknown until one arrives.
+- **S07 AC charge current no longer disappears** when a live message does not carry it.
+- **Live MQTT now steps back when another client keeps taking the session.** Only connections closed
+  within 10 seconds counted, so a second client reconnecting with a growing delay was never detected.
+- **Logs, diagnostics and captures hide the telematics unit id and the authorisation id.** Both were
+  in clear, the first also at the start of every command id. Files and logs from earlier versions
+  contain them.
+- **S07 no longer shows a parked, unplugged car as charging.** The REST charge codes of the S07 are
+  now decoded on their own: `6` is charging, `0` and `1` are not, and a gun is connected with `3`, not
+  with `1`. The old rule also kept asking a parked car for data every ten minutes. The AC gun, DC gun
+  and DC current follow the same codes.
+- **S07 unplugging stays cleared.** The live "unplugged" state was lost at the second REST poll even
+  when REST had not changed, so a finished charge came back. It now holds until the REST charge codes
+  really change, also after restarting Home Assistant.
+- **S07 charge that ends with the cable connected.** The car could stay as charging after REST reported
+  the end of the charge, because the live messages were newer. The REST charge code is now always used.
+- **S07 no longer repeats old readings when it wakes.** A first live message that only carried a door
+  could bring back the guns, speed, battery current or fan level of before the car slept.
+- **S07 plugging in shows at once with live MQTT.** A live connected gun is kept while REST catches
+  up, and a current flowing into the battery reports the charge without waiting for REST.
+- **S07 speed stays at 0 while the car is parked.** It became unknown five minutes after the car went
+  to sleep. It is still unknown when live data stops during a drive.
+- **S07 cabin humidity works without live MQTT.** REST reports it in percent, so the sensor no longer
+  stays unknown until the first live message.
+- **The tracker no longer believes a false jump because the car sent it twice.** A parked car that
+  fell asleep on a bad GPS fix was moved to it at the second poll. The tracker now needs new fixes, and
+  follows at once a drive that happened between two polls when the odometer shows it. It also ignores
+  positions older than the current one and those sent before the car has a GPS fix.
+- **Live MQTT connection errors no longer flood the log.** The integration retried every few minutes
+  and warned each time. Each error now warns once, with its type, and again only if it changes or
+  returns after a connection of at least one hour.
+- **S05 electric: a charge window that is too short no longer deletes the schedule in the car.** A
+  window under 30 minutes was only refused after the current plan had been deleted.
+- **A busy or failing server no longer asks you to log in again.** When renewing the session was rate
+  limited or got a server error (HTTP 5xx), Home Assistant requested a new login and stopped
+  updating. It now retries on its own.
+- **The climate turn on, turn off and toggle actions work.** An automation that used them got an
+  error; only changing the mode worked.
+- **The diagnostics report no longer reveals the vehicle id or your nicknames.** It now calls each
+  vehicle `vehicle_1`, `vehicle_2` and so on, also where its sections were listed under the vehicle
+  id. The SDK logs and the full capture hide the nicknames too, and the capture files no longer carry
+  the integration's title, which is the car nickname by default. Files downloaded or captured with
+  earlier versions can contain them.
+
+### Removed
+
+- **Tester tools.** The `tools/` folder (the SDA MQTT probe and capture kit, the China car-data probe, the MQTT live probe, the charge schedule probe and the PHEV charge probe) is removed from the repository and from the public mirror. Use the full diagnostics capture in the options instead.
+- **Code for Home Assistant versions older than 2026.11**, which the integration no longer supports,
+  together with unused texts, styles and S07 images. Entities do not change.
+- **Unused SDK names:** `UserProfile`, `INTL_BASE_URL`, `INTL_CA_BASE_URL`, `INTL_SDA_BASE_URL` and
+  the `driver_seat_ventilation_level` and `driver_seat_heating_level` fields of `ClimateCondition`,
+  which were always 0. Seat levels are in `SeatsCondition`.
+- **`tools/phev-charge-probe.tgz`.** Use the `tools/phev-charge-probe` folder, which has the same
+  scripts.
+
+### Changed
+
+- **Options form.** The international options are listed as live MQTT connection, vehicle location and
+  wake, and the help of the location option now says that the European gateway only supports it for the
+  S07. Accounts on the China platform no longer show the regional environment, which had no effect
+  there. The full diagnostics section is now at the bottom of the form, with its status and download link.
+
 ## 1.9.2-b6 - 2026-12-12
 
 ### Improved

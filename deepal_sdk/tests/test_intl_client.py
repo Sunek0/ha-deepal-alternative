@@ -39,6 +39,7 @@ from deepal import (
     relative_humidity_from_absolute,
 )
 from deepal.mqtt import (
+    S07_LIVE_STALE_SECONDS,
     SDA_CONDITION_SECTIONS,
     MqttExchangeResult,
     SdaSessionResult,
@@ -52,7 +53,6 @@ from deepal.mqtt import (
     sda_condition_plan,
 )
 from deepal.intl import (
-    CAR_CONTROL_REFRESH_THROTTLE_SECONDS,
     INTL_REFRESH_THROTTLE_SECONDS,
     _S05Logout,
 )
@@ -1765,6 +1765,40 @@ async def test_refresh_tokens_updates_session():
     assert client.cac_token == "test_cac_new"
 
 
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        (httpx.Response(502, text="<html>bad gateway</html>"), DeepalAPIError),
+        (
+            httpx.Response(
+                503,
+                json={"success": False, "code": "SYS_1", "msg": "busy"},
+            ),
+            DeepalAPIError,
+        ),
+        (
+            httpx.Response(
+                503,
+                json={"success": False, "code": "X_1", "msg": "invalided token"},
+            ),
+            DeepalAuthError,
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_refresh_server_errors_keep_the_status_unless_the_session_is_invalid(
+    response, error
+):
+    client = _client(lambda request: response)
+    client.refresh_token = "test_refresh_123"
+
+    with pytest.raises(error) as err:
+        await client.refresh_tokens(force=True)
+
+    if error is DeepalAPIError:
+        assert err.value.status_code == response.status_code
+
+
 @pytest.mark.asyncio
 async def test_refresh_tokens_without_refresh_token_raises():
     client = _client(lambda request: httpx.Response(200, json={}))
@@ -1775,7 +1809,6 @@ async def test_refresh_tokens_without_refresh_token_raises():
 
 def test_refresh_throttle_constants_match_app():
     assert INTL_REFRESH_THROTTLE_SECONDS == 1800.0
-    assert CAR_CONTROL_REFRESH_THROTTLE_SECONDS == 3300.0
 
 
 def _refresh_request_counter(counter: dict, token: str = "test_token_new"):
@@ -5660,7 +5693,9 @@ def test_parse_condition_s07_maps_the_lamp_sentinel_to_unknown():
     assert condition.lamps.low_beam is True
     assert condition.lamps.position_lamp is True
     assert condition.lamps.front_fog is False
-    assert condition.lamps.rear_fog is False
+    # Absent on the S07: unknown, not off.
+    assert condition.lamps.rear_fog is None
+    assert condition.doors.hood_open is None
     assert condition.raw_data["lamp"]["highBeam"] == 3
 
 
@@ -5763,15 +5798,69 @@ def test_parse_condition_other_models_ignore_the_rest_opening_degrees():
     assert condition.window_openings == WindowOpeningsCondition()
 
 
-def test_parse_condition_s07_keeps_the_unverified_humidity_unknown():
+@pytest.mark.parametrize(
+    ("reported", "expected"), [(12.0, 12.0), (43, 43.0), (453, 45.3), (0, None)]
+)
+def test_parse_condition_s07_reads_the_humidity_in_percent(reported, expected):
     condition = _parse_condition(
-        {"hvac": {"insideHumidity": 12.0, "insideTemp": 180}}, S07_MODEL_CODE
+        {"hvac": {"insideHumidity": reported, "insideTemp": 180}}, S07_MODEL_CODE
     )
 
     assert condition.climate.inside_temperature_c == 18.0
     assert condition.climate.absolute_humidity is None
-    assert condition.climate.relative_humidity is None
-    assert condition.raw_data["hvac"]["insideHumidity"] == 12.0
+    assert condition.climate.relative_humidity == expected
+    assert condition.raw_data["hvac"]["insideHumidity"] == reported
+
+
+@pytest.mark.parametrize(
+    ("gps_time", "expected"),
+    [
+        ("2026-01-02 03:04:05", 1767323045),
+        (None, 1767323193),
+    ],
+)
+def test_parse_condition_dates_the_position_with_its_gps_fix(gps_time, expected):
+    condition = _parse_condition(
+        {
+            "lastUpdatedAt": 1767323193000,
+            "location": {"lat": 41.65, "lng": -0.89, "gpsTime": gps_time},
+        },
+        S07_MODEL_CODE,
+    )
+
+    assert (condition.latitude, condition.longitude) == (41.65, -0.89)
+    assert condition.location_timestamp == expected
+
+
+def test_parse_condition_ignores_a_position_without_a_gps_fix():
+    condition = _parse_condition(
+        {
+            "lastUpdatedAt": 1767323193000,
+            "location": {
+                "lat": 42.3167,
+                "lng": -0.89,
+                "gpsTime": "2000-01-01 00:00:12",
+            },
+        },
+        S07_MODEL_CODE,
+    )
+
+    assert condition.latitude is None
+    assert condition.longitude is None
+    assert condition.location_timestamp is None
+
+
+def test_parse_condition_without_a_position_has_no_fix_time():
+    condition = _parse_condition(
+        {
+            "lastUpdatedAt": 1767323193000,
+            "location": {"gpsTime": "2026-01-02 03:04:05"},
+        },
+        S07_MODEL_CODE,
+    )
+
+    assert condition.latitude is None
+    assert condition.location_timestamp is None
 
 
 def test_parse_condition_other_models_keep_the_humidity_mapping():
@@ -5783,7 +5872,8 @@ def test_parse_condition_other_models_keep_the_humidity_mapping():
     assert condition.climate.relative_humidity is not None
 
 
-_S07_AC_CHARGE = {
+# Same shape as the Australian S07 report of 2026-12-11: car on, nothing charging.
+_S07_NOT_CHARGING = {
     "charge": {
         "chargeStatus": 1,
         "chargeConStatus": 1,
@@ -5794,37 +5884,95 @@ _S07_AC_CHARGE = {
 }
 
 
-def test_parse_condition_s07_does_not_infer_dc_from_an_ac_session():
-    condition = _parse_condition(_S07_AC_CHARGE, S07_MODEL_CODE)
+def test_parse_condition_s07_code_one_is_not_connected():
+    condition = _parse_condition(_S07_NOT_CHARGING, S07_MODEL_CODE)
     battery = condition.battery
 
-    assert battery.charger_connected is True
-    assert battery.dc_gun_connected is None
+    assert battery.charger_connected is False
+    assert battery.ac_gun_connected is False
+    assert battery.dc_gun_connected is False
     assert battery.dc_charge_current_a is None
     assert battery.ac_charge_current_a == 0.0
+    assert battery.charging_status == "1"
     assert condition.raw_data["charge"]["dcChargeGunConnectStatus"] == 1
     assert condition.raw_data["charge"]["dcChargeCurrent"] == 5.1
 
 
-def test_parse_condition_s07_keeps_a_confirmed_dc_session():
+def test_parse_condition_s07_ac_charge_does_not_show_a_dc_session():
     battery = _parse_condition(
         {
             "charge": {
-                "chargeStatus": 4,
+                "chargeStatus": 6,
+                "chargeConStatus": 3,
+                "acChargeCurrent": 43.7,
                 "dcChargeGunConnectStatus": 1,
-                "dcChargeCurrent": 120.5,
+                "dcChargeCurrent": -27.4,
             }
         },
         S07_MODEL_CODE,
     ).battery
 
     assert battery.charger_connected is True
+    assert battery.ac_gun_connected is True
+    assert battery.dc_gun_connected is False
+    assert battery.ac_charge_current_a == 43.7
+    # The pack current is not a DC charging current.
+    assert battery.dc_charge_current_a is None
+
+
+def test_parse_condition_s07_reports_a_dc_session():
+    battery = _parse_condition(
+        {
+            "charge": {
+                "chargeStatus": 6,
+                "chargeConStatus": 1,
+                "dcChargeGunConnectStatus": 3,
+                "dcChargeCurrent": -120.5,
+            }
+        },
+        S07_MODEL_CODE,
+    ).battery
+
+    assert battery.charger_connected is True
+    assert battery.ac_gun_connected is False
     assert battery.dc_gun_connected is True
     assert battery.dc_charge_current_a == 120.5
 
 
+def test_parse_condition_s07_complete_after_a_drive_is_not_connected():
+    battery = _parse_condition(
+        {
+            "charge": {
+                "chargeStatus": 0,
+                "chargeConStatus": 1,
+                "dcChargeGunConnectStatus": 1,
+            }
+        },
+        S07_MODEL_CODE,
+    ).battery
+
+    assert battery.charger_connected is False
+
+
+def test_parse_condition_s07_unrecognized_gun_codes_are_unknown():
+    battery = _parse_condition(
+        {
+            "charge": {
+                "chargeStatus": 2,
+                "chargeConStatus": 2,
+                "dcChargeGunConnectStatus": 2,
+            }
+        },
+        S07_MODEL_CODE,
+    ).battery
+
+    assert battery.ac_gun_connected is None
+    assert battery.dc_gun_connected is None
+    assert battery.charger_connected is False
+
+
 def test_parse_condition_s05_keeps_the_rest_dc_charging_mapping():
-    battery = _parse_condition(_S07_AC_CHARGE, "SC6464AAKBEV").battery
+    battery = _parse_condition(_S07_NOT_CHARGING, "SC6464AAKBEV").battery
 
     assert battery.charger_connected is True
     assert battery.dc_gun_connected is True
@@ -8301,6 +8449,9 @@ async def test_s07_live_session_accumulates_and_stamps_arrival_time(monkeypatch)
             "vehicleSpeed": 72,
             "chargeSoc": 90,
             "insidePm25": 35,
+            "lat": 41.65,
+            "lng": -0.89,
+            "gpsTime": "2026-01-02 03:04:05",
         },
     )
     await _wait_until(lambda: len(received) >= 1)
@@ -8311,6 +8462,7 @@ async def test_s07_live_session_accumulates_and_stamps_arrival_time(monkeypatch)
     assert first.speed_kmh == 72
     assert first.battery.charge_limit_percent == 90
     assert first.climate.inside_pm25 == 35
+    assert first.location_timestamp == 1767323045
 
     # A delta without a timestamp gets the arrival time and is not dropped.
     _feed_plain_s07_report(
@@ -8326,6 +8478,9 @@ async def test_s07_live_session_accumulates_and_stamps_arrival_time(monkeypatch)
     assert latest.doors.driver_door_open is True
     assert latest.last_updated_timestamp is not None
     assert abs(latest.last_updated_timestamp - time.time()) < 10
+    # The position did not change, so it keeps the time of its own fix.
+    assert (latest.latitude, latest.longitude) == (41.65, -0.89)
+    assert latest.location_timestamp == 1767323045
 
     await session.stop()
     await client.close()
@@ -8392,6 +8547,55 @@ async def test_s07_live_accumulation_survives_a_new_context(monkeypatch):
     assert contexts[0].accumulated["soc"] == 48
     assert contexts[0].accumulated["vehicleSpeed"] == 72
 
+    await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("quiet_seconds", "kept"), [(60.0, True), (S07_LIVE_STALE_SECONDS + 1, False)]
+)
+async def test_s07_partial_report_does_not_repeat_old_signals(
+    monkeypatch, quiet_seconds, kept
+):
+    _install_fake_broker(monkeypatch, _FakeMqttBroker({}))
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    session = client.create_mqtt_session([_live_s07_vehicle()])
+    context = (await session._bootstrap_contexts())[0]
+    volatile = {
+        "acChargeGunConnectionState": 1,
+        "dcDhargeGunConnectionState": 0,
+        "totalCurrent": -27.4,
+        "innerHumidity": 22,
+        "soc": 48,
+        "lat": 41.65,
+        "lng": -0.89,
+    }
+    session._accumulate(context, {**volatile, "trunk": 1}, "SC6471EAHBEV")
+
+    session._accumulated_at["car-1"] -= quiet_seconds
+    session._accumulate(context, {"driverDoor": 1}, "SC6471EAHBEV")
+
+    expected = {"trunk": 1, "driverDoor": 1, **(volatile if kept else {})}
+    assert context.accumulated == expected
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_s05_partial_report_keeps_the_signals_of_before_a_gap(monkeypatch):
+    _install_fake_broker(monkeypatch, _FakeMqttBroker(S05_BROKER_PARAMS))
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    session = client.create_mqtt_session([_live_vehicle()])
+    context = (await session._bootstrap_contexts())[0]
+    session._accumulate(context, {"soc": 48}, "SC6464AAKBEV")
+
+    session._accumulated_at["car-1"] -= S07_LIVE_STALE_SECONDS + 1
+    session._accumulate(context, {"driverDoor": 1}, "SC6464AAKBEV")
+
+    assert context.accumulated == {"soc": 48, "driverDoor": 1}
     await client.close()
 
 
@@ -8658,11 +8862,18 @@ async def test_live_session_conflict_backoff(monkeypatch):
     client.access_token = "test_token_123"
     client.user_id = "test-user-1"
     states: list[str] = []
+    repeated: list[bool] = []
     events: list[dict[str, Any]] = []
     client.on_exchange = events.append
+
+    def on_state(state: str, details: dict[str, Any]) -> None:
+        states.append(state)
+        if state == "conflict":
+            repeated.append(details["repeated"])
+
     session = client.create_mqtt_session(
         [_live_vehicle()],
-        on_state=lambda state, details: states.append(state),
+        on_state=on_state,
         backoff_initial=0.01,
         backoff_max=0.02,
         conflict_window=10.0,
@@ -8677,12 +8888,171 @@ async def test_live_session_conflict_backoff(monkeypatch):
 
     monkeypatch.setattr(session, "_connect_once", fake_connect)
     await session.start()
-    await _wait_until(lambda: "conflict" in states, timeout=2.0)
-    assert states.count("conflict") >= 1
+    await _wait_until(lambda: len(repeated) >= 2, timeout=4.0)
+    assert repeated[:2] == [False, True]
     assert any(
         event.get("event") == "session_conflict" for event in events
     )
     await session.stop()
+    await client.close()
+
+
+def _live_warnings(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "deepal_sdk" and record.levelno == logging.WARNING
+    ]
+
+
+@pytest.mark.asyncio
+async def test_live_session_warns_once_about_a_failure_that_repeats(
+    monkeypatch, caplog
+):
+    from deepal.intl_mqtt import _SessionOutcome
+
+    caplog.set_level(logging.DEBUG, logger="deepal_sdk")
+    client = _client(_mqtt_http_handler())
+    refused = DeepalAPIError("refused")
+
+    def dropped(after: float) -> _SessionOutcome:
+        return _SessionOutcome(
+            error=DeepalAPIError("closed"), duration=after, connected=True
+        )
+
+    outcomes = [
+        refused,
+        refused,
+        # Neither carries a message: the type tells them apart.
+        asyncio.TimeoutError(),
+        ConnectionResetError(),
+        # A broker that drops a working session again and again.
+        dropped(after=90.0),
+        dropped(after=90.0),
+        refused,
+        dropped(after=7200.0),
+    ]
+    calls: list[int] = []
+
+    async def fake_connect():
+        calls.append(1)
+        outcome = (
+            outcomes[len(calls) - 1] if len(calls) <= len(outcomes) else refused
+        )
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    session = client.create_mqtt_session(
+        [_live_s07_vehicle()], backoff_initial=0.01, backoff_max=0.02
+    )
+    monkeypatch.setattr(session, "_connect_once", fake_connect)
+    await session.start()
+    await _wait_until(lambda: len(calls) >= len(outcomes) + 3)
+    await session.stop()
+    await client.close()
+
+    # Each failure once, and again after a connection that lasted.
+    assert _live_warnings(caplog) == [
+        f"Deepal live MQTT session error: {reason}"
+        for reason in (
+            "DeepalAPIError: refused",
+            "TimeoutError",
+            "ConnectionResetError",
+            "DeepalAPIError: closed",
+            "DeepalAPIError: closed",
+            "DeepalAPIError: refused",
+        )
+    ]
+    repeated = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.DEBUG
+        and record.getMessage()
+        == "Deepal live MQTT session error: DeepalAPIError: refused"
+    ]
+    assert len(repeated) >= 3
+
+
+@pytest.mark.asyncio
+async def test_live_session_without_a_broker_warns_once(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger="deepal_sdk")
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    calls: list[str] = []
+
+    async def no_config(vehicle_id: str):
+        calls.append(vehicle_id)
+        raise DeepalAPIError("no MQTT configuration")
+
+    monkeypatch.setattr(client, "get_mqtt_config", no_config)
+    session = client.create_mqtt_session(
+        [_live_s07_vehicle()], backoff_initial=0.01, backoff_max=0.02
+    )
+    await session.start()
+    await _wait_until(lambda: len(calls) >= 4)
+    await session.stop()
+    await client.close()
+
+    assert _live_warnings(caplog) == [
+        "Deepal live MQTT session error: DeepalAPIError: no MQTT configuration"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_live_session_names_every_vehicle_when_none_can_start(
+    monkeypatch, caplog
+):
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+
+    async def no_config(vehicle_id: str):
+        raise DeepalAPIError(f"no configuration for {vehicle_id}")
+
+    monkeypatch.setattr(client, "get_mqtt_config", no_config)
+    other = _live_s07_vehicle()
+    other.car_id = "car-2"
+    session = client.create_mqtt_session([_live_vehicle(), other])
+
+    for _ in range(2):
+        with pytest.raises(DeepalAPIError, match="car-1"):
+            await session._bootstrap_contexts()
+
+    assert _live_warnings(caplog) == [
+        f"Deepal live MQTT bootstrap failed for {car_id}: "
+        f"DeepalAPIError: no configuration for {car_id}"
+        for car_id in ("car-1", "car-2")
+    ]
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_session_names_the_vehicle_it_leaves_out(monkeypatch, caplog):
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    get_config = client.get_mqtt_config
+
+    async def config_for(vehicle_id: str):
+        if vehicle_id == "car-2":
+            raise DeepalAPIError("no MQTT configuration")
+        return await get_config(vehicle_id)
+
+    monkeypatch.setattr(client, "get_mqtt_config", config_for)
+    other = _live_s07_vehicle()
+    other.car_id = "car-2"
+    session = client.create_mqtt_session([_live_vehicle(), other])
+
+    for _ in range(2):
+        contexts = await session._bootstrap_contexts()
+        assert [context.vehicle.car_id for context in contexts] == ["car-1"]
+
+    assert _live_warnings(caplog) == [
+        "Deepal live MQTT bootstrap failed for car-2: "
+        "DeepalAPIError: no MQTT configuration"
+    ]
     await client.close()
 
 
@@ -9292,5 +9662,44 @@ async def test_live_session_translates_a_write_failure(monkeypatch):
     with pytest.raises(DeepalAPIError):
         await session.request_condition("car-1", timeout=1.0)
 
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_session_detects_a_competing_client_with_a_doubling_delay(
+    monkeypatch,
+):
+    from deepal.intl_mqtt import _SessionOutcome
+
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    conflicts: list[int] = []
+
+    def on_state(state: str, details: dict[str, Any]) -> None:
+        if state == "conflict":
+            conflicts.append(details["short_lived"])
+
+    session = client.create_mqtt_session(
+        [_live_vehicle()],
+        on_state=on_state,
+        backoff_initial=0.01,
+        backoff_max=0.02,
+        conflict_delay=0.05,
+    )
+    durations = iter((5.0, 10.0, 20.0))
+
+    async def fake_connect():
+        return _SessionOutcome(
+            error=DeepalAPIError("closed"),
+            duration=next(durations, 61.0),
+            connected=True,
+        )
+
+    monkeypatch.setattr(session, "_connect_once", fake_connect)
+    await session.start()
+    await _wait_until(lambda: bool(conflicts), timeout=4.0)
+    assert conflicts[0] == 3
     await session.stop()
     await client.close()

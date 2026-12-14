@@ -227,24 +227,9 @@ def _vehicle_device_entry(
 ) -> config_entries.ConfigEntry | None:
     """Return the config entry that owns a vehicle device, if any."""
     registry = dr.async_get(hass)
-    # 2026.3 only has async_get_device; newer releases deprecate it because
-    # identifiers are no longer unique across config entries, so prefer the
-    # plural lookup when the running Home Assistant provides it.
-    async_get_devices = getattr(registry, "async_get_devices", None)
-    if async_get_devices is not None:
-        # 2026.8 and newer: a device belongs to a single config entry,
-        # available as config_entry_id. primary_config_entry is reported as
-        # deprecated from 2026.10 and removed in 2027.10.
-        for device in async_get_devices(identifiers={(DOMAIN, car_id)}):
-            if device.config_entry_id is not None:
-                return hass.config_entries.async_get_entry(device.config_entry_id)
-        return None
-
-    # 2026.3-2026.7: identifiers are globally unique and the device carries its
-    # primary config entry, which is not deprecated on those versions.
-    device = registry.async_get_device(identifiers={(DOMAIN, car_id)})
-    if device is not None and device.primary_config_entry is not None:
-        return hass.config_entries.async_get_entry(device.primary_config_entry)
+    for device in registry.async_get_devices(identifiers={(DOMAIN, car_id)}):
+        if device.config_entry_id is not None:
+            return hass.config_entries.async_get_entry(device.config_entry_id)
     return None
 
 
@@ -1077,46 +1062,8 @@ class DeepalOptionsFlow(OptionsFlowWithReload):
                     type=selector.TextSelectorType.PASSWORD
                 )
             ),
-            vol.Optional(DIAGNOSTICS_SECTION): section(
-                vol.Schema(
-                    {
-                        vol.Optional(
-                            CONF_ENABLE_DIAGNOSTICS_CAPTURE,
-                            default=options.get(
-                                CONF_ENABLE_DIAGNOSTICS_CAPTURE, False
-                            ),
-                        ): bool,
-                        vol.Optional(
-                            CONF_DIAGNOSTICS_ACTION,
-                            default=DIAGNOSTICS_ACTION_NONE,
-                        ): selector.SelectSelector(
-                            selector.SelectSelectorConfig(
-                                options=list(DIAGNOSTICS_ACTIONS),
-                                translation_key=DIAGNOSTICS_ACTION_TRANSLATION_KEY,
-                                mode=selector.SelectSelectorMode.DROPDOWN,
-                            )
-                        ),
-                        vol.Optional(
-                            CONF_DIAGNOSTICS_CONFIRM_DELETE, default=False
-                        ): bool,
-                    }
-                ),
-                {"collapsed": False},
-            ),
-            vol.Optional(
-                CONF_WAKE,
-                default=options.get(CONF_WAKE, DEFAULT_WAKE),
-            ): bool,
         }
         if is_international(self.config_entry):
-            fields[
-                vol.Optional(
-                    CONF_ENABLE_LOCATION,
-                    default=options.get(
-                        CONF_ENABLE_LOCATION, DEFAULT_ENABLE_LOCATION
-                    ),
-                )
-            ] = bool
             fields[
                 vol.Optional(
                     CONF_MQTT_LIVE_SESSION,
@@ -1125,14 +1072,55 @@ class DeepalOptionsFlow(OptionsFlowWithReload):
                     ),
                 )
             ] = bool
+            fields[
+                vol.Optional(
+                    CONF_ENABLE_LOCATION,
+                    default=options.get(
+                        CONF_ENABLE_LOCATION, DEFAULT_ENABLE_LOCATION
+                    ),
+                )
+            ] = bool
         fields[
             vol.Optional(
-                CONF_ENVIRONMENT,
-                default=(
-                    options.get(CONF_ENVIRONMENT)
-                    or self.config_entry.data.get(CONF_ENVIRONMENT)
-                    or ENVIRONMENT_AUTO
-                ),
+                CONF_WAKE,
+                default=options.get(CONF_WAKE, DEFAULT_WAKE),
             )
-        ] = _environment_selector()
+        ] = bool
+        if is_international(self.config_entry):
+            fields[
+                vol.Optional(
+                    CONF_ENVIRONMENT,
+                    default=(
+                        options.get(CONF_ENVIRONMENT)
+                        or self.config_entry.data.get(CONF_ENVIRONMENT)
+                        or ENVIRONMENT_AUTO
+                    ),
+                )
+            ] = _environment_selector()
+        fields[vol.Optional(DIAGNOSTICS_SECTION)] = section(
+            vol.Schema(
+                {
+                    vol.Optional(
+                        CONF_ENABLE_DIAGNOSTICS_CAPTURE,
+                        default=options.get(
+                            CONF_ENABLE_DIAGNOSTICS_CAPTURE, False
+                        ),
+                    ): bool,
+                    vol.Optional(
+                        CONF_DIAGNOSTICS_ACTION,
+                        default=DIAGNOSTICS_ACTION_NONE,
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=list(DIAGNOSTICS_ACTIONS),
+                            translation_key=DIAGNOSTICS_ACTION_TRANSLATION_KEY,
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                    vol.Optional(
+                        CONF_DIAGNOSTICS_CONFIRM_DELETE, default=False
+                    ): bool,
+                }
+            ),
+            {"collapsed": False},
+        )
         return vol.Schema(fields)

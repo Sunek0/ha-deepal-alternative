@@ -35,11 +35,6 @@ Result of a successful login or refresh.
 | `cac_user_id` | `str?` | `None` | International CAC user id |
 | `user_id` | `str?` | `None` | Account user id |
 
-### `UserProfile`
-
-Account profile placeholder (`user_id`, `phone`, `nickname`, `avatar_url`). The current client flows
-do not return it; it is exported for applications that persist account metadata.
-
 ## 2. Vehicles and capabilities
 
 ### `Vehicle`
@@ -112,6 +107,8 @@ Full telemetry snapshot shared by the REST and MQTT paths.
 | `tires` | `TiresCondition` | empty | Tire pressure and temperature |
 | `lamps` | `LampsCondition` | empty | Exterior lamps |
 | `last_updated_timestamp` | `int?` | `None` | Report time, Unix seconds |
+| `latitude` / `longitude` | `float?` | `None` | Last position: in a REST condition only when the location section is requested, in a live push whenever the car sends it |
+| `location_timestamp` | `int?` | `None` | When the car fixed the position, Unix seconds (report time without a GPS time) |
 | `raw_data` | `dict?` | `None` | Normalized payload for diagnostics |
 | `mqtt_raw_data` | `dict?` | `None` | Original decrypted MQTT parameters |
 | `condition_source` | `str?` | `None` | Service that produced the snapshot: `sda-mqtt`, `sda-mqtt-signal-list`, `legacy-mqtt`, `mqtt-push` or `rest` |
@@ -126,7 +123,7 @@ Full telemetry snapshot shared by the REST and MQTT paths.
 | `remaining_range_km` | `int?` | `None` | Estimated range (km) |
 | `charging_status` | `str?` | `None` | Raw charging/discharging state |
 | `charger_connected` | `bool` | `False` | Charging cable plugged in |
-| `dc_gun_connected` | `bool?` | `False` | DC charging gun connected; `None` means unknown (for example an S07 AC session without a confirmed DC state) |
+| `dc_gun_connected` | `bool?` | `False` | DC charging gun connected; `None` means an S07 reported an unrecognized connection code |
 | `charge_current_a` | `float?` | `None` | Charging current (A) |
 | `ac_charge_current_a` | `float?` | `None` | AC charging current (A) |
 | `dc_charge_current_a` | `float?` | `None` | DC charging current (A) |
@@ -155,7 +152,8 @@ A BEV reports no fuel block and every field stays `None`.
 | `locked` | `bool` | `True` | Doors locked (driver lock preferred, else passenger, else `True`) |
 | `driver_locked` / `passenger_locked` | `bool?` | `None` | Individual lock states when reported |
 | `driver_door_open`, `passenger_door_open`, `rear_left_door_open`, `rear_right_door_open` | `bool` | `False` | Open doors |
-| `trunk_open` / `hood_open` | `bool` | `False` | Boot / hood |
+| `trunk_open` | `bool` | `False` | Boot |
+| `hood_open` | `bool?` | `False` | Hood; `None` on an S07 whose report has no hood signal |
 
 ### `WindowsCondition`
 
@@ -176,14 +174,13 @@ four positions `front_left`, `front_right`, `rear_left`, `rear_right`.
 | `target_temperature_c` | `float?` | `None` | Target temperature (C) |
 | `inside_temperature_c` / `outside_temperature_c` | `float?` | `None` | Cabin / outside temperature (C) |
 | `absolute_humidity` | `float?` | `None` | Cabin absolute humidity (g/m³); `None` while the body module sleeps |
-| `relative_humidity` | `float?` | `None` | Cabin relative humidity (%), derived from the absolute value and `inside_temperature_c` |
+| `relative_humidity` | `float?` | `None` | Cabin relative humidity (%), derived from the absolute value and `inside_temperature_c`; reported directly by the S07 |
 | `inside_pm25` | `float?` | `None` | PM2.5 |
 | `air_quality_level` | `int?` | `None` | Air quality level |
 | `defrost_on` | `bool?` | `None` | Front defrost; `None` when not reported |
 | `fan_level` | `int?` | `None` | Fan level |
 | `steering_wheel_heater_on` | `bool?` | `None` | Steering wheel heater; `None` when not reported |
 | `steering_wheel_heater_level` | `int?` | `None` | Heater level |
-| `driver_seat_ventilation_level` / `driver_seat_heating_level` | `int` | `0` | Legacy driver-seat levels, retained for compatibility; seat data lives in `SeatsCondition` |
 
 ### `TireStatus` and `TiresCondition`
 
@@ -194,7 +191,7 @@ four positions `front_left`, `front_right`, `rear_left`, `rear_right`.
 ### `LampsCondition`
 
 `high_beam`, `low_beam`, `position_lamp`, `front_fog`, `rear_fog`, `left_turn`, `right_turn` (all
-`bool?`, default `False`; `None` means unknown, for example the S07 no-reading value `3`).
+`bool?`, default `False`; `None` means unknown, for example the S07 no-reading value `3` or a fog lamp the S07 report does not carry).
 
 ## 4. Commands
 

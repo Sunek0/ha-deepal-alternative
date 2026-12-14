@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from custom_components.deepal import diagnostics_capture
+from deepal.redact import redact_for_log
 from aiohttp import web
 from homeassistant.data_entry_flow import FlowResultType
 
@@ -357,14 +358,14 @@ async def test_remove_deletes_every_diagnostics_file(tmp_path):
     await capture.async_start()
     capture.record(_event(note="remove-me"))
     await capture.async_flush()
-    assert capture.active_path is not None
+    assert capture._active_path is not None
 
     await capture.async_remove()
 
     assert not probe.exists()
     assert not stray.exists()
     assert not directory.exists()
-    assert capture.active_path is None
+    assert capture._active_path is None
 
 
 @pytest.mark.asyncio
@@ -556,9 +557,33 @@ async def test_download_view_zips_multiple_files(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_download_view_rejects_an_unknown_entry(tmp_path):
-    from aiohttp import web
+async def test_download_bundle_does_not_name_the_entry(tmp_path):
+    import io
+    import zipfile
 
+    hass = _FakeHass(tmp_path)
+    # The international entry title defaults to the car nickname.
+    hass.entry.title = "Example nickname"
+    capture = DiagnosticsCapture(hass, hass.entry, enabled=True)
+    await capture.async_start()
+    capture.record(_event(note="first"))
+    await capture.async_flush()
+    await capture.async_new_segment()
+    capture.record(_event(note="second"))
+    await capture.async_flush()
+
+    response = await DiagnosticsDownloadView(hass).get(None, hass.entry.entry_id)
+    await capture.async_stop()
+
+    with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
+        contents = [archive.read(name).decode() for name in archive.namelist()]
+    assert len(contents) == 3
+    assert not any("nickname" in text for text in contents)
+    assert "nickname" not in response.headers["Content-Disposition"]
+
+
+@pytest.mark.asyncio
+async def test_download_view_rejects_an_unknown_entry(tmp_path):
     hass = _FakeHass(tmp_path)
     with pytest.raises(web.HTTPNotFound):
         await DiagnosticsDownloadView(hass).get(None, "unknown-entry")
@@ -785,3 +810,35 @@ async def test_capture_disabled_does_not_write_live_events(tmp_path):
     await capture.async_stop()
 
     assert list((tmp_path / "deepal_diagnostics" / "entry-1").glob("*.jsonl")) == []
+
+
+def test_redaction_masks_hardware_and_authorisation_ids():
+    event = {
+        "authInfo": {"authId": "1000000000000000001", "authStatus": 1},
+        "commandId": "00000000000000000000000000000000_1797236670923_1",
+        "payload": {"b": {"t": "0" * 32, "mc": "SC6471EAHBEV"}, "t": 5},
+    }
+
+    for redact in (redact_event, redact_for_log):
+        result = redact(event)
+        assert result["authInfo"] == {"authId": "[redacted]", "authStatus": 1}
+        assert result["commandId"] == "[redacted]_1797236670923_1"
+        assert result["payload"]["b"] == {"t": "[redacted]", "mc": "SC6471EAHBEV"}
+        # ``t`` is only the telematics unit inside the MQTT basic block.
+        assert result["payload"]["t"] == 5
+
+
+def test_diagnostics_report_masks_hardware_ids():
+    from custom_components.deepal.diagnostics import _redactor
+
+    result = _redactor({})(
+        {
+            "commandId": "00000000000000000000000000000000_1797236670923_1",
+            "b": {"t": "0" * 32, "mc": "SC6471EAHBEV"},
+        }
+    )
+
+    assert result == {
+        "commandId": "[redacted]_1797236670923_1",
+        "b": {"t": "[redacted]", "mc": "SC6471EAHBEV"},
+    }

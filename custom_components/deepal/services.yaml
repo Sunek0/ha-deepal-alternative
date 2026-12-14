@@ -2,9 +2,8 @@ set_charge_schedule:
   name: Set charge schedule
   description: >-
     Create, update or remove the charge reservation of an S05 BEV or S05 PHEV.
-    The S05 BEV uses add-plan/delete-plan. The S05 PHEV uses modify-plan and
-    falls back to add-plan when the car rejects it; disabling uses the plan
-    on/off command and deletes the plan if that fails.
+    The plan is replaced with add-plan and delete-plan, and switching the
+    schedule off deletes it.
   fields:
     start_time:
       name: Start time

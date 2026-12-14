@@ -9,9 +9,6 @@ from dataclasses import dataclass
 DEFAULT_BASE_URL = "https://m.sda.changan.com.cn"
 # Research-only: recovered from the APK, not referenced by the client.
 GATEWAY_BASE_URL = "https://pre-acenter.sda.changan.com.cn/app-apigw/store-sda-api/api/v2"
-INTL_BASE_URL = "https://m.iov.changanauto.com.de"
-INTL_CA_BASE_URL = "https://ca-m.iov.changanauto.com.de"
-INTL_SDA_BASE_URL = "https://sda-m.iov.changanauto.com.de"
 
 
 @dataclass(frozen=True)

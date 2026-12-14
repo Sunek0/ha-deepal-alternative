@@ -4,6 +4,10 @@ The tests exercise units, device information, unique ids and the
 duplicate-vehicle guard without starting a Home Assistant runtime.
 """
 
+# The imports below must follow ``pytest.importorskip`` and the ``sys.path``
+# bootstrap, so they intentionally are not at the top of the module.
+# ruff: noqa: E402
+
 import json
 import re
 import sys
@@ -73,7 +77,6 @@ from custom_components.deepal.vehicle_model import (
     is_s05,
     is_s05_phev,
     supports_charge_limit,
-    supports_charge_schedule,
     supports_fuel,
     uses_s05_charge_enum,
 )
@@ -128,10 +131,6 @@ class FakeCoordinator:
         self.mqtt_vehicles: set[str] = set()
         self.capabilities: dict = {}
         self.entry = SimpleNamespace(options={})
-
-    def vehicle_uses_mqtt(self, car_id: str) -> bool:
-        """Return whether the vehicle is marked as MQTT-backed."""
-        return car_id in self.mqtt_vehicles
 
     def vehicle_capabilities(self, car_id: str):
         """Return the cached capabilities for a vehicle, if any."""
@@ -1014,8 +1013,8 @@ def test_setup_reconciliation_keeps_everything_with_empty_vehicle_list(monkeypat
 
 def test_entities_only_expose_allowed_device_info_fields() -> None:
     for platform, entities in _entities_by_platform().items():
-        for entity in entities:
-            info = entity.device_info
+        for ha_entity in entities:
+            info = ha_entity.device_info
             # Home Assistant 2026.11 replaced the DeviceInfo TypedDict with a slotted
             # dataclass that is not iterable, so read the keys instead of the mapping.
             assert set(info.keys()) <= ALLOWED_DEVICE_INFO_FIELDS, platform
@@ -1054,30 +1053,6 @@ def test_duplicate_vehicle_guard_returns_owning_entry(monkeypatch) -> None:
     owner = config_flow._vehicle_device_entry(hass, "car-1")
     assert owner is owner_entry
     assert owner.entry_id != "current-entry"
-    assert config_flow._vehicle_device_entry(hass, "car-unknown") is None
-
-
-def test_duplicate_vehicle_guard_supports_the_2026_3_registry(monkeypatch) -> None:
-    owner_entry = SimpleNamespace(entry_id="entry-1")
-
-    class FakeDevice:
-        primary_config_entry = "entry-1"
-
-    class FakeRegistry:
-        def async_get_device(self, *, identifiers):
-            if identifiers == {("deepal", "car-1")}:
-                return FakeDevice()
-            return None
-
-    class FakeConfigEntries:
-        def async_get_entry(self, entry_id):
-            assert entry_id == "entry-1"
-            return owner_entry
-
-    monkeypatch.setattr(config_flow.dr, "async_get", lambda hass: FakeRegistry())
-    hass = SimpleNamespace(config_entries=FakeConfigEntries())
-
-    assert config_flow._vehicle_device_entry(hass, "car-1") is owner_entry
     assert config_flow._vehicle_device_entry(hass, "car-unknown") is None
 
 
@@ -1251,38 +1226,89 @@ def test_charging_binary_sensor_exposes_the_session_attributes() -> None:
     assert other.extra_state_attributes is None
 
 
-def test_s07_ac_charging_snapshot_does_not_show_a_dc_gun_or_current() -> None:
+def _s07_charge_entities(charge, **condition_fields) -> dict:
+    """Return the S07 charge entity states for one REST charge block."""
     client = DeepalIntlClient.__new__(DeepalIntlClient)
     condition = client.parse_condition(
-        {
-            "charge": {
-                "chargeStatus": 1,
-                "acChargeCurrent": 0,
-                "dcChargeGunConnectStatus": 1,
-                "dcChargeCurrent": 5.1,
-            }
-        },
-        "car-1",
-        model_code="C673",
+        {"charge": charge}, "car-1", model_code="C673"
     )
+    for field, value in condition_fields.items():
+        setattr(condition, field, value)
     coordinator = FakeCoordinator()
     coordinator.data["car-1"] = condition
-    vehicle = _fake_vehicle()
-    descriptions = {d.key: d for d in binary_sensor.BINARY_SENSORS}
-    sensor_descriptions = {d.key: d for d in sensor.SENSORS}
+    vehicle = _model_vehicle("car-1", series_name="S07", series_code="C673-ASE")
+    binary = {d.key: d for d in binary_sensor.BINARY_SENSORS}
+    sensors = {d.key: d for d in sensor.SENSORS}
 
-    dc_gun = binary_sensor.DeepalBinarySensor(
-        coordinator, vehicle, descriptions["dc_gun_connected"]
-    )
-    dc_current = sensor.DeepalSensor(
-        coordinator, vehicle, sensor_descriptions["dc_charge_current"]
-    )
-    charge_mode = sensor.DeepalChargeModeSensor(coordinator, vehicle)
+    def is_on(key):
+        return binary_sensor.DeepalBinarySensor(
+            coordinator, vehicle, binary[key]
+        ).is_on
 
-    assert dc_gun.is_on is None
-    assert dc_current.native_value is None
-    assert charge_mode.native_value == "ac"
-    assert condition.raw_data["charge"]["dcChargeCurrent"] == 5.1
+    return {
+        "charging": is_on("charging"),
+        "ac_gun": is_on("ac_gun_connected"),
+        "dc_gun": is_on("dc_gun_connected"),
+        "cable": binary_sensor.DeepalChargerPluggedBinarySensor(
+            coordinator, vehicle
+        ).is_on,
+        "dc_current": sensor.DeepalSensor(
+            coordinator, vehicle, sensors["dc_charge_current"]
+        ).native_value,
+        "power": sensor.DeepalChargingPowerSensor(
+            coordinator, vehicle
+        ).native_value,
+    }
+
+
+def test_s07_rest_codes_of_an_unplugged_car_turn_the_charge_entities_off() -> None:
+    assert _s07_charge_entities(
+        {
+            "chargeStatus": 1,
+            "chargeConStatus": 1,
+            "acChargeCurrent": 0,
+            "dcChargeGunConnectStatus": 1,
+            "dcChargeCurrent": 5.1,
+        }
+    ) == {
+        "charging": False,
+        "ac_gun": False,
+        "dc_gun": False,
+        "cable": False,
+        "dc_current": None,
+        "power": 0.0,
+    }
+
+
+def test_s07_ac_charging_snapshot_does_not_show_a_dc_gun_or_current() -> None:
+    states = _s07_charge_entities(
+        {
+            "chargeStatus": 6,
+            "chargeConStatus": 3,
+            "acChargeCurrent": 43.7,
+            "dcChargeGunConnectStatus": 1,
+            "dcChargeCurrent": -27.4,
+        }
+    )
+
+    assert states["charging"] is True
+    assert states["cable"] is True
+    assert states["ac_gun"] is True
+    assert states["dc_gun"] is False
+    assert states["dc_current"] is None
+
+
+def test_s07_charge_codes_do_not_apply_to_the_domestic_payload() -> None:
+    vehicle = _model_vehicle("car-1", series_name="S07")
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    condition.battery.charging_status = "1"
+
+    assert binary_sensor._charging(condition, vehicle) is False
+    condition.raw_data = {"ChargingState": 1}
+    assert binary_sensor._charging(condition, vehicle) is True
+    condition.raw_data = {}
+    condition.condition_source = "sda-rest"
+    assert binary_sensor._charging(condition, vehicle) is True
 
 
 def test_s07_mqtt_snapshot_feeds_confirmed_entities_and_keeps_raw_values() -> None:
@@ -1734,22 +1760,6 @@ def test_is_s05_matches_the_sdk_model_codes() -> None:
     assert is_s05(_model_vehicle("car-1", model_code="SC6460AAAA7HEV")) is True
     assert is_s05(_model_vehicle("car-2", model_code="SC6464AAKBEV")) is True
     assert is_s05(_model_vehicle("car-3", model_code="SC6501ABABEV")) is False
-
-
-def test_charge_schedule_is_available_on_known_models() -> None:
-    bev = _model_vehicle(
-        "car-1", series_name="S05", model_code="SC6464AAKBEV"
-    )
-    phev = _model_vehicle(
-        "car-2", series_name="S05", model_code="SC6460AAAA7HEV"
-    )
-    s07 = _model_vehicle("car-3", series_name="S07", series_code="C673-EU")
-    unknown = _model_vehicle("car-4")
-
-    assert supports_charge_schedule(bev) is True
-    assert supports_charge_schedule(phev) is True
-    assert supports_charge_schedule(s07) is True
-    assert supports_charge_schedule(unknown) is True
 
 
 def test_build_sensors_skips_s05_unsupported_entities() -> None:
@@ -2326,6 +2336,37 @@ async def test_seat_and_steering_controls_send_app_payloads() -> None:
     assert condition.climate.steering_wheel_heater_on is True
 
 
+def test_climate_supports_the_power_actions() -> None:
+    from homeassistant.components.climate import ClimateEntityFeature
+
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    entity = climate.DeepalCabinClimateEntity(
+        _FakeCommandCoordinator(condition), _fake_vehicle()
+    )
+
+    assert entity.supported_features == (
+        ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.TURN_ON
+        | ClimateEntityFeature.TURN_OFF
+    )
+
+
+@pytest.mark.parametrize(
+    ("power_on", "sent"), [(False, True), (True, False), (None, False)]
+)
+@pytest.mark.asyncio
+async def test_climate_toggle_sends_the_opposite_state(power_on, sent) -> None:
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    condition.climate.power_on = power_on
+    condition.climate.target_temperature_c = 22.5
+    coordinator = _FakeCommandCoordinator(condition)
+    entity = climate.DeepalCabinClimateEntity(coordinator, _fake_vehicle())
+
+    await entity.async_toggle()
+
+    assert coordinator.client.calls == [("air", "car-1", sent, 22.5)]
+
+
 @pytest.mark.asyncio
 async def test_climate_clamps_the_target_to_the_supported_range() -> None:
     condition = VehicleCondition(car_id="car-1", vin="test-vin")
@@ -2564,54 +2605,153 @@ def test_location_tracker_exposes_the_condition_coordinates() -> None:
     assert entity.longitude is None
 
 
-def test_location_jump_filter_holds_a_parked_wake_glitch() -> None:
+_HOME = (41.65, -0.89)
+_GLITCH = (42.3167, -0.89)  # 40 arc-minutes of latitude north, 74 km
+
+
+def _jump_filter(*, parked: bool = True, moving: bool = False):
+    """Return a filter reader; a fix is read when it is taken unless told."""
     from custom_components.deepal.device_tracker import _JumpFilter
 
-    home = (41.65, -0.89)
-    glitch = (42.3167, -0.89)  # 40 arc-minutes of latitude north
     jumps = _JumpFilter()
 
-    assert jumps.update(*home, 100.0, parked=True, moving=False) == home
-    assert jumps.update(*glitch, 130.0, parked=True, moving=False) == home
-    assert jumps.update(*glitch, 160.0, parked=True, moving=False) == home
-    # A minute of agreeing readings is believed.
-    assert jumps.update(*glitch, 195.0, parked=True, moving=False) == glitch
+    def read(position, at, *, read_at=None, odometer=None, **state):
+        return jumps.update(
+            *position,
+            at,
+            read_at=at if read_at is None else read_at,
+            odometer=odometer,
+            **{"parked": parked, "moving": moving, **state},
+        )
+
+    return read
+
+
+def test_location_jump_filter_holds_a_parked_wake_glitch() -> None:
+    read = _jump_filter()
+
+    assert read(_HOME, 100.0) == _HOME
+    assert read(_GLITCH, 130.0) == _HOME
+    assert read(_GLITCH, 160.0) == _HOME
+    # A minute of agreeing fixes is believed.
+    assert read(_GLITCH, 195.0) == _GLITCH
 
 
 def test_location_jump_filter_holds_a_parked_glitch_after_a_long_sleep() -> None:
-    from custom_components.deepal.device_tracker import _JumpFilter
+    read = _jump_filter()
 
-    home = (41.65, -0.89)
-    glitch = (42.3167, -0.89)
-    jumps = _JumpFilter()
-
-    jumps.update(*home, 100.0, parked=True, moving=False)
+    read(_HOME, 100.0)
     # 30 minutes later: the parked car wakes and its first fix is 74 km off.
-    assert jumps.update(*glitch, 1900.0, parked=True, moving=False) == home
-    assert jumps.update(*glitch, 1960.0, parked=True, moving=False) == glitch
+    assert read(_GLITCH, 1900.0) == _HOME
+    assert read(_GLITCH, 1960.0) == _GLITCH
+
+
+def test_location_jump_filter_does_not_count_sleep_as_travel_time() -> None:
+    # The car does not say it is parked, and polls kept reading its last fix.
+    read = _jump_filter(parked=False)
+
+    for polled_at in range(0, 2100, 300):
+        assert read(_HOME, 100.0, read_at=100.0 + polled_at) == _HOME
+    assert read(_GLITCH, 1900.0, read_at=2200.0) == _HOME
 
 
 def test_location_jump_filter_lets_a_drive_move_at_once() -> None:
-    from custom_components.deepal.device_tracker import _JumpFilter
-
-    home = (41.65, -0.89)
+    read = _jump_filter()
     far = (41.75, -0.89)
-    jumps = _JumpFilter()
 
-    jumps.update(*home, 100.0, parked=True, moving=False)
-    assert jumps.update(*far, 110.0, parked=True, moving=True) == far
+    read(_HOME, 100.0)
+    assert read(far, 110.0, moving=True) == far
 
 
 def test_location_jump_filter_holds_an_impossible_speed() -> None:
-    from custom_components.deepal.device_tracker import _JumpFilter
+    read = _jump_filter(parked=False)
 
-    home = (41.65, -0.89)
-    far = (42.3167, -0.89)
-    jumps = _JumpFilter()
+    read(_HOME, 100.0)
+    assert read(_GLITCH, 110.0) == _HOME
+    assert read(_GLITCH, 170.0) == _GLITCH
 
-    jumps.update(*home, 100.0, parked=False, moving=False)
-    assert jumps.update(*far, 110.0, parked=False, moving=False) == home
-    assert jumps.update(*far, 170.0, parked=False, moving=False) == far
+
+def test_location_jump_filter_ignores_a_fix_older_than_the_accepted_one() -> None:
+    read = _jump_filter()
+    work = (41.75, -0.89)
+
+    read(_HOME, 1000.0)
+    # REST keeps serving a position from before the last live one.
+    for polled_at in range(1000, 9000, 300):
+        assert read(work, 400.0, read_at=float(polled_at), odometer=9.0) == _HOME
+    assert read(work, 400.0, read_at=9000.0, moving=True) == _HOME
+
+
+def test_location_jump_filter_believes_a_drive_the_odometer_shows() -> None:
+    read = _jump_filter()
+    work = (41.75, -0.89)  # 11 km from home
+
+    assert read(work, 100.0, odometer=5000.0) == work
+    # The whole drive happened between two polls.
+    assert read(_HOME, 400.0, odometer=5014.0) == _HOME
+    # A short drive does not explain a 74 km jump.
+    assert read(_GLITCH, 700.0, odometer=5017.0) == _HOME
+
+
+def test_location_jump_filter_keeps_the_odometer_of_an_old_fix() -> None:
+    read = _jump_filter()
+    work = (41.75, -0.89)
+
+    read(work, 100.0, odometer=5000.0)
+    # The odometer arrives before the position catches up with it.
+    assert read(work, 100.0, read_at=400.0, odometer=5014.0) == work
+    assert read(_HOME, 700.0, odometer=5014.0) == _HOME
+
+
+@pytest.mark.parametrize("power_status", [0, 2, None])
+def test_location_tracker_does_not_confirm_a_jump_with_the_same_fix(
+    monkeypatch: pytest.MonkeyPatch, power_status: int | None
+) -> None:
+    from custom_components.deepal import device_tracker
+
+    start = 1767323000
+    clock = {"now": 0.0}
+    monkeypatch.setattr(
+        device_tracker,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock["now"],
+            time=lambda: start + clock["now"],
+        ),
+    )
+    coordinator = FakeCoordinator()
+    entity = device_tracker.DeepalLocationTracker(coordinator, _fake_vehicle())
+
+    def read(position: tuple[float, float], fixed_at: int, after: float):
+        clock["now"] += after
+        coordinator.data["car-1"] = VehicleCondition(
+            car_id="car-1",
+            vin="test-vin",
+            latitude=position[0],
+            longitude=position[1],
+            location_timestamp=start + fixed_at,
+            vehicle_status=2,
+            power_status=power_status,
+            total_odometer_km=5000.0,
+        )
+        return (entity.latitude, entity.longitude)
+
+    assert read(_HOME, 0, after=0) == _HOME
+    # The car wakes with a bad fix and sleeps again: every poll reads it back.
+    for _ in range(6):
+        assert read(_GLITCH, 1800, after=300) == _HOME
+    # The next wake-up fixes it.
+    assert read(_HOME, 3600, after=300) == _HOME
+
+    # New fixes at the same place are believed after a minute of GPS time.
+    assert read(_GLITCH, 3700, after=300) == _HOME
+    assert read(_GLITCH, 3730, after=300) == _HOME
+    assert read(_GLITCH, 3760, after=300) == _GLITCH
+
+    # A single fix that nothing replaces is believed in the end.
+    for _ in range(12):
+        assert read(_HOME, 3800, after=300) == _GLITCH
+    assert read(_HOME, 3800, after=300) == _HOME
 
 
 def test_tire_alarm_sensors_are_diagnostic() -> None:
@@ -2653,8 +2793,8 @@ def test_climate_on_binary_sensor_mirrors_the_climate_state() -> None:
 
 def test_entities_have_no_hardcoded_icons() -> None:
     for platform, entities in _entities_by_platform().items():
-        for entity in entities:
-            assert entity.icon is None, f"{platform}:{entity.translation_key}"
+        for ha_entity in entities:
+            assert ha_entity.icon is None, f"{platform}:{ha_entity.translation_key}"
 
 
 def _translation_key_tree(data, prefix: str = "") -> set[str]:
@@ -2823,9 +2963,9 @@ def test_every_entity_translation_key_ships_in_every_language() -> None:
     entities = _entities_by_platform()
 
     for platform, platform_entities in entities.items():
-        for entity in platform_entities:
-            assert entity.has_entity_name is True, f"{platform}: entity naming disabled"
-            key = entity.translation_key
+        for ha_entity in platform_entities:
+            assert ha_entity.has_entity_name is True, f"{platform}: entity naming disabled"
+            key = ha_entity.translation_key
             assert key, f"{platform}: entity without a translation key"
             for name, data in languages.items():
                 translated = data.get("entity", {}).get(platform, {}).get(key)
@@ -2851,6 +2991,14 @@ def test_config_and_options_help_is_complete() -> None:
             assert set(section.get("data", {})) == set(
                 section.get("data_description", {})
             )
+
+
+def test_diagnostics_status_sits_in_the_diagnostics_section() -> None:
+    for path in TRANSLATION_FILES:
+        init = json.loads(path.read_text(encoding="utf-8"))["options"]["step"]["init"]
+        assert "{diagnostics_status}" not in init["description"], path.name
+        action = init["sections"]["diagnostics"]["data_description"]["diagnostics_action"]
+        assert "{diagnostics_status}" in action, path.name
 
 
 def test_flow_messages_are_translated() -> None:
@@ -3047,26 +3195,26 @@ async def test_diagnostics_report_lists_capabilities_and_unmapped_keys() -> None
     )
 
     assert report["vehicles"][0]["car_platform"] == 2
-    assert report["capabilities"]["car-1"]["trim_hint"] == "max"
-    assert report["mapped_telemetry"]["car-1"]["battery"]["soc_percentage"] == 71
-    assert "raw_data" not in report["mapped_telemetry"]["car-1"]
-    assert "mqtt_raw_data" not in report["mapped_telemetry"]["car-1"]
-    assert report["raw_rest"]["car-1"]["vehicleStatus"]["soc"] == 71
-    assert report["raw_mqtt"]["car-1"]["chargeCoverStatus"] == 3
-    assert report["condition_sources"]["car-1"] == "sda-mqtt"
-    assert report["raw_mqtt_variants"]["car-1"] == {
+    assert report["capabilities"]["vehicle_1"]["trim_hint"] == "max"
+    assert report["mapped_telemetry"]["vehicle_1"]["battery"]["soc_percentage"] == 71
+    assert "raw_data" not in report["mapped_telemetry"]["vehicle_1"]
+    assert "mqtt_raw_data" not in report["mapped_telemetry"]["vehicle_1"]
+    assert report["raw_rest"]["vehicle_1"]["vehicleStatus"]["soc"] == 71
+    assert report["raw_mqtt"]["vehicle_1"]["chargeCoverStatus"] == 3
+    assert report["condition_sources"]["vehicle_1"] == "sda-mqtt"
+    assert report["raw_mqtt_variants"]["vehicle_1"] == {
         "sda-mqtt": {"soc": 71},
         "sda-mqtt-sections": {},
     }
-    assert report["sda_plans"]["car-1"]["device_did"] == REDACTED
-    assert report["sda_plans"]["car-1"]["property_codes"] == ["carCondition"]
-    assert report["mqtt_attempts"]["car-1"]["variants"]["sda-mqtt"] == {}
-    assert report["mqtt_attempts"]["car-1"]["plan"] == {"device_did": REDACTED}
-    assert report["wake_results"]["car-1"]["result"] == "fresh"
-    assert report["wake_results"]["car-1"]["wake_sent"] is True
-    assert "mqtt_variants" not in report["mapped_telemetry"]["car-1"]
-    assert "sda_plan" not in report["mapped_telemetry"]["car-1"]
-    assert report["unmapped_mqtt_keys"]["car-1"] == [
+    assert report["sda_plans"]["vehicle_1"]["device_did"] == REDACTED
+    assert report["sda_plans"]["vehicle_1"]["property_codes"] == ["carCondition"]
+    assert report["mqtt_attempts"]["vehicle_1"]["variants"]["sda-mqtt"] == {}
+    assert report["mqtt_attempts"]["vehicle_1"]["plan"] == {"device_did": REDACTED}
+    assert report["wake_results"]["vehicle_1"]["result"] == "fresh"
+    assert report["wake_results"]["vehicle_1"]["wake_sent"] is True
+    assert "mqtt_variants" not in report["mapped_telemetry"]["vehicle_1"]
+    assert "sda_plan" not in report["mapped_telemetry"]["vehicle_1"]
+    assert report["unmapped_mqtt_keys"]["vehicle_1"] == [
         "chargeCoverStatus",
         "latitude",
     ]
@@ -3103,16 +3251,16 @@ async def test_diagnostics_report_uses_the_s07_unmapped_key_set() -> None:
         None, _diagnostics_entry(coordinator)
     )
 
-    assert report["unmapped_mqtt_keys"]["car-1"] == [
+    assert report["unmapped_mqtt_keys"]["vehicle_1"] == [
         "alti",
         "chargeStatus",
         "environmentalTemp",
         "gpsTime",
         "heading",
     ]
-    assert report["raw_mqtt"]["car-1"]["alti"] == REDACTED
-    assert report["raw_mqtt"]["car-1"]["heading"] == REDACTED
-    assert report["raw_mqtt"]["car-1"]["gpsTime"] == REDACTED
+    assert report["raw_mqtt"]["vehicle_1"]["alti"] == REDACTED
+    assert report["raw_mqtt"]["vehicle_1"]["heading"] == REDACTED
+    assert report["raw_mqtt"]["vehicle_1"]["gpsTime"] == REDACTED
 
 
 @pytest.mark.asyncio
@@ -3186,10 +3334,10 @@ async def test_diagnostics_report_redacts_credentials_and_locations() -> None:
     assert report["vehicles"][0]["license_plate"] == REDACTED
     assert report["config_entry_data"]["access_token"] == REDACTED
     assert report["config_entry_data"]["public_key"] == REDACTED
-    assert report["raw_rest"]["car-1"]["secretKey"] == REDACTED
-    assert report["raw_mqtt"]["car-1"]["smsCode"] == REDACTED
-    assert report["raw_mqtt"]["car-1"]["latitude"] == REDACTED
-    assert report["capabilities"]["car-1"] is None
+    assert report["raw_rest"]["vehicle_1"]["secretKey"] == REDACTED
+    assert report["raw_mqtt"]["vehicle_1"]["smsCode"] == REDACTED
+    assert report["raw_mqtt"]["vehicle_1"]["latitude"] == REDACTED
+    assert report["capabilities"]["vehicle_1"] is None
 
 
 @pytest.mark.asyncio
@@ -3223,23 +3371,88 @@ async def test_diagnostics_report_redacts_case_insensitively_and_masks_topics() 
     )
     serialized = json.dumps(report)
 
-    assert report["raw_rest"]["car-1"]["vehicleStatus"]["Lat"] == REDACTED
-    assert report["raw_rest"]["car-1"]["vehicleStatus"]["Lng"] == REDACTED
+    assert report["raw_rest"]["vehicle_1"]["vehicleStatus"]["Lat"] == REDACTED
+    assert report["raw_rest"]["vehicle_1"]["vehicleStatus"]["Lng"] == REDACTED
     assert (
-        report["raw_rest"]["car-1"]["vehicleStatus"]["nested"][0]["plateNumber"]
+        report["raw_rest"]["vehicle_1"]["vehicleStatus"]["nested"][0]["plateNumber"]
         == REDACTED
     )
-    assert report["mqtt_attempts"]["car-1"]["plan"]["device_did"] == REDACTED
+    assert report["mqtt_attempts"]["vehicle_1"]["plan"]["device_did"] == REDACTED
     assert "0000-ZZZ" not in serialized
     assert "12.3456" not in serialized
     assert "did-abc123" not in serialized
     assert "$vdp/**REDACTED**/server/event" in serialized
     # The report must keep being usable: structure and innocent values survive.
     assert (
-        report["raw_rest"]["car-1"]["vehicleStatus"]["nested"][0]["totalOdometer"]
+        report["raw_rest"]["vehicle_1"]["vehicleStatus"]["nested"][0]["totalOdometer"]
         == 4321
     )
-    assert isinstance(report["unmapped_mqtt_keys"]["car-1"], list)
+    assert isinstance(report["unmapped_mqtt_keys"]["vehicle_1"], list)
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_report_replaces_vehicle_ids_with_aliases() -> None:
+    # The first id is a prefix of the second one, and the third vehicle has a
+    # condition but is no longer in the account list.
+    ids = ["100000000000001", "1000000000000012", "300000000000003"]
+    vins = ["TESTVIN0000000001", "TESTVIN0000000002", "TESTVIN0000000003"]
+    vehicles = [
+        Vehicle(
+            car_id=car_id, vin=vin, series_name="S05", car_name=f"Nickname {index}"
+        )
+        for index, (car_id, vin) in enumerate(zip(ids[:2], vins[:2], strict=True))
+    ]
+    conditions = {}
+    for soc, car_id, vin in zip((10, 20, 30), ids, vins, strict=True):
+        condition = VehicleCondition(car_id=car_id, vin=vin)
+        condition.battery.soc_percentage = soc
+        condition.raw_data = {"soc": soc, "owner": int(car_id), car_id: {vin: soc}}
+        conditions[car_id] = condition
+    coordinator = _DiagnosticsCoordinator(
+        vehicles,
+        conditions,
+        {},
+        {ids[1]: {"logout_error": f"no reply for {ids[1]}/{vins[1]} ({ids[0]})"}},
+        {ids[0]: {"result": "failed", "error": f"car {ids[0]} is offline"}},
+    )
+
+    report = await diagnostics.async_get_config_entry_diagnostics(
+        None, _diagnostics_entry(coordinator)
+    )
+    serialized = json.dumps(report)
+
+    for private in (*ids, *vins, "Nickname"):
+        assert private not in serialized
+    assert [item["alias"] for item in report["vehicles"]] == ["vehicle_1", "vehicle_2"]
+    assert [item["series_name"] for item in report["vehicles"]] == ["S05", "S05"]
+    assert {
+        alias: condition["battery"]["soc_percentage"]
+        for alias, condition in report["mapped_telemetry"].items()
+    } == {"vehicle_1": 10, "vehicle_2": 20, "vehicle_3": 30}
+    assert report["raw_rest"]["vehicle_2"] == {
+        "soc": 20,
+        "owner": "vehicle_2",
+        "vehicle_2": {"vehicle_2": 20},
+    }
+    assert report["mqtt_attempts"]["vehicle_2"]["logout_error"] == (
+        "no reply for vehicle_2/vehicle_2 (vehicle_1)"
+    )
+    assert report["wake_results"]["vehicle_1"]["error"] == "car vehicle_1 is offline"
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_report_keeps_text_that_matches_a_short_id() -> None:
+    vehicle = Vehicle(car_id="7", vin="", series_name="S07")
+    condition = VehicleCondition(car_id="7", vin="")
+    condition.raw_data = {"soc": 7, "note": "S07 at 17 %"}
+    coordinator = _DiagnosticsCoordinator([vehicle], {"7": condition}, {})
+
+    report = await diagnostics.async_get_config_entry_diagnostics(
+        None, _diagnostics_entry(coordinator)
+    )
+
+    assert report["raw_rest"] == {"vehicle_1": {"soc": 7, "note": "S07 at 17 %"}}
+    assert report["vehicles"][0]["series_name"] == "S07"
 
 
 @pytest.mark.asyncio
@@ -3438,8 +3651,8 @@ async def test_diagnostics_report_keeps_the_raw_sda_payload() -> None:
         None, _diagnostics_entry(coordinator)
     )
 
-    assert report["raw_sda"]["car-1"]["DrvrDoorLockLogicSts"] == 2
-    assert report["raw_sda"]["car-1"]["VIUSocDisp"] == 80
+    assert report["raw_sda"]["vehicle_1"]["DrvrDoorLockLogicSts"] == 2
+    assert report["raw_sda"]["vehicle_1"]["VIUSocDisp"] == 80
 
 
 def test_options_flow_lists_the_supported_environments() -> None:
@@ -3504,7 +3717,8 @@ def test_options_schema_exposes_the_live_session_toggle() -> None:
         key for key in schema.schema if key.schema == CONF_MQTT_LIVE_SESSION
     ]
     assert len(live_keys) == 1
-    assert live_keys[0].default() == DEFAULT_MQTT_LIVE_SESSION
+    assert live_keys[0].default() is True
+    assert DEFAULT_MQTT_LIVE_SESSION is True
     assert schema({CONF_MQTT_LIVE_SESSION: False})[CONF_MQTT_LIVE_SESSION] is False
 
 
@@ -3539,6 +3753,41 @@ def test_options_schema_hides_the_location_toggle_for_sda() -> None:
     assert not [
         key for key in schema.schema if key.schema == CONF_ENABLE_LOCATION
     ]
+
+
+def test_options_schema_offers_the_region_to_international_entries_only() -> None:
+    from custom_components.deepal.const import CONF_ENVIRONMENT
+
+    def fields(international: bool) -> list[str]:
+        schema = _options_flow(international=international)._options_schema({})
+        return [key.schema for key in schema.schema]
+
+    assert CONF_ENVIRONMENT in fields(True)
+    assert CONF_ENVIRONMENT not in fields(False)
+
+
+def test_options_schema_orders_the_international_toggles() -> None:
+    from custom_components.deepal.const import (
+        CONF_ENABLE_LOCATION,
+        CONF_MQTT_LIVE_SESSION,
+        CONF_WAKE,
+    )
+
+    schema = _options_flow(international=True)._options_schema({})
+    toggles = (CONF_MQTT_LIVE_SESSION, CONF_ENABLE_LOCATION, CONF_WAKE)
+
+    assert [key.schema for key in schema.schema if key.schema in toggles] == list(
+        toggles
+    )
+
+
+@pytest.mark.parametrize("international", [True, False])
+def test_options_schema_ends_with_the_diagnostics_section(
+    international: bool,
+) -> None:
+    schema = _options_flow(international=international)._options_schema({})
+
+    assert [key.schema for key in schema.schema][-1] == config_flow.DIAGNOSTICS_SECTION
 
 
 def test_options_schema_hides_the_removed_api_logging_toggle() -> None:
@@ -4417,3 +4666,30 @@ async def test_diagnostics_report_includes_a_conflict_live_session() -> None:
     live = report["mqtt_live_session"]
     assert live["state"] == "conflict"
     assert live["last_error"] == "DeepalAPIError: closed"
+
+
+def test_s07_vehicle_status_is_named_and_other_models_keep_the_code() -> None:
+    coordinator = FakeCoordinator()
+    coordinator.client = object.__new__(DeepalIntlClient)
+    coordinator.mqtt_vehicles = set()
+    condition = VehicleCondition(car_id="car-1", vin="VIN", vehicle_status=2)
+    coordinator.data = {"car-1": condition}
+
+    def status_sensor(**model):
+        vehicle = _model_vehicle("car-1", **model)
+        return next(
+            entity
+            for entity in sensor.build_sensors(coordinator, vehicle)
+            if entity.unique_id == "deepal_car-1_vehicle_status"
+        )
+
+    s07 = status_sensor(series_name="S07", series_code="C673-EU")
+    assert s07.options == ["in_use", "parked"]
+    assert s07.native_value == "parked"
+    assert s07.extra_state_attributes == {"raw_vehicle_status": 2}
+    condition.vehicle_status = 1
+    assert s07.native_value == "in_use"
+    condition.vehicle_status = 9
+    assert s07.native_value is None
+
+    assert status_sensor().native_value == 9

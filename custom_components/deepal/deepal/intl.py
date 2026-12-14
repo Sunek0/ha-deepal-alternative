@@ -86,7 +86,7 @@ from .exceptions import (
     parse_retry_after,
 )
 from .redact import is_sensitive_key, redact_for_log, safe_headers
-from .location import find_location
+from .location import apply_location
 from .models import (
     AuthToken,
     BatteryCondition,
@@ -113,7 +113,6 @@ from .mqtt import (
     _as_float,
     _as_int,
     CHARGE_TIME_SENTINEL,
-    DC_GUN_STATES,
     MAX_CHARGE_CURRENT_A,
     MAX_PHEV_CHARGE_CURRENT_A,
     MQTT_AUTH_REJECTION_CODES,
@@ -161,6 +160,9 @@ from .mqtt import (
     read_packet,
     read_packet_with_keepalive,
     resolve_mqtt_topics,
+    s07_gun_connected,
+    s07_relative_humidity,
+    s07_rest_charge_is_active,
     sda_broker_session,
     sda_condition_plan,
     sda_condition_request_payload,
@@ -192,7 +194,6 @@ S05_CHARGE_DEBUG_KEYS = (
     "dcDhargeGunConnectionState",
 )
 
-INTL_APP_ID = "ca"
 INTL_APP_TYPE = "Android"
 INTL_APP_VERSION = "V1.12.0"
 INTL_DEVICE_TYPE = "samsung"
@@ -243,7 +244,6 @@ INTL_MQTT_TOKEN_TTL_SECONDS = 60.0
 #: rejection drops the cache, so a stale configuration cannot survive the
 #: reuse window.
 INTL_MQTT_CONFIG_TTL_SECONDS = 660.0
-CAR_CONTROL_REFRESH_THROTTLE_SECONDS = 3300.0
 
 #: The layered model archives are larger than JSON responses, so the explicit
 #: download keeps its own bound instead of inheriting the short API timeout.
@@ -1931,6 +1931,12 @@ class DeepalIntlClient:
                 return None
             return _flag_active(value)
 
+        def _fog(value: Any) -> Optional[bool]:
+            """Return a fog lamp flag; the S07 REST condition has no fog lamps."""
+            if s07 and value is None:
+                return None
+            return _lamp(value)
+
         def _pm25(value: Any) -> Optional[float]:
             """Return the cabin PM2.5, or None for the S07 10-bit no-reading value."""
             reading = _as_float(value)
@@ -1956,6 +1962,12 @@ class DeepalIntlClient:
                 charger_connected = con_status
             else:
                 charger_connected = False
+        elif s07:
+            charger_connected = (
+                s07_gun_connected(con_status) is True
+                or s07_gun_connected(charge.get("dcChargeGunConnectStatus")) is True
+                or s07_rest_charge_is_active(parsed_status) is True
+            )
         elif parsed_status not in (None, 0):
             charger_connected = True
         else:
@@ -1981,32 +1993,35 @@ class DeepalIntlClient:
         if remaining_charge_time == CHARGE_TIME_SENTINEL:
             remaining_charge_time = None
 
-        # The S07 REST payload reports dcChargeGunConnectStatus=1 and a
-        # dcChargeCurrent that can be the battery current while the car charges
-        # on AC (b3 capture: chargeStatus=1, acChargeCurrent=0,
-        # dcChargeCurrent=5.1). The REST chargeStatus reuses the documented S05
-        # enum (2 = DC connected, 4 = DC charging) but the S07 enum is not
-        # verified, so ``DC_GUN_STATES`` is used provisionally as the only
-        # positive DC evidence. The S07 normalizer does emit a verified bool
-        # from the 0/1 MQTT gun field, so that bool is trusted directly.
-        # Every other REST state keeps the DC-specific fields unknown and the
-        # raw values remain in raw_data; other models keep their mapping.
         dc_gun_value = charge.get("dcChargeGunConnectStatus")
-        dc_confirmed = (
-            not s07
-            or isinstance(dc_gun_value, bool)
-            or parsed_status in DC_GUN_STATES
-        )
-        dc_gun_connected = (
-            _gun_connected(dc_gun_value) if dc_confirmed else None
-        )
+        ac_gun_value = charge.get("acChargeGunConnectStatus")
+        if s07:
+            # ``chargeConStatus`` is the only AC evidence in the REST payload.
+            # With both fields connected it does not say which gun it means.
+            dc_gun_connected = s07_gun_connected(dc_gun_value)
+            ac_gun_connected = s07_gun_connected(
+                con_status if ac_gun_value is None else ac_gun_value
+            )
+            if ac_gun_value is None and ac_gun_connected and dc_gun_connected:
+                ac_gun_connected = None
+            # ``dcChargeCurrent`` is the signed pack current: it is also sent
+            # while AC charging and with the car just switched on (4.9 A), so it
+            # is a DC charging current only during a DC charge.
+            dc_current_valid = (
+                dc_gun_connected is True
+                and s07_rest_charge_is_active(parsed_status) is True
+            )
+        else:
+            dc_gun_connected = _gun_connected(dc_gun_value)
+            ac_gun_connected = _gun_connected_optional(ac_gun_value)
+            dc_current_valid = True
         dc_charge_current = (
             clean_charge_current_magnitude(
                 charge.get("dcChargeCurrent"),
                 "charge.dcChargeCurrent",
                 max_current=max_charge_current,
             )
-            if dc_confirmed
+            if dc_current_valid
             else None
         )
 
@@ -2016,9 +2031,7 @@ class DeepalIntlClient:
             charging_status=str(charge_status) if charge_status is not None else None,
             charger_connected=charger_connected,
             dc_gun_connected=dc_gun_connected,
-            ac_gun_connected=_gun_connected_optional(
-                charge.get("acChargeGunConnectStatus")
-            ),
+            ac_gun_connected=ac_gun_connected,
             charge_current_a=clean_charge_current_magnitude(
                 charge.get("chargeCurrent"),
                 "charge.chargeCurrent",
@@ -2093,7 +2106,11 @@ class DeepalIntlClient:
             rear_left_door_open=door_open(2),
             rear_right_door_open=door_open(3),
             trunk_open=_flag_active(door.get("trunk")),
-            hood_open=_flag_active(door.get("hood")),
+            hood_open=(
+                None
+                if s07 and _as_int(door.get("hood")) in (None, 3)
+                else _flag_active(door.get("hood"))
+            ),
             front_trunk_open=(
                 None
                 if not s07 or door.get("liveFrontTrunk") is None
@@ -2175,20 +2192,22 @@ class DeepalIntlClient:
         defrost = _as_int(hvac.get("defrostStatus"))
         ac_status = hvac.get("acStatus")
         inside_temperature_c = _tenths(hvac.get("insideTemp"))
-        # The S07 live report carries a verified relative-humidity percentage
-        # (22 = 22 %), not the S05 absolute-humidity fixed point. The REST S07
-        # humidity scale remains unverified, so only the normalizer-provided
-        # relative value is used for this model.
+        # The S07 reports relative humidity in percent, not the S05
+        # absolute-humidity fixed point: the live ``innerHumidity`` and the REST
+        # ``insideHumidity`` read the same number (22 = 22 %) on the same car.
         absolute_humidity = (
             None if s07 else _absolute_humidity(hvac.get("insideHumidity"))
         )
-        relative_humidity = (
-            _as_float(hvac.get("relativeHumidity"))
-            if s07
-            else relative_humidity_from_absolute(
+        if s07:
+            relative_humidity = _as_float(hvac.get("relativeHumidity"))
+            if relative_humidity is None:
+                relative_humidity = s07_relative_humidity(
+                    hvac.get("insideHumidity")
+                )
+        else:
+            relative_humidity = relative_humidity_from_absolute(
                 absolute_humidity, inside_temperature_c
             )
-        )
 
         climate = ClimateCondition(
             power_on=(
@@ -2213,8 +2232,8 @@ class DeepalIntlClient:
             high_beam=_lamp(lamp.get("highBeam")),
             low_beam=_lamp(lamp.get("lowBeam")),
             position_lamp=_lamp(lamp.get("positionLamp")),
-            front_fog=_lamp(lamp.get("frontFoglamp")),
-            rear_fog=_lamp(lamp.get("rearFoglamp")),
+            front_fog=_fog(lamp.get("frontFoglamp")),
+            rear_fog=_fog(lamp.get("rearFoglamp")),
             left_turn=_lamp(lamp.get("leftTurn")),
             right_turn=_lamp(lamp.get("rightTurn")),
         )
@@ -2235,8 +2254,6 @@ class DeepalIntlClient:
             if power_status is not None
             else engine_status not in (None, 0)
         )
-
-        location = find_location(raw)
 
         warnings_condition = WarningLightsCondition(
             battery_12v=_as_bool(warnings.get("battery12v")),
@@ -2262,11 +2279,9 @@ class DeepalIntlClient:
             # follow the same rule as the S05 MQTT normalization.
             warnings_condition = WarningLightsCondition()
 
-        return VehicleCondition(
+        condition = VehicleCondition(
             car_id=vehicle_id,
             vin=raw.get("vin") or vin or "",
-            latitude=location[0] if location is not None else None,
-            longitude=location[1] if location is not None else None,
             total_odometer_km=_as_float(status.get("totalMileage")),
             speed_kmh=_as_float(status.get("speed")),
             gear=(
@@ -2298,6 +2313,8 @@ class DeepalIntlClient:
             last_updated_timestamp=last_updated // 1000 if last_updated is not None else None,
             raw_data=raw,
         )
+        apply_location(condition, raw)
+        return condition
 
     MQTT_PROTOCOL_TYPES = frozenset({"MQTT", "SDA-MQTT", "TLV"})
     #: Protocols whose condition is requested over the S05 MQTT exchange.
@@ -2746,9 +2763,7 @@ class DeepalIntlClient:
             vin=vin,
             model_code=result.model_code,
         )
-        location = find_location(result.params)
-        if location is not None:
-            condition.latitude, condition.longitude = location
+        apply_location(condition, result.params)
         condition.mqtt_raw_data = result.params
         condition.condition_source = result.source
         condition.mqtt_variants = result.variants or None
@@ -2883,9 +2898,7 @@ class DeepalIntlClient:
         condition = self.parse_condition(normalized, vehicle_id, vin=vin)
         condition.mqtt_raw_data = payload
         condition.condition_source = "sda-rest"
-        location = find_location(payload, normalized)
-        if location is not None:
-            condition.latitude, condition.longitude = location
+        apply_location(condition, payload, normalized)
         return condition
 
     @staticmethod
@@ -3997,9 +4010,7 @@ class DeepalIntlClient:
             vin=vin,
             model_code=model_code,
         )
-        location = find_location(partial)
-        if location is not None:
-            condition.latitude, condition.longitude = location
+        apply_location(condition, partial)
         condition.mqtt_raw_data = partial
         condition.condition_source = "legacy-mqtt"
         return condition

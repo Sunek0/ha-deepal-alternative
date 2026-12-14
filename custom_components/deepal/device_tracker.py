@@ -1,8 +1,8 @@
 """Vehicle location tracker for the Changan Deepal integration.
 
 The tracker is opt-in (`enable_location`, off by default): the platform is only
-set up when the user enables it. European vehicles currently report no position,
-so the entity may stay unknown until the server exposes one.
+set up when the user enables it. Not every server exposes a position, so the
+entity may stay unknown.
 """
 
 from __future__ import annotations
@@ -21,18 +21,22 @@ from .coordinator import DeepalDataUpdateCoordinator
 from .entity import DeepalEntity, remove_entity_registry_entries
 from .entry_platform import is_international
 from .runtime_data import DeepalConfigEntry
+from .vehicle_model import VEHICLE_PARKED
 
 # Registry key of the tracker entity; the unique id is ``deepal_<car>_location``.
 LOCATION_KEY = "location"
 
 #: A move faster than this is a bad fix, not a drive.
 _MAX_MOVE_KMH = 300.0
-#: While the car is parked and off, any move over this needs confirming.
+#: While the car is parked, any move over this needs confirming.
 _PARKED_HOLD_KM = 1.0
-#: A held place is believed after a minute of agreeing readings.
+#: A held place is believed after fixes there that span a minute of GPS time.
 _CONFIRM_SECONDS = 60.0
 _CONFIRM_KM = 0.2
-#: A gap this long allows a big move without confirmation (sleep, no fix).
+#: One fix that is all the car sends is believed after this long. It outlasts the
+#: half hour a parked S07 sleeps between wake-ups, when a bad fix is replaced.
+_UNCHANGED_FIX_SECONDS = 3600.0
+#: This long without a reading allows a big move without confirmation.
 _LONG_GAP_SECONDS = 600.0
 
 
@@ -56,15 +60,24 @@ class _JumpFilter:
 
     The S07 can put its first fix about 74 km away when it wakes parked (the
     latitude off by 40 arc-minutes). A move faster than ``_MAX_MOVE_KMH`` is
-    held; a move over ``_PARKED_HOLD_KM`` while parked and off needs a minute of
-    agreeing readings. A real drive (moving or in use) is accepted at once.
+    held; a move over ``_PARKED_HOLD_KM`` while parked needs a minute of
+    agreeing fixes. A real drive (moving or in use) is accepted at once, and so
+    is a drive nobody saw when the odometer covers the distance.
+
+    ``at`` is when the position was fixed and ``read_at`` when it was read. A
+    sleeping car keeps serving its last fix, so only new fixes confirm a jump,
+    and the time the car slept does not make a jump plausible. A fix older than
+    the accepted one never replaces it.
     """
 
     def __init__(self) -> None:
         self._last: tuple[float, float] | None = None
         self._last_at = 0.0
+        self._last_read_at = 0.0
+        self._last_odometer: float | None = None
         self._candidate: tuple[float, float] | None = None
         self._candidate_at = 0.0
+        self._candidate_read_at = 0.0
 
     @property
     def last(self) -> tuple[float, float] | None:
@@ -77,51 +90,65 @@ class _JumpFilter:
         longitude: float,
         at: float,
         *,
-        parked: bool | None,
+        read_at: float,
+        parked: bool,
         moving: bool,
+        odometer: float | None = None,
     ) -> tuple[float, float]:
         """Return the position to publish for this reading."""
         position = (latitude, longitude)
+        elapsed = max(0.0, read_at - self._last_read_at)
+        self._last_read_at = read_at
         if self._last is None:
-            self._accept(position, at)
-            return position
-        elapsed = max(0.0, at - self._last_at)
+            return self._accept(position, at, odometer)
+        if at < self._last_at:
+            return self._last
         distance = _distance_km(self._last, position)
-        if moving:
-            self._accept(position, at)
-            return position
+        if moving or self._odometer_covers(distance, odometer):
+            return self._accept(position, at, odometer)
         if parked:
-            if distance <= _PARKED_HOLD_KM:
-                self._accept(position, at)
-                return position
+            allowed = _PARKED_HOLD_KM
+        elif elapsed >= _LONG_GAP_SECONDS:
+            allowed = math.inf
         else:
-            if elapsed >= _LONG_GAP_SECONDS:
-                self._accept(position, at)
-                return position
             allowed = max(_PARKED_HOLD_KM, elapsed / 3600.0 * _MAX_MOVE_KMH)
-            if distance <= allowed:
-                self._accept(position, at)
-                return position
-        if (
-            self._candidate is not None
-            and _distance_km(self._candidate, position) <= _CONFIRM_KM
-            and at - self._candidate_at >= _CONFIRM_SECONDS
-        ):
-            self._accept(position, at)
-            return position
+        if distance <= allowed:
+            return self._accept(position, at, odometer)
         if (
             self._candidate is None
             or _distance_km(self._candidate, position) > _CONFIRM_KM
         ):
             self._candidate = position
             self._candidate_at = at
+            self._candidate_read_at = read_at
+        elif (
+            at - self._candidate_at >= _CONFIRM_SECONDS
+            or read_at - self._candidate_read_at >= _UNCHANGED_FIX_SECONDS
+        ):
+            return self._accept(position, at, odometer)
         return self._last
 
-    def _accept(self, position: tuple[float, float], at: float) -> None:
+    def _odometer_covers(self, distance: float, odometer: float | None) -> bool:
+        """Return whether the car drove far enough to be at the new position."""
+        if odometer is None or self._last_odometer is None:
+            return False
+        driven = odometer - self._last_odometer
+        # The odometer can come in whole kilometres.
+        return driven > 0 and driven >= distance - 1.0
+
+    def _accept(
+        self, position: tuple[float, float], at: float, odometer: float | None
+    ) -> tuple[float, float]:
+        if self._last_odometer is None or (
+            odometer is not None and at != self._last_at
+        ):
+            # An old fix read again says nothing about where the car drove
+            # since, so it keeps the odometer it was first seen with.
+            self._last_odometer = odometer
         self._last = position
         self._last_at = at
         self._candidate = None
-        self._candidate_at = 0.0
+        return position
 
 
 def remove_location_trackers(
@@ -192,8 +219,8 @@ class DeepalLocationTracker(DeepalEntity, TrackerEntity):
             id(cond),
             cond.latitude,
             cond.longitude,
+            cond.location_timestamp,
             cond.vehicle_status,
-            cond.power_status,
             cond.speed_kmh,
             cond.last_updated_timestamp,
         )
@@ -205,17 +232,19 @@ class DeepalLocationTracker(DeepalEntity, TrackerEntity):
             # omits the coordinates; an explicit clear must clear the tracker.
             self._position_cache = (None, None)
             return self._position_cache
-        parked = cond.vehicle_status == 2 and cond.power_status == 0
         moving = (
             (cond.speed_kmh is not None and cond.speed_kmh > 0)
             or cond.vehicle_status == 1
         )
+        fixed_at = cond.location_timestamp or cond.last_updated_timestamp
         self._position_cache = self._jumps.update(
             cond.latitude,
             cond.longitude,
-            time.monotonic(),
-            parked=parked,
+            float(fixed_at or time.time()),
+            read_at=time.monotonic(),
+            parked=cond.vehicle_status == VEHICLE_PARKED,
             moving=moving,
+            odometer=cond.total_odometer_km,
         )
         return self._position_cache
 

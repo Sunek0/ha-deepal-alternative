@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Optional
 
-from .deepal.mqtt import charge_is_active
+from .deepal.mqtt import charge_is_active, s07_rest_charge_is_active
 from .values import as_number
 
 CURRENT = "current"
@@ -37,7 +37,9 @@ _START_FIELDS = ("start", "start_level", "start_range")
 _END_FIELDS = ("end", "end_level", "end_range")
 
 
-def charging_flag(condition: Any, s05: bool | None = None) -> Optional[bool]:
+def charging_flag(
+    condition: Any, s05: bool | None = None, *, s07: bool = False
+) -> Optional[bool]:
     """Return whether a condition reports the car charging (``None`` = unknown).
 
     The S05 reports ``ChrgSts`` as a charging-state enum whose connected-only
@@ -47,10 +49,12 @@ def charging_flag(condition: Any, s05: bool | None = None) -> Optional[bool]:
     are also off. ``s05`` identifies the vehicle model explicitly so a partial
     payload that omitted the charge group, and therefore carries a retained
     ``charging_status`` without the raw ``ChrgSts`` key, keeps the enum
-    semantics. The S07 live path sets ``charging_active`` from the plug
-    evidence; that explicit flag wins over every raw enum. Vehicles that do not
-    report ``ChrgSts`` (the SDA broker, the REST condition) keep the previous
-    any-non-zero behaviour until their enum is confirmed; ``s05=None`` keeps
+    semantics. ``s07`` selects the S07 REST codes, where only 6 is charging, 0
+    and 1 are not, and any other code is unknown. The S07 live path sets
+    ``charging_active`` from the plug and pack-current evidence; that explicit
+    flag wins over every raw enum. Any other vehicle that does not report
+    ``ChrgSts`` (the SDA broker, the REST condition) keeps the previous
+    any-non-zero behaviour until its enum is confirmed; ``s05=None`` keeps
     the raw-payload inference for callers that only have the condition.
     """
     override = getattr(condition.battery, "charging_active", None)
@@ -64,6 +68,8 @@ def charging_flag(condition: Any, s05: bool | None = None) -> Optional[bool]:
         s05 = "ChrgSts" in raw
     if s05:
         return charge_is_active(status)
+    if s07:
+        return s07_rest_charge_is_active(status)
     return str(status) not in ("0", "None")
 
 

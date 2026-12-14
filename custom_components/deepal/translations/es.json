@@ -12,9 +12,6 @@
     "unsupported_hvac_mode": {
       "message": "Modo de climatización no compatible: {mode}"
     },
-    "charge_schedule_unavailable": {
-      "message": "El plan de programación de carga de Deepal no está disponible"
-    },
     "commands_require_international": {
       "message": "Los comandos remotos requieren la plataforma internacional"
     },
@@ -62,9 +59,6 @@
     },
     "charge_schedule_set_outside_off": {
       "message": "No se pudo desactivar el programa de carga: se configuró en la app Deepal o en el coche, y el coche no acepta cambiarlo desde Home Assistant. Desactívalo en la app o en el coche."
-    },
-    "charge_schedule_delete_failed": {
-      "message": "No se pudo borrar el horario de carga: {error}"
     },
     "tlv_probe_unavailable": {
       "message": "La prueba de conexión en tiempo real solo está disponible para vehículos TLV con una sesión de cuenta."
@@ -221,13 +215,13 @@
           "enable_location": "Obtener la ubicación del coche",
           "environment": "Entorno regional"
         },
-        "description": "Ajusta el sondeo y los diagnósticos. El PIN de control habilita los comandos remotos firmados; las opciones de diagnóstico cambian cómo ve la API al cliente, tócalas solo al solucionar problemas.\n\n{diagnostics_status}",
+        "description": "Ajusta el sondeo. El PIN de control habilita los comandos remotos firmados.",
         "data_description": {
           "scan_interval": "Cada cuánto sondea Home Assistant el vehículo y lee la condición de la app, en segundos (30-3600). La sesión MQTT viva sigue entregando reportes entre medias.",
           "control_pin": "PIN de control remoto de My Changan. Necesario para bloquear/desbloquear, mover las ventanillas o abrir el maletero.",
           "wake": "Despertar un vehículo MQTT dormido antes de actualizar o enviar un comando con PIN. Activado por defecto; desactívalo para cuidar la batería de 12 V si actualizas muy a menudo.",
           "mqtt_live_session": "Mantén una conexión MQTT abierta para los vehículos MQTT para que sus reportes lleguen a Home Assistant en segundos. Activado por defecto; desactívalo para volver al sondeo.",
-          "enable_location": "Solicita y expone la posición del coche. No todos los servidores regionales la envían: una pasarela europea puede omitirla, mientras que el S07 de la ASEAN la devuelve por REST cuando el servicio de ubicación está activado. El rastreador queda desconocido cuando el servidor no informa de una posición.",
+          "enable_location": "Solicita y expone la posición del coche. No todos los servidores regionales la envían, actualmente la pasarela europea solo la soporta para el S07. El rastreador queda desconocido cuando el servidor no informa de una posición.",
           "environment": "Conjunto de gateways regionales para la API internacional. Europa por defecto."
         },
         "sections": {
@@ -241,7 +235,7 @@
             },
             "data_description": {
               "enable_diagnostics_capture": "Escribe cada petición/respuesta REST y cada intercambio MQTT en la carpeta de diagnóstico, con tokens, claves, VIN, email, teléfono, PIN, identificadores y ubicación ocultos. Actívalo solo al solucionar problemas.",
-              "diagnostics_action": "Selecciona una acción y pulsa Guardar. Las opciones también se guardan. El enlace de descarga sigue disponible en el estado de arriba.",
+              "diagnostics_action": "Selecciona una acción y pulsa Guardar. Las opciones también se guardan.\n\n{diagnostics_status}",
               "diagnostics_confirm_delete": "Obligatorio para borrar todos los archivos de captura de esta entrada. No se puede deshacer."
             }
           }
@@ -382,7 +376,11 @@
         "name": "Capacidad del depósito de combustible"
       },
       "vehicle_status": {
-        "name": "Estado del vehículo"
+        "name": "Estado del vehículo",
+        "state": {
+          "in_use": "En uso",
+          "parked": "Aparcado"
+        }
       },
       "power_status": {
         "name": "Estado de alimentación",

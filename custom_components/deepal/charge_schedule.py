@@ -541,10 +541,9 @@ async def _async_set_phev_schedule(
             coordinator.async_set_updated_data(data)
         return "noop"
     try:
-        if real_ids:
-            await _delete_plans_verified(
-                coordinator, vehicle, real_ids, start, end, raise_errors=True
-            )
+        await _delete_plans_verified(
+            coordinator, vehicle, real_ids, start, end, raise_errors=True
+        )
     except (HomeAssistantError, DeepalError) as err:
         # Never fall through to add-plan here: it would create an enabled plan
         # instead of switching the schedule off.
@@ -703,6 +702,10 @@ async def async_set_charge_schedule(
                 await _add_plan()
             return strategy, command_time_zone
 
+        if enabled:
+            # Before the deletes below: a rejected window must leave the plan
+            # the car already has untouched.
+            _check_plan_interval(start, end)
         active_plan_ids = _active_plan_ids(condition, plans)
         if not active_plan_ids and not enabled and wait_for_plan:
             # A switch-off issued right after an add can arrive before the app
@@ -738,7 +741,6 @@ async def async_set_charge_schedule(
                 current_end,
             )
         if enabled:
-            _check_plan_interval(start, end)
             strategy = "add-plan"
             await coordinator.async_execute_command(
                 vehicle.car_id,

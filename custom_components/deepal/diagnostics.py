@@ -4,13 +4,14 @@ The report is meant to make telemetry discovery possible from Home Assistant
 alone: it contains the mapped telemetry, the raw payloads the vehicle sent and
 the MQTT parameters no entity consumes yet. Credentials, personal identifiers
 and location-like values are redacted case-insensitively at any depth with the
-shared SDK redaction key model (`deepal.redact`), and the device segment of
-MQTT topics is masked.
+shared SDK redaction key model (`deepal.redact`), the device segment of MQTT
+topics is masked, and vehicle ids and VINs are replaced with a per-report alias.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from homeassistant.components.diagnostics import REDACTED
@@ -19,13 +20,17 @@ from homeassistant.core import HomeAssistant
 from .deepal import VehicleCondition
 from .deepal.mqtt import unmapped_s05_keys, unmapped_s07_keys
 from .vehicle_model import is_s07
-from .deepal.redact import is_sensitive_key
+from .deepal.redact import is_sensitive_key, redact_identifier_field
 from .diagnostics_capture import async_capture_summary
 from .runtime_data import DeepalConfigEntry
 
 #: `$vdp/<did>/...` MQTT topic strings: the device segment is masked wherever a
 #: topic appears in the report.
 _VDP_TOPIC = re.compile(r"^\$vdp/[^/]+")
+
+#: Shorter identifiers would match unrelated text and numbers, so they are only
+#: replaced when they are a whole dictionary key.
+_MIN_IDENTIFIER_LENGTH = 5
 
 
 def _redact_string(value: str) -> str:
@@ -35,23 +40,73 @@ def _redact_string(value: str) -> str:
     return value
 
 
-def _redact(value: Any) -> Any:
-    """Return a redacted, report-safe copy of ``value``."""
-    if isinstance(value, dict):
-        return {
-            key: REDACTED if is_sensitive_key(key) else _redact(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_redact(item) for item in value]
-    if isinstance(value, str):
-        return _redact_string(value)
-    return value
+def _vehicle_aliases(
+    vehicles: list[Any], conditions: dict[str, VehicleCondition]
+) -> dict[str, str]:
+    """Map every vehicle id and VIN to the alias of its vehicle."""
+    car_ids = dict.fromkeys([*(vehicle.car_id for vehicle in vehicles), *conditions])
+    aliases = {
+        car_id: f"vehicle_{number}" for number, car_id in enumerate(car_ids, start=1)
+    }
+    vins = [(vehicle.vin, vehicle.car_id) for vehicle in vehicles]
+    vins += [(condition.vin, car_id) for car_id, condition in conditions.items()]
+    for vin, car_id in vins:
+        if vin:
+            aliases.setdefault(vin, aliases[car_id])
+    return aliases
 
 
-def _vehicle_data(vehicle: Any) -> dict[str, Any]:
+def _redactor(aliases: dict[str, str]) -> Callable[[Any], Any]:
+    """Return the function that makes a report-safe copy of a value.
+
+    It runs over the finished report, so a new section cannot expose an
+    identifier by using it as a key or by quoting it in an error text.
+    """
+    searchable = {
+        identifier: alias
+        for identifier, alias in aliases.items()
+        if len(identifier) >= _MIN_IDENTIFIER_LENGTH
+    }
+    # Longest first: an identifier can be the beginning of another one. Without
+    # identifiers the pattern must match nothing, not the empty text.
+    longest_first = sorted(searchable, key=len, reverse=True)
+    pattern = re.compile("|".join(map(re.escape, longest_first)) or r"(?!)")
+
+    def _text(value: str) -> str:
+        return pattern.sub(
+            lambda match: searchable[match[0]], _redact_string(value)
+        )
+
+    def _key(key: Any) -> Any:
+        if not isinstance(key, str):
+            return key
+        return aliases.get(key) or _text(key)
+
+    def _redact(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                _key(key): (
+                    REDACTED
+                    if is_sensitive_key(key)
+                    else _redact(redact_identifier_field(key, item))
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [_redact(item) for item in value]
+        if isinstance(value, str):
+            return _text(value)
+        if isinstance(value, int):
+            return searchable.get(str(value), value)
+        return value
+
+    return _redact
+
+
+def _vehicle_data(vehicle: Any, alias: str) -> dict[str, Any]:
     """Serialize one vehicle summary."""
     return {
+        "alias": alias,
         "car_id": vehicle.car_id,
         "vin": vehicle.vin,
         "series_name": vehicle.series_name,
@@ -98,6 +153,7 @@ async def async_get_config_entry_diagnostics(
     """Return diagnostics for a Deepal config entry."""
     coordinator = entry.runtime_data.coordinator
     conditions: dict[str, VehicleCondition] = coordinator.data or {}
+    aliases = _vehicle_aliases(coordinator.vehicles, conditions)
 
     capabilities: dict[str, Any] = {}
     for vehicle in coordinator.vehicles:
@@ -123,7 +179,10 @@ async def async_get_config_entry_diagnostics(
     live_session = live_session_lookup() if callable(live_session_lookup) else None
 
     report = {
-        "vehicles": [_vehicle_data(vehicle) for vehicle in coordinator.vehicles],
+        "vehicles": [
+            _vehicle_data(vehicle, aliases[vehicle.car_id])
+            for vehicle in coordinator.vehicles
+        ],
         "config_entry_data": dict(entry.data),
         "config_entry_options": dict(entry.options),
         "capabilities": capabilities,
@@ -192,4 +251,4 @@ async def async_get_config_entry_diagnostics(
         ),
     }
     report["diagnostics_capture"] = await async_capture_summary(hass, entry)
-    return _redact(report)
+    return _redactor(aliases)(report)

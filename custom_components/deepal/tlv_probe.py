@@ -101,7 +101,6 @@ def _write_private(path: Path, text: str) -> None:
 
 def _report_text(
     hass: HomeAssistant,
-    entry: DeepalConfigEntry,
     vehicle: Any,
     report: dict[str, Any],
     summary: dict[str, Any],
@@ -115,7 +114,6 @@ def _report_text(
         "ha_version": (
             getattr(getattr(hass, "config", None), "version", "") or HA_VERSION
         ),
-        "entry_title": getattr(entry, "title", ""),
         "vehicle": _vehicle_summary(vehicle),
         "probe_seconds": report.get("seconds"),
     }
@@ -141,7 +139,7 @@ async def async_write_probe_report(
     await hass.async_add_executor_job(_ensure_directory, directory)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
     path = directory / f"{TLV_PROBE_PREFIX}{stamp}.jsonl"
-    text = _report_text(hass, entry, vehicle, report, summary)
+    text = _report_text(hass, vehicle, report, summary)
     await hass.async_add_executor_job(_write_private, path, text)
     return path
 

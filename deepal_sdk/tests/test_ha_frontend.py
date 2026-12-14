@@ -6,6 +6,10 @@ resource calls. The card itself is checked through the generated bundle and its
 source modules; no browser is required.
 """
 
+# The imports below must follow ``pytest.importorskip`` and the ``sys.path``
+# bootstrap, so they intentionally are not at the top of the module.
+# ruff: noqa: E402
+
 import json
 import re
 import shutil
@@ -696,15 +700,6 @@ def test_card_renderer_keeps_the_documented_layer_order() -> None:
 
     assert positions == sorted(positions)
     assert "outlines.push(layers[`door_${position}_outline`]);" in source
-
-
-def test_spanish_lock_label_is_centralizado() -> None:
-    """The Spanish vitals label reads 'Cierre centralizado'."""
-    texts = json.loads(
-        (SRC.parent / "texts" / "es.json").read_text(encoding="utf-8")
-    )
-
-    assert texts["central_lock"] == "Cierre centralizado"
 
 
 def test_card_texts_cover_the_integration_languages() -> None:

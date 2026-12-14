@@ -478,7 +478,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: DeepalConfigEntry) -> bo
     # happens once per Home Assistant run, even with several entries.
     await async_register_frontend(hass)
 
-    platforms = _platforms(entry)
     _LOGGER.debug(
         "Deepal setting up platforms: %s", [platform.value for platform in platforms]
     )

@@ -26,8 +26,8 @@ from .vehicle_model import (
     is_s05,
     is_s05_phev,
     is_s07,
-    supports_charge_plan,
     uses_s05_charge_enum,
+    uses_s07_charge_codes,
 )
 
 # Coordinator is used to centralize the data updates
@@ -49,9 +49,6 @@ PHEV_UNSUPPORTED_BINARY_SENSOR_KEYS = frozenset(
         "warning_coolant_temperature",
     }
 )
-
-# Charge-schedule entities exist only on models with the schedule option.
-CHARGE_SCHEDULE_BINARY_SENSOR_KEYS = frozenset({"charge_schedule_enabled"})
 
 # Front boot (frunk) telemetry is an S07 live signal; other models do not report
 # the ``energytrunk`` key and would keep the entity unknown forever.
@@ -88,16 +85,12 @@ def build_binary_sensors(
     s05 = is_s05(vehicle)
     s07 = is_s07(vehicle)
     phev = is_s05_phev(vehicle)
-    schedule = supports_charge_plan(vehicle)
     entities.extend(
         DeepalBinarySensor(coordinator, vehicle, description)
         for description in BINARY_SENSORS
         if (international or not description.international_only)
         and not (s05 and description.key in S05_UNSUPPORTED_BINARY_SENSOR_KEYS)
         and not (phev and description.key in PHEV_UNSUPPORTED_BINARY_SENSOR_KEYS)
-        and not (
-            not schedule and description.key in CHARGE_SCHEDULE_BINARY_SENSOR_KEYS
-        )
         and not (
             not s07 and description.key in S07_BINARY_SENSOR_KEYS
         )
@@ -149,10 +142,6 @@ async def async_setup_entry(
         if is_s05_phev(vehicle):
             _remove_binary_entities(
                 registry, vehicle, PHEV_UNSUPPORTED_BINARY_SENSOR_KEYS
-            )
-        if not supports_charge_plan(vehicle):
-            _remove_binary_entities(
-                registry, vehicle, CHARGE_SCHEDULE_BINARY_SENSOR_KEYS
             )
         entities.extend(build_binary_sensors(coordinator, vehicle))
 
@@ -302,7 +291,9 @@ def _seat_level_on(position: str, field: str) -> Callable[[Any, Any], bool | Non
 def _charging(condition: Any, vehicle: Any) -> bool | None:
     if uses_s05_charge_enum(vehicle, condition):
         return charging_flag(condition, True)
-    return charging_flag(condition)
+    return charging_flag(
+        condition, s07=uses_s07_charge_codes(vehicle, condition)
+    )
 
 
 # The coordinator tracks charging sessions for every platform, so the sensor

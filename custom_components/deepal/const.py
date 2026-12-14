@@ -3,31 +3,6 @@
 import json
 from pathlib import Path
 
-try:  # Home Assistant 2026.4 and later expose the density unit enum.
-    from homeassistant.const import UnitOfDensity
-
-    DENSITY_MICROGRAMS_PER_CUBIC_METER = (
-        UnitOfDensity.MICROGRAMS_PER_CUBIC_METER
-    )
-    DENSITY_GRAMS_PER_CUBIC_METER = UnitOfDensity.GRAMS_PER_CUBIC_METER
-except ImportError:  # Home Assistant 2026.3 only ships the legacy constant.
-    from homeassistant.const import (
-        CONCENTRATION_GRAMS_PER_CUBIC_METER,
-        CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
-    )
-
-    DENSITY_MICROGRAMS_PER_CUBIC_METER = CONCENTRATION_MICROGRAMS_PER_CUBIC_METER
-    DENSITY_GRAMS_PER_CUBIC_METER = CONCENTRATION_GRAMS_PER_CUBIC_METER
-
-try:  # Home Assistant 2026.7 and later expose the ratio unit enum.
-    from homeassistant.const import UnitOfRatio
-
-    PERCENTAGE_UNIT = UnitOfRatio.PERCENTAGE
-except ImportError:  # Home Assistant 2026.3-2026.6 only ship the string.
-    from homeassistant.const import PERCENTAGE
-
-    PERCENTAGE_UNIT = PERCENTAGE
-
 DOMAIN = "deepal"
 
 #: Raw power states that the power-status sensor displays as on. The reference
@@ -107,8 +82,8 @@ def resolve_environment(country: str, environment: str | None) -> str:
     return environment
 
 
-# Vehicle location: opt-in and off by default (European vehicles currently do
-# not report a position; the option targets servers that expose it).
+# Vehicle location: opt-in and off by default (not every server exposes a
+# position).
 DEFAULT_ENABLE_LOCATION = False
 
 # Vehicle wake (MQTT): an explicit refresh wakes a stale car, throttled so

@@ -1,6 +1,6 @@
 """Deepal SDK Data Models."""
 
-from deepal.models.auth import AuthToken, UserProfile
+from deepal.models.auth import AuthToken
 from deepal.models.command import CommandResult, CommandResultStatus
 from deepal.models.digital_key import (
     DIGITAL_KEY_FUNCTION_CODE,
@@ -38,7 +38,6 @@ from deepal.models.vehicle import (
 
 __all__ = [
     "AuthToken",
-    "UserProfile",
     "CommandResult",
     "CommandResultStatus",
     "DIGITAL_KEY_FUNCTION_CODE",

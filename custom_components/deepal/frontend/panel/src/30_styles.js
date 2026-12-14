@@ -83,7 +83,6 @@ const PANEL_CSS = `
 
 .segment ha-icon { --mdc-icon-size: 18px; }
 
-.center { display: flex; justify-content: center; }
 
 /* --- Sections ---------------------------------------------------------- */
 
@@ -112,12 +111,6 @@ const PANEL_CSS = `
   letter-spacing: 0.01em;
   color: var(--dp-text-2);
   text-transform: uppercase;
-}
-
-.section-note {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--dp-text-2);
 }
 
 /* --- Chips ------------------------------------------------------------- */
@@ -382,11 +375,6 @@ const PANEL_CSS = `
   .stage-climate .air { animation: none; }
 }
 .stage-charging { aspect-ratio: 3 / 2; }
-.stage-seats {
-  aspect-ratio: 3 / 4;
-  max-width: 460px;
-  margin: 0 auto;
-}
 /* Front-seat crop used by the vehicle dialog. The image is larger than the
    stage and offset so the front seats and the steering wheel fill it. */
 .stage-seat-map {
@@ -420,16 +408,6 @@ const PANEL_CSS = `
   width: 100%;
   height: 100%;
   object-fit: contain;
-}
-
-/* The seat wind clip is a partial overlay: its placement over the seats
-   picture is approximate and tuned here. */
-.stage-seats .anim-slot {
-  inset: auto;
-  left: 18%;
-  top: 20%;
-  width: 62%;
-  height: 58%;
 }
 
 .stage img {
@@ -1168,19 +1146,6 @@ deepal-card-settings { display: block; width: 100%; }
   overflow-y: auto;
 }
 
-.modal-columns {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: var(--dp-space-lg);
-}
-
-.modal-col {
-  display: flex;
-  flex-direction: column;
-  gap: var(--dp-space-md);
-  min-width: 0;
-}
-
 .modal-section {
   display: flex;
   flex-direction: column;
@@ -1317,7 +1282,6 @@ deepal-card-settings { display: block; width: 100%; }
 /* --- Narrow layouts ---------------------------------------------------- */
 
 @media (max-width: 600px) {
-  .vitals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .steppers { grid-template-columns: 1fr; }
@@ -1339,7 +1303,6 @@ deepal-card-settings { display: block; width: 100%; }
   .modal-tabs .segment { gap: 4px; padding: 6px 4px; font-size: 12px; }
   .modal-tabs .segment ha-icon { --mdc-icon-size: 16px; }
   .modal-body { padding-bottom: calc(var(--dp-space-xl) + env(safe-area-inset-bottom, 0px)); }
-  .modal-columns { grid-template-columns: minmax(0, 1fr); }
 
 .settings-sheet { padding: 0; align-items: stretch; }
   .settings-panel { width: 100%; max-height: 100vh; max-height: 100dvh; border-radius: 0; }
@@ -1347,7 +1310,6 @@ deepal-card-settings { display: block; width: 100%; }
   .settings-body { padding-bottom: calc(48px + env(safe-area-inset-bottom, 0px)); }
 }
 
-:host([narrow]) .vitals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :host([narrow]) .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :host([narrow]) .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :host([narrow]) .steppers { grid-template-columns: 1fr; }

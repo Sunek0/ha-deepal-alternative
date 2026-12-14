@@ -64,6 +64,15 @@ def test_charging_flag_keeps_the_s05_semantics_for_a_retained_state():
     assert charging_flag(_condition("9", None), s05=True) is None
 
 
+def test_charging_flag_only_counts_the_s07_charging_code():
+    assert charging_flag(_condition("6"), s07=True) is True
+    for status in ("0", "1"):
+        assert charging_flag(_condition(status), s07=True) is False
+    # An S05 charging state is not an S07 code.
+    for status in ("2", "3", "4"):
+        assert charging_flag(_condition(status), s07=True) is None
+
+
 def test_charging_flag_explicit_non_s05_keeps_the_legacy_rule():
     assert charging_flag(_condition("2", {"ChrgSts": 2}), s05=False) is True
     assert charging_flag(_condition("0", {"ChrgSts": 0}), s05=False) is False

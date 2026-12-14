@@ -1,5 +1,9 @@
 """Home Assistant-side tests for the TLV MQTT probe."""
 
+# The imports below must follow ``pytest.importorskip`` and the ``sys.path``
+# bootstrap, so they intentionally are not at the top of the module.
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import asyncio
@@ -110,6 +114,8 @@ async def test_tlv_probe_report_is_redacted(tmp_path: Path) -> None:
     assert "car-1" not in text
     assert "LS5AXXXXX123456" not in text
     assert "token" not in text.lower()
+    # The entry title defaults to the car nickname.
+    assert "Volt S007" not in text
     assert path.name.startswith("deepal_tlv_probe_")
 
 

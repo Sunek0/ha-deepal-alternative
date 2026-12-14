@@ -34,6 +34,7 @@ def _condition() -> VehicleCondition:
     condition = VehicleCondition(car_id="car-1", vin="SECRETVIN", raw_data={"x": 1})
     condition.latitude = 37.5
     condition.longitude = 23.7
+    condition.location_timestamp = 1767323045
     condition.warnings.abs = False
     condition.warnings.battery_12v = True
     condition.battery.charge_schedule_start = "0000"
@@ -52,6 +53,7 @@ def test_snapshot_round_trip_keeps_last_known_state():
     assert restored.warnings.battery_12v is True
     assert restored.warnings.tpms is None  # never reported stays unknown, not False
     assert (restored.latitude, restored.longitude) == (37.5, 23.7)
+    assert restored.location_timestamp == 1767323045
     assert restored.battery.charge_schedule_start == "0000"
     assert restored.battery.charge_schedule_end is None
     assert restored.total_odometer_km == 2846.0
@@ -73,6 +75,7 @@ def test_snapshot_can_omit_the_location():
 
     assert "latitude" not in text
     assert "longitude" not in text
+    assert "location_timestamp" not in text
     restored = snapshot.conditions_from_snapshot(VehicleCondition, stored)["car-1"]
     assert restored.latitude is None
     assert restored.longitude is None
@@ -104,3 +107,39 @@ def test_empty_conditions_snapshot():
 )
 def test_charge_is_active_for_the_not_charging_text(state, expected):
     assert charge_is_active(state) is expected
+
+
+def test_unplugged_holds_survive_the_json_round_trip():
+    stored = json.loads(
+        json.dumps(
+            {
+                snapshot.SNAPSHOT_UNPLUGGED_HOLDS: {
+                    "car-1": {
+                        "before_remaining": 89,
+                        "rest_charge": (6, 3, 1, 89),
+                        "estimate_refreshed": True,
+                    },
+                    "car-2": {"before_remaining": None, "rest_charge": None},
+                    "broken": "x",
+                }
+            }
+        )
+    )
+
+    assert snapshot.unplugged_holds_from_snapshot(stored) == {
+        "car-1": {
+            "before_remaining": 89,
+            "rest_charge": (6, 3, 1, 89),
+            "estimate_refreshed": True,
+        },
+        "car-2": {
+            "before_remaining": None,
+            "rest_charge": None,
+            "estimate_refreshed": False,
+        },
+    }
+
+
+def test_unreadable_unplugged_holds_are_ignored():
+    for stored in (None, [], {}, {snapshot.SNAPSHOT_UNPLUGGED_HOLDS: ["car-1"]}):
+        assert snapshot.unplugged_holds_from_snapshot(stored) == {}

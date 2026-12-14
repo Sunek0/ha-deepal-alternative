@@ -12,9 +12,6 @@
     "unsupported_hvac_mode": {
       "message": "Nicht unterstützter Klimamodus: {mode}"
     },
-    "charge_schedule_unavailable": {
-      "message": "Der Deepal-Ladezeitplan ist nicht verfügbar"
-    },
     "commands_require_international": {
       "message": "Fernbefehle erfordern die internationale Plattform"
     },
@@ -62,9 +59,6 @@
     },
     "charge_schedule_set_outside_off": {
       "message": "Der Ladeplan konnte nicht ausgeschaltet werden: Er wurde in der Deepal-App oder im Auto festgelegt, und das Auto lässt keine Änderung aus Home Assistant zu. Schalte ihn in der App oder im Auto aus."
-    },
-    "charge_schedule_delete_failed": {
-      "message": "Der Ladezeitplan konnte nicht gelöscht werden: {error}"
     },
     "tlv_probe_unavailable": {
       "message": "Der Echtzeitverbindungstest ist nur für TLV-Fahrzeuge mit einer Kontositzung verfügbar."
@@ -221,13 +215,13 @@
           "enable_location": "Fahrzeugstandort abrufen",
           "environment": "Regionale Umgebung"
         },
-        "description": "Passe Abfrage und Diagnose an. Die Steuer-PIN aktiviert signierte Fernbefehle; die Diagnoseoptionen ändern, wie die API den Client sieht, und sollten nur bei der Fehlersuche angepasst werden.\n\n{diagnostics_status}",
+        "description": "Passe die Abfrage an. Die Steuer-PIN aktiviert signierte Fernbefehle.",
         "data_description": {
           "scan_interval": "Wie oft Home Assistant das Fahrzeug abfragt und die App-Bedingung liest, in Sekunden (30-3600). Die Live-MQTT-Sitzung liefert Berichte dazwischen.",
           "control_pin": "Fernsteuerungs-PIN aus My Changan. Erforderlich zum Ver- und Entriegeln, Bewegen der Fenster oder Öffnen des Kofferraums.",
           "wake": "Weckt ein schlafendes MQTT-Fahrzeug vor dem Aktualisieren oder vor PIN-Befehlen. Standardmäßig aktiviert; deaktivieren, um die 12-V-Batterie zu schonen, wenn sehr häufig aktualisiert wird.",
           "mqtt_live_session": "Hält eine MQTT-Verbindung für MQTT-Fahrzeuge offen, damit ihre Berichte Home Assistant in Sekunden erreichen. Standardmäßig aktiviert; deaktivieren, um zum Polling zurückzukehren.",
-          "enable_location": "Fordert und zeigt die Position des Fahrzeugs an. Nicht jeder regionale Server meldet sie: Ein europäisches Gateway kann sie auslassen, während das ASEAN-S07 sie per REST liefert, wenn der Standortdienst aktiviert ist. Der Tracker bleibt unbekannt, wenn der Server keine Position meldet.",
+          "enable_location": "Fordert und zeigt die Position des Fahrzeugs an. Nicht jeder regionale Server meldet sie, derzeit unterstützt das europäische Gateway sie nur für den S07. Der Tracker bleibt unbekannt, wenn der Server keine Position meldet.",
           "environment": "Regionales Gateway-Set für die internationale API. Standardmäßig Europa."
         },
         "sections": {
@@ -241,7 +235,7 @@
             },
             "data_description": {
               "enable_diagnostics_capture": "Schreibt jede REST-Anfrage/-Antwort und jeden MQTT-Austausch in das Diagnoseverzeichnis, mit ausgeblendeten Token, Schlüsseln, VIN, E-Mail, Telefon, PIN, Identifikatoren und Standort. Nur bei der Fehlersuche aktivieren.",
-              "diagnostics_action": "Wähle eine Aktion und drücke Speichern. Die Optionen werden ebenfalls gespeichert. Der Download-Link bleibt oben im Status verfügbar.",
+              "diagnostics_action": "Wähle eine Aktion und drücke Speichern. Die Optionen werden ebenfalls gespeichert.\n\n{diagnostics_status}",
               "diagnostics_confirm_delete": "Erforderlich, um alle Aufzeichnungsdateien dieser Instanz zu löschen. Das kann nicht rückgängig gemacht werden."
             }
           }
@@ -382,7 +376,11 @@
         "name": "Kraftstofftank-Kapazität"
       },
       "vehicle_status": {
-        "name": "Fahrzeugstatus"
+        "name": "Fahrzeugstatus",
+        "state": {
+          "in_use": "In Benutzung",
+          "parked": "Geparkt"
+        }
       },
       "power_status": {
         "name": "Leistungsstatus",

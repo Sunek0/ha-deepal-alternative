@@ -96,7 +96,6 @@ MQTT_SDA_PROBE_GRACE = 3.0
 LOGIN_PUB_TOPIC_TEMPLATE = "$vdp/%s/client/loginout"
 LOGIN_SUB_TOPIC_TEMPLATE = "$vdp/%s/server/loginout"
 EVENT_SUB_TOPIC_TEMPLATE = "$vdp/%s/%s/server/event"
-EVENT_3D_SUB_TOPIC_TEMPLATE = "$vdp/%s/%s-3D/server/event"
 PROPERTIES_SET_TOPIC_TEMPLATE = "$vdp/%s/properties/set/req"
 
 # Command channels the one-shot telemetry exchange never consumes.
@@ -1972,6 +1971,18 @@ AC_GUN_STATES = frozenset(
 #: States that mean the DC gun is plugged in (charging or only connected).
 DC_GUN_STATES = frozenset({CHARGE_STATE_DC_CONNECTED, CHARGE_STATE_DC_CHARGING})
 
+# Charge codes of the S07 REST condition, from captures of an Australian S07.
+# They are not the S05 ``ChrgSts`` states above: AC charging reports ``6`` with
+# ``chargeConStatus=3``; a car that is not charging reports ``1`` with both
+# connection fields at ``1``, even while switched on; and ``0`` (charge
+# complete) is also sent after a drive with nothing plugged in. The live MQTT
+# guns use ``0``/``1`` instead and are normalized to booleans.
+S07_REST_CHARGE_COMPLETE = 0
+S07_REST_NOT_CHARGING = 1
+S07_REST_CHARGING = 6
+S07_REST_GUN_DISCONNECTED = 1
+S07_REST_GUN_CONNECTED = 3
+
 # No S05 charging current can approach this: the reference car sent 2538 in
 # BattDCChrgInCurr while parked after a DC session whose history showed real
 # amperes (0 -> 60 -> 0 -> 2538), so a reading outside 0..MAX_CHARGE_CURRENT_A
@@ -2206,6 +2217,35 @@ def charge_is_active(value: Any) -> Optional[bool]:
     """Return whether a charging state means the car is charging (None = unknown)."""
     state = charge_state(value)
     return None if state is None else state in CHARGING_STATES
+
+
+def s07_rest_charge_is_active(value: Any) -> Optional[bool]:
+    """Return whether an S07 REST ``chargeStatus`` means charging.
+
+    Only the codes seen on real cars are decoded; any other value is unknown.
+    """
+    status = _as_int(value)
+    if status == S07_REST_CHARGING:
+        return True
+    if status in (S07_REST_CHARGE_COMPLETE, S07_REST_NOT_CHARGING):
+        return False
+    return None
+
+
+def s07_gun_connected(value: Any) -> Optional[bool]:
+    """Return whether an S07 gun field means connected (None = unknown).
+
+    Accepts the REST codes and the booleans the live normalizer already
+    resolved from the ``0``/``1`` MQTT guns.
+    """
+    if isinstance(value, bool):
+        return value
+    code = _as_int(value)
+    if code == S07_REST_GUN_CONNECTED:
+        return True
+    if code in (0, S07_REST_GUN_DISCONNECTED):
+        return False
+    return None
 
 
 def clean_charge_current(value: Any, field: str = "chargeCurrent") -> Optional[float]:
@@ -2661,6 +2701,44 @@ S07_MAX_SPEED_KMH = 300.0
 # Per-field no-reading sentinels the S07 modules publish while the car is awake.
 S07_NO_READING_VALUE = 3
 S07_PM25_SENTINEL = 1023.0
+#: An awake S07 reports every 30 seconds. After this long without a report the
+#: car or the session stopped, and REST may know something newer.
+S07_LIVE_STALE_SECONDS = 300.0
+#: Signals a partial report must not repeat after such a gap: the car can be
+#: unplugged, charged, driven or aired meanwhile. Body states are kept.
+S07_VOLATILE_KEYS: frozenset[str] = frozenset(
+    {
+        # Plug and charge
+        "acChargeGunConnectionState",
+        *S05_DC_GUN_KEYS,
+        "obcChrgInpAcI",
+        "remainChargeTime",
+        "chargDeltMins",
+        # Battery
+        "soc",
+        "socDsp",
+        "remainPower",
+        "remainedPowerMile",
+        "totalResidualMileage",
+        "totalVoltage",
+        "totalCurrent",
+        # Drive
+        "carStatus",
+        "vehicleSpeed",
+        # Cabin
+        "vehicleTemperature",
+        "innerHumidity",
+        "frontReqWindLevel",
+        "airConditioningHairRatings",
+        # Position
+        "lat",
+        "latitude",
+        "lng",
+        "lon",
+        "longitude",
+        "gpsTime",
+    }
+)
 
 
 def _s07_speed(value: Any) -> Optional[float]:
@@ -2720,11 +2798,11 @@ def _s07_inside_temperature(value: Any) -> Optional[float]:
     return None
 
 
-def _s07_relative_humidity(value: Any) -> Optional[float]:
+def s07_relative_humidity(value: Any) -> Optional[float]:
     """Return the S07 cabin humidity in percent.
 
-    The verified S07 report uses the same percent scale as the REST
-    ``insideHumidity`` (22 = 22 %). Values above 100 are read as tenths of a
+    The live ``innerHumidity`` and the REST ``insideHumidity`` use the same
+    percent scale (22 = 22 %). Values above 100 are read as tenths of a
     percent, matching the reference implementation; zero and values that stay
     outside 0-100 are unknown.
     """
@@ -2806,7 +2884,7 @@ def normalize_s07_params(
         params.get("vehicleTemperature")
     )
     hvac["insideHumidity"] = None
-    hvac["relativeHumidity"] = _s07_relative_humidity(
+    hvac["relativeHumidity"] = s07_relative_humidity(
         params.get("innerHumidity")
     )
     # environmentalTemp (155) is not the outside temperature.

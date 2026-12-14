@@ -14,6 +14,7 @@ from pathlib import Path
 
 from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
+from homeassistant.components.lovelace.const import LOVELACE_DATA
 from homeassistant.core import HomeAssistant
 
 from .const import (
@@ -39,12 +40,6 @@ def _resource_collection(hass: HomeAssistant):
     The collection is missing (or has no ``async_create_item``) when the
     dashboard resources are managed in YAML mode.
     """
-    try:
-        from homeassistant.components.lovelace.const import (  # noqa: PLC0415
-            LOVELACE_DATA,
-        )
-    except ImportError:
-        return None
     data = hass.data.get(LOVELACE_DATA)
     resources = getattr(data, "resources", None)
     if resources is None or not hasattr(resources, "async_create_item"):
@@ -77,13 +72,7 @@ async def _async_register_resource(hass: HomeAssistant) -> None:
             # The version query is the cache buster. Keep the resource entry
             # but move it to the current bundle URL after an update; otherwise
             # the browser can keep serving the previous module from cache.
-            if hasattr(resources, "async_update_item"):
-                await resources.async_update_item(item["id"], {"url": resource_url})
-            else:
-                await resources.async_delete_item(item["id"])
-                await resources.async_create_item(
-                    {"res_type": "module", "url": resource_url}
-                )
+            await resources.async_update_item(item["id"], {"url": resource_url})
             return
         await resources.async_create_item(
             {"res_type": "module", "url": resource_url}

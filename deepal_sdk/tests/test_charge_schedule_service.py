@@ -285,6 +285,46 @@ async def test_bev_disable_deletes_the_active_plan_without_adding() -> None:
 
 
 @pytest.mark.asyncio
+async def test_bev_short_window_keeps_the_active_plan() -> None:
+    client = FakeClient()
+    plans = [
+        {"planId": 99, "isValid": 1, "startTime": "0000", "endTime": "0100"},
+    ]
+    hass, coordinator = _hass(
+        _vehicle("SC6464AAKBEV"), _condition(plans, plan_id="99"), client
+    )
+
+    with pytest.raises(HomeAssistantError) as err:
+        await services._async_handle_set_charge_schedule(
+            _call(hass, start_time="03:00", end_time="03:10", enabled=True)
+        )
+
+    assert err.value.translation_key == "charge_schedule_too_short"
+    assert client.deleted == []
+    assert client.added == []
+    assert coordinator.commands == []
+
+
+@pytest.mark.asyncio
+async def test_bev_switch_off_ignores_the_minimum_window() -> None:
+    client = FakeClient()
+    plans = [
+        {"planId": 99, "isValid": 1, "startTime": "0300", "endTime": "0310"},
+    ]
+    hass, _ = _hass(
+        _vehicle("SC6464AAKBEV"), _condition(plans, plan_id="99"), client
+    )
+
+    response = await services._async_handle_set_charge_schedule(
+        _call(hass, start_time="03:00", end_time="03:10", enabled=False)
+    )
+
+    assert response["strategy"] == "delete-plan"
+    assert client.deleted == [("car-1", "99")]
+    assert client.added == []
+
+
+@pytest.mark.asyncio
 async def test_phev_on_with_only_the_placeholder_adds_a_plan() -> None:
     client = FakeClient()
     hass, coordinator = _hass(

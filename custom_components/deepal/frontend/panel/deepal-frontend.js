@@ -1,5 +1,5 @@
 // GENERATED FILE - do not edit; run scripts/build_panel.py after changing src/ or texts/.
-const PANEL_VERSION = "1.9.2-b6";
+const PANEL_VERSION = "1.9.2-b7";
 
 // ---- 10_constants.js ----
 // Constants shared by the card modules. The build script prepends the
@@ -332,12 +332,10 @@ const PANEL_TEXTS = {
     "button_primary": "Haupttasten",
     "button_size": "Größe",
     "cabin_humidity": "Luftfeuchtigkeit",
-    "cable_idle": "Kabel angeschlossen, lädt nicht",
     "cancel": "Abbrechen",
     "card_description": "Konfigurierbare Deepal-Fahrzeugkarte: Hero-Bild, Steuerung, Klima, Laden, Diagnose und Einstellungen",
     "card_name": "Deepal-Fahrzeug",
     "card_padding": "Kartenränder",
-    "central_lock": "Zentralverriegelung",
     "charge_current": "Ladestrom",
     "charge_limit": "Ladelimit",
     "charge_mode": "Ladeart",
@@ -535,12 +533,10 @@ const PANEL_TEXTS = {
     "button_primary": "Primary buttons",
     "button_size": "Size",
     "cabin_humidity": "Humidity",
-    "cable_idle": "Cable connected, not charging",
     "cancel": "Cancel",
     "card_description": "Configurable Deepal vehicle card: hero, controls, climate, charging, diagnostics and settings",
     "card_name": "Deepal vehicle",
     "card_padding": "Card margins",
-    "central_lock": "Central locking",
     "charge_current": "Current",
     "charge_limit": "Charge limit",
     "charge_mode": "Charging type",
@@ -738,12 +734,10 @@ const PANEL_TEXTS = {
     "button_primary": "Botones principales",
     "button_size": "Tamaño",
     "cabin_humidity": "Humedad",
-    "cable_idle": "Cable conectado, sin cargar",
     "cancel": "Cancelar",
     "card_description": "Tarjeta configurable del vehículo Deepal: imagen, controles, clima, carga, diagnóstico y ajustes",
     "card_name": "Vehículo Deepal",
     "card_padding": "Márgenes de la tarjeta",
-    "central_lock": "Cierre centralizado",
     "charge_current": "Corriente",
     "charge_limit": "Límite de carga",
     "charge_mode": "Tipo de carga",
@@ -941,12 +935,10 @@ const PANEL_TEXTS = {
     "button_primary": "Boutons principaux",
     "button_size": "Taille",
     "cabin_humidity": "Humidité",
-    "cable_idle": "Câble branché, pas en charge",
     "cancel": "Annuler",
     "card_description": "Carte configurable du véhicule Deepal : image, commandes, climatisation, charge, diagnostic et réglages",
     "card_name": "Véhicule Deepal",
     "card_padding": "Marges de la carte",
-    "central_lock": "Verrouillage centralisé",
     "charge_current": "Courant de charge",
     "charge_limit": "Limite de charge",
     "charge_mode": "Type de charge",
@@ -1144,12 +1136,10 @@ const PANEL_TEXTS = {
     "button_primary": "Pulsanti principali",
     "button_size": "Dimensione",
     "cabin_humidity": "Umidità",
-    "cable_idle": "Cavo collegato, in attesa di ricarica",
     "cancel": "Annulla",
     "card_description": "Scheda configurabile del veicolo Deepal: immagine, comandi, clima, ricarica, diagnostica e impostazioni",
     "card_name": "Veicolo Deepal",
     "card_padding": "Margini della scheda",
-    "central_lock": "Chiusura centralizzata",
     "charge_current": "Corrente di ricarica",
     "charge_limit": "Limite di ricarica",
     "charge_mode": "Tipo di ricarica",
@@ -1347,12 +1337,10 @@ const PANEL_TEXTS = {
     "button_primary": "Botões principais",
     "button_size": "Tamanho",
     "cabin_humidity": "Humidade",
-    "cable_idle": "Cabo ligado, sem carregar",
     "cancel": "Cancelar",
     "card_description": "Cartão configurável do veículo Deepal: imagem, controlos, climatização, carregamento, diagnóstico e definições",
     "card_name": "Veículo Deepal",
     "card_padding": "Margens do cartão",
-    "central_lock": "Fecho centralizado",
     "charge_current": "Corrente de carga",
     "charge_limit": "Limite de carga",
     "charge_mode": "Tipo de carga",
@@ -1619,7 +1607,6 @@ const PANEL_CSS = `
 
 .segment ha-icon { --mdc-icon-size: 18px; }
 
-.center { display: flex; justify-content: center; }
 
 /* --- Sections ---------------------------------------------------------- */
 
@@ -1648,12 +1635,6 @@ const PANEL_CSS = `
   letter-spacing: 0.01em;
   color: var(--dp-text-2);
   text-transform: uppercase;
-}
-
-.section-note {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--dp-text-2);
 }
 
 /* --- Chips ------------------------------------------------------------- */
@@ -1918,11 +1899,6 @@ const PANEL_CSS = `
   .stage-climate .air { animation: none; }
 }
 .stage-charging { aspect-ratio: 3 / 2; }
-.stage-seats {
-  aspect-ratio: 3 / 4;
-  max-width: 460px;
-  margin: 0 auto;
-}
 /* Front-seat crop used by the vehicle dialog. The image is larger than the
    stage and offset so the front seats and the steering wheel fill it. */
 .stage-seat-map {
@@ -1956,16 +1932,6 @@ const PANEL_CSS = `
   width: 100%;
   height: 100%;
   object-fit: contain;
-}
-
-/* The seat wind clip is a partial overlay: its placement over the seats
-   picture is approximate and tuned here. */
-.stage-seats .anim-slot {
-  inset: auto;
-  left: 18%;
-  top: 20%;
-  width: 62%;
-  height: 58%;
 }
 
 .stage img {
@@ -2704,19 +2670,6 @@ deepal-card-settings { display: block; width: 100%; }
   overflow-y: auto;
 }
 
-.modal-columns {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: var(--dp-space-lg);
-}
-
-.modal-col {
-  display: flex;
-  flex-direction: column;
-  gap: var(--dp-space-md);
-  min-width: 0;
-}
-
 .modal-section {
   display: flex;
   flex-direction: column;
@@ -2853,7 +2806,6 @@ deepal-card-settings { display: block; width: 100%; }
 /* --- Narrow layouts ---------------------------------------------------- */
 
 @media (max-width: 600px) {
-  .vitals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .steppers { grid-template-columns: 1fr; }
@@ -2875,7 +2827,6 @@ deepal-card-settings { display: block; width: 100%; }
   .modal-tabs .segment { gap: 4px; padding: 6px 4px; font-size: 12px; }
   .modal-tabs .segment ha-icon { --mdc-icon-size: 16px; }
   .modal-body { padding-bottom: calc(var(--dp-space-xl) + env(safe-area-inset-bottom, 0px)); }
-  .modal-columns { grid-template-columns: minmax(0, 1fr); }
 
 .settings-sheet { padding: 0; align-items: stretch; }
   .settings-panel { width: 100%; max-height: 100vh; max-height: 100dvh; border-radius: 0; }
@@ -2883,7 +2834,6 @@ deepal-card-settings { display: block; width: 100%; }
   .settings-body { padding-bottom: calc(48px + env(safe-area-inset-bottom, 0px)); }
 }
 
-:host([narrow]) .vitals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :host([narrow]) .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :host([narrow]) .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :host([narrow]) .steppers { grid-template-columns: 1fr; }

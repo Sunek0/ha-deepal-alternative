@@ -1,10 +1,13 @@
 """Tests for the Home Assistant coordinator command flow."""
 
 import asyncio
+import json
+import logging
 import math
 import time
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -2854,19 +2857,128 @@ async def test_rejected_refresh_maps_to_reauth():
 
 
 @pytest.mark.asyncio
-async def test_refresh_transport_error_maps_to_update_failed():
+async def test_rate_limited_refresh_defers_the_update_without_reauth():
     client = _FakeIntlClient([])
     coordinator, _ = _coordinator(client)
     coordinator.vehicles = [_mqtt_vehicle(protocol=None)]
     coordinator._capabilities = {}
     client.condition_error = DeepalAuthError("expired")
-    client.refresh_error = DeepalConnectionError("offline")
+    client.refresh_error = DeepalRateLimitError("limit", status_code=429)
+
+    with pytest.raises(UpdateFailed) as err:
+        await coordinator._async_update_data()
+
+    assert err.value.retry_after == 300.0
+    assert client.refresh_calls == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DeepalConnectionError("offline"),
+        DeepalAPIError("Invalid JSON response: <html>", status_code=500),
+        DeepalAPIError("Invalid JSON response: <html>", status_code=502),
+    ],
+)
+@pytest.mark.asyncio
+async def test_temporary_refresh_error_maps_to_update_failed(error):
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    coordinator.vehicles = [_mqtt_vehicle(protocol=None)]
+    coordinator._capabilities = {}
+    client.condition_error = DeepalAuthError("expired")
+    client.refresh_error = error
 
     with pytest.raises(UpdateFailed) as err:
         await coordinator._async_update_data()
 
     assert err.value.retry_after is None
     assert client.refresh_calls == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DeepalAPIError("API Error: X_1 unknown", status_code=200, code="X_1"),
+        DeepalAPIError("API Error: HTTP 400", status_code=400),
+        DeepalAPIError("no status"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_refresh_refused_by_the_gateway_still_maps_to_reauth(error):
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    coordinator.vehicles = [_mqtt_vehicle(protocol=None)]
+    coordinator._capabilities = {}
+    client.condition_error = DeepalAuthError("expired")
+    client.refresh_error = error
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coordinator._async_update_data()
+
+    assert client.refresh_calls == 1
+
+
+_TEMPORARY_REFRESH_ERRORS = [
+    DeepalRateLimitError("limit", status_code=429),
+    DeepalAPIError("bad gateway", status_code=502),
+]
+
+
+@pytest.mark.parametrize("error", _TEMPORARY_REFRESH_ERRORS)
+@pytest.mark.asyncio
+async def test_command_reports_a_temporary_refresh_failure(error):
+    client = _FakeIntlClient([])
+    client.refresh_error = error
+    coordinator, _ = _coordinator(client)
+    sent: list[str] = []
+
+    async def send_command() -> str:
+        sent.append("cmd")
+        raise DeepalAuthError("Authentication failed: APP_1_1_02_004")
+
+    with pytest.raises(DeepalAPIError) as err:
+        await coordinator.async_execute_command("car-1", send_command)
+
+    assert err.value is error
+    assert sent == ["cmd"]
+    assert client.refresh_calls == 1
+
+
+@pytest.mark.parametrize(
+    "error", [*_TEMPORARY_REFRESH_ERRORS, DeepalConnectionError("offline")]
+)
+@pytest.mark.asyncio
+async def test_ca_refresh_temporary_error_falls_back_to_rest(error):
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    coordinator.vehicles = [_mqtt_vehicle()]
+    coordinator._capabilities = {}
+    client.mqtt_condition_errors = [
+        DeepalAPIError("token rejected", code="APIGW_-1_7_01_004")
+    ]
+    client.refresh_error = error
+
+    data = await coordinator._async_update_data()
+
+    assert client.refresh_calls == 1
+    assert data["car-1"].condition_source == "rest"
+
+
+@pytest.mark.parametrize("error", _TEMPORARY_REFRESH_ERRORS)
+@pytest.mark.asyncio
+async def test_proactive_refresh_temporary_error_lets_the_update_proceed(error):
+    client = _FakeIntlClient([])
+    client.access_token_expires_soon = lambda: True
+    client.refresh_error = error
+    coordinator, _ = _coordinator(client)
+    coordinator.vehicles = [_mqtt_vehicle(protocol=None)]
+    coordinator._capabilities = {}
+
+    data = await coordinator._async_update_data()
+
+    assert client.refresh_calls == 1
+    assert data["car-1"].condition_source == "rest"
 
 
 @pytest.mark.asyncio
@@ -2883,23 +2995,6 @@ async def test_proactive_refresh_transport_error_maps_to_update_failed():
 
     assert client.refresh_calls == 1
     assert client.events == []
-
-
-@pytest.mark.asyncio
-async def test_ca_refresh_transport_error_falls_back_to_rest():
-    client = _FakeIntlClient([])
-    coordinator, _ = _coordinator(client)
-    coordinator.vehicles = [_mqtt_vehicle()]
-    coordinator._capabilities = {}
-    client.mqtt_condition_errors = [
-        DeepalAPIError("token rejected", code="APIGW_-1_7_01_004")
-    ]
-    client.refresh_error = DeepalConnectionError("offline")
-
-    data = await coordinator._async_update_data()
-
-    assert client.refresh_calls == 1
-    assert data["car-1"].condition_source == "rest"
 
 
 class _RecordingStore:
@@ -3659,7 +3754,11 @@ async def test_failed_command_clears_unconfirmed_marks():
 async def test_location_retention_keeps_the_last_known_position():
     client = _FakeIntlClient([])
     current = VehicleCondition(
-        car_id="car-1", vin="", latitude=41.65, longitude=-0.89
+        car_id="car-1",
+        vin="",
+        latitude=41.65,
+        longitude=-0.89,
+        location_timestamp=1500,
     )
     coordinator, _ = _coordinator(client, data={"car-1": current})
 
@@ -3668,6 +3767,8 @@ async def test_location_retention_keeps_the_last_known_position():
 
     assert merged.latitude == 41.65
     assert merged.longitude == -0.89
+    # The kept position keeps its own age, not the age of the new report.
+    assert merged.location_timestamp == 1500
 
     reported = VehicleCondition(
         car_id="car-1",
@@ -5123,6 +5224,51 @@ async def test_live_session_starts_and_stops_with_the_entry():
 
 
 @pytest.mark.asyncio
+async def test_live_session_covers_a_european_s07():
+    client = _FakeIntlClient([])
+    client.environment = "release_eu"
+    coordinator, _updates = _coordinator(client)
+    # The codes a Spanish S07 reports.
+    vehicle = Vehicle(
+        car_id="car-1",
+        vin="VIN-PLACEHOLDER-1",
+        series_name="S07",
+        model_code="C673",
+        series_code="C673",
+        protocol_type="TLV",
+    )
+    coordinator.vehicles = [vehicle]
+    covered: list[Vehicle] = []
+
+    def create(vehicles, **kwargs):
+        covered.extend(vehicles)
+        return _FakeLiveSession(vehicles)
+
+    client.create_mqtt_session = create
+
+    await coordinator.async_start_mqtt_session()
+
+    assert covered == [vehicle]
+    await coordinator.async_stop_mqtt_session()
+
+
+def test_live_session_conflict_warns_once(caplog):
+    coordinator, _updates = _coordinator(_FakeIntlClient([]))
+    caplog.set_level("DEBUG")
+
+    for repeated in (False, True, True):
+        coordinator._on_live_state("conflict", {"repeated": repeated})
+
+    levels = [
+        record.levelname
+        for record in caplog.records
+        if "is in conflict" in record.getMessage()
+    ]
+    assert levels == ["WARNING", "DEBUG", "DEBUG"]
+    assert coordinator._mqtt_session_state["state"] == "conflict"
+
+
+@pytest.mark.asyncio
 async def test_live_session_is_not_started_without_a_user_id_or_for_sda_mqtt():
     client = _FakeIntlClient([])
     coordinator, _updates = _coordinator(client)
@@ -5564,6 +5710,7 @@ async def test_s07_unplugged_live_guns_clear_a_stale_rest_charge():
     coordinator.data["car-1"] = held
     restored = coordinator._merge_condition("car-1", replugged)
     assert restored.battery.charging_active is None
+    assert coordinator._charging_flag("car-1", restored) is True
     assert restored.battery.remaining_charge_time_min == 89
 
     # A real REST change (a new estimate) releases any stale state.
@@ -5704,6 +5851,362 @@ def test_s07_four_zero_tire_pressures_keep_the_last_real_values():
 
     assert condition.tires.front_left.pressure_bar == 2.5
     assert condition.tires.rear_right.pressure_bar == 2.8
+
+
+_S07_UNPLUGGED_CHARGE = {
+    "chargeStatus": 1,
+    "chargeConStatus": 1,
+    "dcChargeGunConnectStatus": 1,
+    "remainChargeTime": 8191,
+}
+_S07_AC_CHARGE = {
+    "chargeStatus": 6,
+    "chargeConStatus": 3,
+    "dcChargeGunConnectStatus": 1,
+    "remainChargeTime": 89,
+}
+
+
+class _S07Car:
+    """An S07 whose REST polls and live pushes go through the real update path."""
+
+    def __init__(self) -> None:
+        self.client = _FakeIntlClient([])
+        self.coordinator, _ = _coordinator(self.client)
+        self.coordinator.vehicles = [_s07_vehicle()]
+        self.coordinator._capabilities = {}
+        self._clock = 1000
+
+    @property
+    def state(self) -> tuple[bool | None, bool]:
+        """Return the published ``(charging, cable connected)`` pair."""
+        condition = self.coordinator.data["car-1"]
+        return (
+            self.coordinator._charging_flag("car-1", condition),
+            condition.battery.charger_connected,
+        )
+
+    async def poll(
+        self, charge: dict | None, *, age: int = 0, **groups
+    ) -> tuple[bool | None, bool]:
+        """Poll REST; ``age`` dates the report before the last one received."""
+        if not age:
+            self._clock += 300
+        if charge is not None:
+            groups["charge"] = dict(charge)
+        self.client.http_condition = self.client.parse_condition(
+            {"lastUpdatedAt": (self._clock - age) * 1000, **groups},
+            "car-1",
+            model_code="SC6471EAHBEV",
+        )
+        self.coordinator.data = await self.coordinator._async_update_data()
+        return self.state
+
+    async def push(self, ac: int | None, **signals) -> tuple[bool | None, bool]:
+        """Push a live report; ``ac=None`` sends a partial one without the guns."""
+        self._clock += 30
+        raw = {"lastUpdatedAt": self._clock * 1000, **signals}
+        if ac is not None:
+            raw["acChargeGunConnectionState"] = ac
+            raw["dcDhargeGunConnectionState"] = 0
+        condition = self.client.parse_condition(
+            normalize_s07_params(raw), "car-1", model_code="SC6471EAHBEV"
+        )
+        condition.mqtt_raw_data = raw
+        condition.condition_source = "mqtt-push"
+        await self.coordinator._async_publish_push_condition("car-1", condition)
+        return self.state
+
+    def silence_pushes(self) -> None:
+        self.coordinator._s07_live.last_push_at["car-1"] = (
+            time.monotonic() - LIVE_VALUES_STALE_SECONDS - 1
+        )
+
+    def stop(self) -> None:
+        self.coordinator._sync_charging_read({})
+
+
+@pytest.mark.asyncio
+async def test_s07_speed_stays_at_zero_while_the_parked_car_sleeps():
+    car = _S07Car()
+    parked = {"vehicleStatus": {"status": 2, "powerStatus": 0}}
+    await car.push(ac=0, vehicleSpeed=0, carStatus=2)
+    assert car.coordinator.data["car-1"].speed_kmh == 0
+
+    car.silence_pushes()
+    for _ in range(3):
+        await car.poll(_S07_UNPLUGGED_CHARGE, **parked)
+        assert car.coordinator.data["car-1"].speed_kmh == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("speed", "rest_status"),
+    [
+        pytest.param(0, 1, id="drove off without live data"),
+        pytest.param(60, 1, id="live data lost while driving"),
+        pytest.param(60, 2, id="stopped after live data was lost"),
+    ],
+)
+async def test_s07_speed_is_unknown_when_the_last_one_may_be_wrong(
+    speed, rest_status
+):
+    car = _S07Car()
+    await car.push(ac=0, vehicleSpeed=speed, carStatus=2 if speed == 0 else 1)
+
+    car.silence_pushes()
+    for _ in range(2):
+        await car.poll(
+            _S07_UNPLUGGED_CHARGE, vehicleStatus={"status": rest_status}
+        )
+        assert car.coordinator.data["car-1"].speed_kmh is None
+
+
+@pytest.mark.asyncio
+async def test_s07_rest_poll_without_live_data_publishes_the_humidity():
+    car = _S07Car()
+    await car.poll(_S07_UNPLUGGED_CHARGE, hvac={"insideHumidity": 43.0})
+
+    climate = car.coordinator.data["car-1"].climate
+    assert climate.relative_humidity == 43.0
+    assert climate.absolute_humidity is None
+
+
+@pytest.mark.asyncio
+async def test_s07_parked_and_unplugged_does_not_start_the_charging_read_loop():
+    car = _S07Car()
+
+    assert await car.poll(_S07_UNPLUGGED_CHARGE) == (False, False)
+    assert car.coordinator._charging_read_task is None
+
+    assert await car.poll(_S07_AC_CHARGE) == (True, True)
+    assert car.coordinator._charging_read_task is not None
+
+    assert await car.poll(_S07_UNPLUGGED_CHARGE) == (False, False)
+    assert car.coordinator._charging_read_task is None
+
+
+@pytest.mark.asyncio
+async def test_s07_unplugged_hold_survives_every_unchanged_rest_poll():
+    car = _S07Car()
+    assert await car.poll(_S07_AC_CHARGE) == (True, True)
+    assert await car.push(ac=0) == (False, False)
+
+    for _ in range(3):
+        assert await car.poll(_S07_AC_CHARGE) == (False, False)
+    car.silence_pushes()
+    assert await car.poll(_S07_AC_CHARGE) == (False, False)
+
+    # REST catching up with the unplugged car must not turn the charge on.
+    assert await car.poll(_S07_UNPLUGGED_CHARGE) == (False, False)
+    # A later REST charge is a real change and wins.
+    assert await car.poll(_S07_AC_CHARGE) == (True, True)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_unplugged_hold_survives_a_rest_poll_without_charge_data():
+    car = _S07Car()
+    await car.poll(_S07_AC_CHARGE)
+    await car.push(ac=0)
+
+    assert await car.poll(None) == (False, False)
+    assert await car.poll(_S07_AC_CHARGE) == (False, False)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_unplugged_hold_survives_the_last_estimate_before_the_unplug():
+    car = _S07Car()
+    await car.poll(_S07_AC_CHARGE)
+    assert await car.push(ac=0) == (False, False)
+
+    late = {**_S07_AC_CHARGE, "remainChargeTime": 84}
+    assert await car.poll(_S07_AC_CHARGE) == (False, False)
+    for _ in range(3):
+        assert await car.poll(late) == (False, False)
+
+    # A countdown that keeps moving is a car that charges again.
+    running = {**_S07_AC_CHARGE, "remainChargeTime": 79}
+    assert await car.poll(running) == (True, True)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_unplugged_hold_survives_a_restart():
+    car = _S07Car()
+    await car.poll(_S07_AC_CHARGE)
+    await car.push(ac=0)
+    await car.coordinator.async_stop_mqtt_session()
+    stored = json.loads(json.dumps(car.coordinator._snapshot_payload()))
+
+    restarted = _S07Car()
+    restarted._clock = car._clock
+    restarted.coordinator._store.async_load = AsyncMock(return_value=stored)
+
+    for _ in range(2):
+        assert await restarted.poll(_S07_AC_CHARGE) == (False, False)
+    assert await restarted.poll(_S07_UNPLUGGED_CHARGE) == (False, False)
+    assert await restarted.poll(_S07_AC_CHARGE) == (True, True)
+    car.stop()
+    restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_finished_charge_ends_with_a_poll_older_than_the_last_push():
+    car = _S07Car()
+    complete = {**_S07_AC_CHARGE, "chargeStatus": 0}
+    await car.poll(_S07_AC_CHARGE)
+    assert await car.push(ac=1, totalCurrent=-27.4) == (True, True)
+    # The pack current still proves a charge, whatever the older poll says.
+    assert await car.poll(complete, age=10) == (True, True)
+
+    assert await car.push(ac=1, totalCurrent=0.2) == (False, True)
+    assert await car.poll(complete, age=10) == (False, True)
+    assert car.coordinator._charging_read_task is None
+
+    # Asleep and still plugged in: nothing newer arrives.
+    car.silence_pushes()
+    assert await car.poll(complete, age=10) == (False, True)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_old_pack_current_is_no_proof_once_pushes_stop():
+    car = _S07Car()
+    complete = {**_S07_AC_CHARGE, "chargeStatus": 0}
+    await car.poll(_S07_AC_CHARGE)
+    await car.push(ac=1, totalCurrent=-27.4)
+
+    car.silence_pushes()
+    assert await car.poll(complete, age=10) == (False, True)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_partial_push_after_a_gap_revives_nothing_old():
+    car = _S07Car()
+    climate_off = {"hvac": {"insideHumidity": 45, "acStatus": 0}}
+    await car.poll(_S07_UNPLUGGED_CHARGE)
+    assert await car.push(
+        ac=1,
+        totalCurrent=-27.4,
+        innerHumidity=22,
+        frontReqWindLevel=3,
+        vehicleSpeed=0,
+        carStatus=2,
+        soc=48,
+    ) == (True, True)
+
+    # The session drops and the car is unplugged meanwhile.
+    car.silence_pushes()
+    status = {"vehicleStatus": {"status": 2, "soc": 60}}
+    assert await car.poll(
+        _S07_UNPLUGGED_CHARGE, **climate_off, **status
+    ) == (False, False)
+
+    # The SDK no longer repeats the old signals, so the first report is partial.
+    assert await car.push(ac=None, driverDoor=1) == (False, False)
+    condition = car.coordinator.data["car-1"]
+    assert condition.doors.driver_door_open is True
+    assert condition.climate.relative_humidity == 45
+    assert condition.climate.power_on is False
+    assert condition.battery.soc_percentage == 60
+    assert condition.battery.battery_current_a is None
+    assert condition.vehicle_status == 2
+    assert condition.speed_kmh == 0
+    assert await car.poll(
+        _S07_UNPLUGGED_CHARGE, **climate_off, **status
+    ) == (False, False)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_climate_stopped_while_the_car_slept_stays_off():
+    car = _S07Car()
+    stale = {"hvac": {"acStatus": 1}}
+    await car.poll(_S07_UNPLUGGED_CHARGE, **stale)
+    await car.push(ac=0, frontReqWindLevel=3)
+    assert car.coordinator.data["car-1"].climate.power_on is True
+
+    car.silence_pushes()
+    await car.push(ac=0, frontReqWindLevel=0)
+    for _ in range(2):
+        await car.poll(_S07_UNPLUGGED_CHARGE, **stale)
+        assert car.coordinator.data["car-1"].climate.power_on is False
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_running_fan_keeps_the_climate_on_over_a_rest_poll():
+    car = _S07Car()
+    off = {"hvac": {"acStatus": 0}}
+    await car.push(ac=0, frontReqWindLevel=3)
+
+    await car.poll(_S07_UNPLUGGED_CHARGE, **off)
+    assert car.coordinator.data["car-1"].climate.power_on is True
+    await car.poll(_S07_UNPLUGGED_CHARGE, age=10, **off)
+    assert car.coordinator.data["car-1"].climate.power_on is True
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_partial_push_keeps_the_unplugged_hold():
+    car = _S07Car()
+    await car.poll(_S07_AC_CHARGE)
+    await car.push(ac=0)
+
+    assert await car.push(ac=None, driverDoor=1) == (False, False)
+    battery = car.coordinator.data["car-1"].battery
+    assert battery.remaining_charge_time_min == 0
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_partial_push_after_a_gap_drops_an_old_speed():
+    car = _S07Car()
+    await car.push(ac=0, vehicleSpeed=60, carStatus=1)
+
+    car.silence_pushes()
+    await car.push(ac=None, driverDoor=1)
+
+    assert car.coordinator.data["car-1"].speed_kmh is None
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_live_plug_in_wins_over_a_rest_poll_that_lags():
+    car = _S07Car()
+    await car.poll(_S07_UNPLUGGED_CHARGE)
+
+    # Connected, but nothing proves a charge yet.
+    assert await car.push(ac=1, totalCurrent=0.4, totalVoltage=363.0) == (
+        False,
+        True,
+    )
+    # The pack current does, even though REST still says "not charging".
+    assert await car.push(ac=1, totalCurrent=-27.4, totalVoltage=363.2) == (
+        True,
+        True,
+    )
+    assert await car.poll(_S07_UNPLUGGED_CHARGE) == (True, True)
+
+    # Once the pushes stop, REST decides again.
+    car.silence_pushes()
+    assert await car.poll(_S07_UNPLUGGED_CHARGE) == (False, False)
+    assert await car.poll(_S07_AC_CHARGE) == (True, True)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_regenerative_current_is_not_a_charge():
+    car = _S07Car()
+    await car.poll(_S07_UNPLUGGED_CHARGE)
+
+    assert await car.push(
+        ac=0, totalCurrent=-98.9, totalVoltage=374.0, vehicleSpeed=40
+    ) == (False, False)
+    car.stop()
 
 
 def test_charging_flag_honours_the_s07_live_override():
@@ -6325,3 +6828,147 @@ def test_two_tire_reports_in_the_same_second_are_both_guarded():
     coordinator._merge_condition("car-1", recovered)
 
     assert "front_left" not in coordinator._tire_zero_since["car-1"]
+
+
+def _s07_live_only_states(car: _S07Car) -> tuple[bool | None, ...]:
+    condition = car.coordinator.data["car-1"]
+    return (
+        condition.doors.hood_open,
+        condition.doors.front_trunk_open,
+        condition.lamps.front_fog,
+        condition.lamps.rear_fog,
+    )
+
+
+@pytest.mark.asyncio
+async def test_s07_rest_poll_keeps_the_states_only_the_live_report_carries():
+    car = _S07Car()
+    rest = {"door": {"driverLock": 0, "trunk": 0}, "lamp": {"highBeam": 3}}
+    await car.poll(_S07_UNPLUGGED_CHARGE, **rest)
+    assert _s07_live_only_states(car) == (None, None, None, None)
+
+    await car.push(
+        None, hood=1, energytrunk=1, frontFoglamp=1, rearFoglamp=1
+    )
+    assert _s07_live_only_states(car) == (True, True, True, True)
+    await car.poll(_S07_UNPLUGGED_CHARGE, **rest)
+    assert _s07_live_only_states(car) == (True, True, True, True)
+    # A partial report of the same groups does not close or switch them off.
+    await car.push(None, driverDoor=0, highBeam=3)
+    assert _s07_live_only_states(car) == (True, True, True, True)
+
+    await car.push(None, hood=0, energytrunk=0, frontFoglamp=0, rearFoglamp=3)
+    await car.poll(_S07_UNPLUGGED_CHARGE, **rest)
+    assert _s07_live_only_states(car) == (False, False, False, None)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_rest_field_wins_over_the_retained_live_state():
+    car = _S07Car()
+    await car.push(None, hood=1)
+    await car.poll(_S07_UNPLUGGED_CHARGE, door={"hood": 0})
+    assert car.coordinator.data["car-1"].doors.hood_open is False
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_partial_report_keeps_the_ac_current_until_unplugged():
+    car = _S07Car()
+    await car.poll({**_S07_AC_CHARGE, "acChargeCurrent": 14.0})
+
+    await car.push(None, soc=83)
+    assert car.coordinator.data["car-1"].battery.ac_charge_current_a == 14.0
+
+    await car.push(0)
+    assert car.coordinator.data["car-1"].battery.ac_charge_current_a == 0.0
+    await car.poll({**_S07_AC_CHARGE, "acChargeCurrent": 14.0})
+    assert car.coordinator.data["car-1"].battery.ac_charge_current_a == 0.0
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_stored_parser_defaults_read_unknown_after_an_upgrade():
+    car = _S07Car()
+    rest = {"door": {"driverLock": 0}, "lamp": {"highBeam": 3}}
+    await car.poll(_S07_UNPLUGGED_CHARGE, **rest)
+    # What an earlier version stored: defaults, and no record of a reading.
+    previous = car.coordinator.data["car-1"]
+    previous.doors.hood_open = False
+    previous.lamps.front_fog = False
+    previous.lamps.rear_fog = False
+
+    await car.poll(_S07_UNPLUGGED_CHARGE, **rest)
+
+    assert _s07_live_only_states(car) == (None, None, None, None)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_received_states_survive_a_restart():
+    car = _S07Car()
+    await car.push(None, hood=1, rearFoglamp=0)
+    stored = json.loads(json.dumps(car.coordinator._snapshot_payload()))
+
+    restarted = _S07Car()
+    restarted.coordinator._store.async_load = AsyncMock(return_value=stored)
+    await restarted.poll(_S07_UNPLUGGED_CHARGE, door={"driverLock": 0})
+
+    assert _s07_live_only_states(restarted) == (True, None, None, False)
+    car.stop()
+    restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_hood_without_a_reading_is_unknown():
+    car = _S07Car()
+    await car.push(None, hood=1)
+    await car.push(None, hood=3)
+
+    assert car.coordinator.data["car-1"].doors.hood_open is None
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_poll_older_than_the_push_brings_the_ac_current():
+    car = _S07Car()
+    await car.poll({**_S07_AC_CHARGE, "acChargeCurrent": 14.0})
+    await car.push(None, soc=83)
+    ended = {**_S07_UNPLUGGED_CHARGE, "chargeStatus": 0, "chargeConStatus": 3}
+
+    await car.poll({**ended, "acChargeCurrent": 0.0}, age=10)
+
+    assert car.coordinator.data["car-1"].battery.ac_charge_current_a == 0.0
+    await car.push(None, soc=83)
+    assert car.coordinator.data["car-1"].battery.ac_charge_current_a == 0.0
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_command_timeout_log_hides_the_device_prefix(caplog, monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.deepal.coordinator._OPTIMISTIC_CONFIRM_TIMEOUT", 0.05
+    )
+    client = _FakeIntlClient(
+        [
+            CommandResult(status=CommandResultStatus.PENDING, raw={"resultCode": -100})
+            for _ in range(10)
+        ]
+    )
+    coordinator, _ = _coordinator(client)
+    command_id = "00000000000000000000000000000000_1797236670923_1"
+
+    async def send_command() -> str:
+        return command_id
+
+    with caplog.at_level(logging.DEBUG, logger="custom_components.deepal"):
+        await coordinator.async_execute_command(
+            "car-1", send_command, timeout=0.05, interval=0.01
+        )
+
+    assert "[redacted]_1797236670923_1" in caplog.text
+    assert "0" * 32 not in "".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name.startswith("custom_components.deepal")
+    )

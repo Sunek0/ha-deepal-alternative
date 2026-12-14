@@ -24,7 +24,7 @@ commands are recovered from the app but not verified live.
 
 ## Requirements
 
-- Python 3.10 or newer.
+- Python 3.14.2 or newer.
 - Runtime dependencies: `httpx`, `pydantic` v2 and `cryptography`.
 
 ## Installation
@@ -275,7 +275,7 @@ LLM-friendly entry points:
 | [`llms-full.txt`](llms-full.txt) | Every document concatenated verbatim for ingestion |
 
 Regenerate them after changing any document with
-`python scripts/generate-llms-docs.py --sdk deepal`; the SDK suite fails when they go stale.
+`python scripts/generate-llms-docs.py`; the SDK suite fails when they go stale.
 
 Runnable examples:
 

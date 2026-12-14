@@ -12,9 +12,6 @@
     "unsupported_hvac_mode": {
       "message": "Mode de climatisation non pris en charge : {mode}"
     },
-    "charge_schedule_unavailable": {
-      "message": "Le programme de charge Deepal n'est pas disponible"
-    },
     "commands_require_international": {
       "message": "Les commandes à distance nécessitent la plateforme internationale"
     },
@@ -62,9 +59,6 @@
     },
     "charge_schedule_set_outside_off": {
       "message": "Impossible de désactiver le programme de charge : il a été défini dans l'app Deepal ou dans la voiture, et la voiture n'accepte pas de le modifier depuis Home Assistant. Désactivez-le dans l'app ou dans la voiture."
-    },
-    "charge_schedule_delete_failed": {
-      "message": "Le programme de charge n’a pas pu être supprimé : {error}"
     },
     "tlv_probe_unavailable": {
       "message": "Le test de connexion en temps réel n'est disponible que pour les véhicules TLV avec une session de compte."
@@ -221,13 +215,13 @@
           "enable_location": "Récupérer la position du véhicule",
           "environment": "Environnement régional"
         },
-        "description": "Réglez l'interrogation et les diagnostics. Le code PIN de contrôle active les commandes à distance signées ; les options de diagnostic changent la façon dont l'API voit le client et ne doivent être modifiées qu'en cas de dépannage.\n\n{diagnostics_status}",
+        "description": "Réglez l'interrogation. Le code PIN de contrôle active les commandes à distance signées.",
         "data_description": {
           "scan_interval": "Fréquence d'interrogation du véhicule et de lecture de la condition de l'app par Home Assistant, en secondes (30-3600). La session MQTT active continue de recevoir les rapports entre-temps.",
           "control_pin": "Code PIN de contrôle à distance de My Changan. Nécessaire pour verrouiller/déverrouiller, déplacer les vitres ou ouvrir le coffre ; il est échangé contre un jeton qui expire périodiquement et il est redemandé lorsque cela se produit.",
           "wake": "Réveille un véhicule MQTT endormi avant une actualisation ou une commande avec code PIN. Activé par défaut ; désactivez-le pour préserver la batterie 12 V en cas d'actualisations très fréquentes.",
           "mqtt_live_session": "Garde une connexion MQTT ouverte pour les véhicules MQTT afin que leurs rapports arrivent dans Home Assistant en quelques secondes. Activé par défaut ; désactivez pour revenir au sondage.",
-          "enable_location": "Demande et expose la position du véhicule. Tous les serveurs régionaux ne la signalent pas : une passerelle européenne peut l'omettre, tandis que la S07 de l'ASEAN la renvoie via REST lorsque le service de localisation est activé. Le tracker reste inconnu lorsque le serveur ne signale pas de position.",
+          "enable_location": "Demande et expose la position du véhicule. Tous les serveurs régionaux ne la signalent pas, actuellement la passerelle européenne ne la prend en charge que pour la S07. Le tracker reste inconnu lorsque le serveur ne signale pas de position.",
           "environment": "Ensemble de passerelles régionales utilisé pour l'API internationale. Europe par défaut."
         },
         "sections": {
@@ -241,7 +235,7 @@
             },
             "data_description": {
               "enable_diagnostics_capture": "Écrit chaque requête/réponse REST et chaque échange MQTT dans le dossier de diagnostic, avec les jetons, clés, VIN, e-mail, téléphone, PIN, identifiants et la localisation masqués. À activer uniquement pendant le dépannage.",
-              "diagnostics_action": "Sélectionne une action et appuie sur Enregistrer. Les options sont aussi enregistrées. Le lien de téléchargement reste disponible dans l'état ci-dessus.",
+              "diagnostics_action": "Sélectionne une action et appuie sur Enregistrer. Les options sont aussi enregistrées.\n\n{diagnostics_status}",
               "diagnostics_confirm_delete": "Nécessaire pour supprimer tous les fichiers de capture de cette entrée. Cette action est irréversible."
             }
           }
@@ -382,7 +376,11 @@
         "name": "Capacité du réservoir de carburant"
       },
       "vehicle_status": {
-        "name": "État du véhicule"
+        "name": "État du véhicule",
+        "state": {
+          "in_use": "En cours d'utilisation",
+          "parked": "Stationné"
+        }
       },
       "power_status": {
         "name": "État d'alimentation",

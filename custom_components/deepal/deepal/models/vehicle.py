@@ -181,8 +181,8 @@ class BatteryCondition(BaseModel):
     dc_gun_connected: Optional[bool] = Field(
         default=False,
         description=(
-            "Is the DC charging gun connected; None when the vehicle did not "
-            "report a confirmed DC state"
+            "Is the DC charging gun connected; None when an S07 reported an "
+            "unrecognized connection code"
         ),
     )
     ac_gun_connected: Optional[bool] = Field(
@@ -217,8 +217,8 @@ class BatteryCondition(BaseModel):
     charging_active: Optional[bool] = Field(
         default=None,
         description=(
-            "Live charging state derived from the plug evidence; None means the "
-            "region-specific charging_status is the only source"
+            "Live charging state derived from the plug and pack-current "
+            "evidence; None means charging_status is the only source"
         ),
     )
 
@@ -242,7 +242,9 @@ class DoorsCondition(BaseModel):
     rear_left_door_open: bool = False
     rear_right_door_open: bool = False
     trunk_open: bool = False
-    hood_open: bool = False
+    hood_open: Optional[bool] = Field(
+        default=False, description="Unknown on an S07 whose report has no hood signal"
+    )
     front_trunk_open: Optional[bool] = Field(
         default=None,
         description="Front boot / frunk open; None when the vehicle did not report it",
@@ -291,7 +293,7 @@ class ClimateCondition(BaseModel):
         default=None,
         description=(
             "Cabin relative humidity in percent, derived from the absolute humidity "
-            "and the cabin temperature"
+            "and the cabin temperature; the S07 reports it directly"
         ),
     )
     inside_pm25: Optional[float] = None
@@ -306,8 +308,6 @@ class ClimateCondition(BaseModel):
     steering_wheel_heater_level: Optional[int] = Field(
         default=None, description="Steering wheel heater level; None when not reported"
     )
-    driver_seat_ventilation_level: int = 0
-    driver_seat_heating_level: int = 0
 
 
 class WindowOpeningsCondition(BaseModel):
@@ -353,6 +353,13 @@ class VehicleCondition(BaseModel):
     )
     longitude: Optional[float] = Field(
         default=None, description="Vehicle longitude in decimal degrees (when reported)"
+    )
+    location_timestamp: Optional[int] = Field(
+        default=None,
+        description=(
+            "Unix timestamp of the position: the GPS fix time, or the report time "
+            "when the vehicle sends none"
+        ),
     )
     total_odometer_km: Optional[float] = Field(default=None, description="Total odometer in km")
     speed_kmh: Optional[float] = Field(default=None, description="Vehicle speed in km/h")

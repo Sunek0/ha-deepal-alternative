@@ -23,7 +23,15 @@ SNAPSHOT_EXCLUDE = frozenset(
 )
 
 #: Opt-in location fields, persisted only while the option is enabled.
-SNAPSHOT_LOCATION = frozenset({"latitude", "longitude"})
+SNAPSHOT_LOCATION = frozenset({"latitude", "longitude", "location_timestamp"})
+
+#: Key of the S07 unplugged holds. Without them a restart would believe the old
+#: REST charge block again and show an unplugged car as charging.
+SNAPSHOT_UNPLUGGED_HOLDS = "s07_unplugged"
+
+#: Key of the S07 states that were really received, as opposed to the parser
+#: defaults an earlier version stored in the same fields.
+SNAPSHOT_REPORTED_STATES = "s07_reported_states"
 
 SNAPSHOT_VERSION = 1
 
@@ -73,3 +81,33 @@ def conditions_from_snapshot(model: Any, stored: Any) -> dict[str, Any]:
         except (ValueError, TypeError) as err:
             _LOGGER.debug("Deepal stored condition for a vehicle ignored: %s", err)
     return restored
+
+
+def unplugged_holds_from_snapshot(stored: Any) -> dict[str, dict[str, Any]]:
+    """Return the stored S07 unplugged holds; an unreadable entry is skipped."""
+    holds = stored.get(SNAPSHOT_UNPLUGGED_HOLDS) if isinstance(stored, dict) else None
+    restored: dict[str, dict[str, Any]] = {}
+    for car_id, hold in (holds if isinstance(holds, dict) else {}).items():
+        if not isinstance(hold, dict):
+            continue
+        remaining = hold.get("before_remaining")
+        rest_charge = hold.get("rest_charge")
+        restored[car_id] = {
+            "before_remaining": remaining if isinstance(remaining, int) else None,
+            # JSON turns the tuple into a list, which would never compare equal.
+            "rest_charge": (
+                tuple(rest_charge) if isinstance(rest_charge, list | tuple) else None
+            ),
+            "estimate_refreshed": hold.get("estimate_refreshed") is True,
+        }
+    return restored
+
+
+def reported_states_from_snapshot(stored: Any) -> dict[str, set[str]]:
+    """Return the stored received S07 states; an unreadable entry is skipped."""
+    states = stored.get(SNAPSHOT_REPORTED_STATES) if isinstance(stored, dict) else None
+    return {
+        car_id: {field for field in fields if isinstance(field, str)}
+        for car_id, fields in (states if isinstance(states, dict) else {}).items()
+        if isinstance(fields, list)
+    }

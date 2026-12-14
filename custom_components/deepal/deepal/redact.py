@@ -24,6 +24,7 @@ _SENSITIVE_EXACT_KEYS = {
     "access_token",
     "address",
     "authcode",
+    "authid",
     "alti",
     "altitude",
     "authorization",
@@ -32,6 +33,7 @@ _SENSITIVE_EXACT_KEYS = {
     "cactoken",
     "car_id",
     "carid",
+    "carname",
     "cid",
     "clientid",
     "control_pin",
@@ -50,9 +52,11 @@ _SENSITIVE_EXACT_KEYS = {
     "latitude",
     "licenseplate",
     "lng",
+    "location_timestamp",
     "lon",
     "longitude",
     "mobile",
+    "nickname",
     "otp",
     "passwd",
     "password",
@@ -127,6 +131,37 @@ def is_sensitive_key(key: Any) -> bool:
     )
 
 
+def redact_command_id(value: Any) -> Any:
+    """Mask the device prefix of a ``<device>_<timestamp>_<n>`` command id."""
+    if not isinstance(value, str):
+        return value
+    prefix, separator, rest = value.partition("_")
+    if separator and prefix:
+        return f"{_REDACTED}_{rest}"
+    return value
+
+
+def redact_basic_block(value: Any) -> Any:
+    """Mask the telematics unit id ``t`` of an MQTT ``b`` block.
+
+    ``t`` is too generic a name for the sensitive key list, so it is only
+    masked inside this block.
+    """
+    if isinstance(value, dict) and "t" in value:
+        return {**value, "t": _REDACTED}
+    return value
+
+
+def redact_identifier_field(key: Any, value: Any) -> Any:
+    """Mask the identifiers that only their key or block name gives away."""
+    name = str(key).lower()
+    if name == "commandid":
+        return redact_command_id(value)
+    if name == "b":
+        return redact_basic_block(value)
+    return value
+
+
 def redact_for_log(value: Any, max_string_length: int = _MAX_STRING_LENGTH) -> Any:
     """Return a redacted, log-safe copy of an API payload.
 
@@ -134,12 +169,14 @@ def redact_for_log(value: Any, max_string_length: int = _MAX_STRING_LENGTH) -> A
     deliberately small; diagnostics capture can pass a larger bound.
     """
     if isinstance(value, dict):
-        return {
-            key: _REDACTED if is_sensitive_key(key) else redact_for_log(
-                item, max_string_length
-            )
-            for key, item in value.items()
-        }
+        result = {}
+        for key, item in value.items():
+            if is_sensitive_key(key):
+                result[key] = _REDACTED
+                continue
+            item = redact_identifier_field(key, item)
+            result[key] = redact_for_log(item, max_string_length)
+        return result
     if isinstance(value, list):
         return [redact_for_log(item, max_string_length) for item in value]
     if isinstance(value, tuple):

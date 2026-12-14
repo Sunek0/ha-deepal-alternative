@@ -47,6 +47,7 @@ from .const import (
 )
 from .deepal.redact import (
     is_sensitive_key,
+    redact_identifier_field,
     redact_mqtt_request_id,
     redact_topic,
 )
@@ -75,7 +76,6 @@ _REQUEST_ID_KEYS = frozenset(
     {"r", "request_id", "requestid", "reqid", "service_req_id"}
 )
 _JWT = re.compile(r"^eyJ[\w-]+\.[\w-]+\.[\w-]+$")
-_SAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def capture_directory(hass: HomeAssistant, entry_id: str) -> Path:
@@ -120,6 +120,7 @@ def redact_event(value: Any, key: str | None = None) -> Any:
             ):
                 result[str(item_key)] = REDACTED
             else:
+                item = redact_identifier_field(item_key, item)
                 result[str(item_key)] = redact_event(item, str(item_key))
         return result
     if isinstance(value, (list, tuple)):
@@ -214,11 +215,6 @@ class DiagnosticsCapture:
         """Return whether the background writer is running."""
         return self._started
 
-    @property
-    def active_path(self) -> Path | None:
-        """Return the active segment path, when one exists."""
-        return self._active_path
-
     def _header(self) -> dict[str, Any]:
         """Build the header written at the top of every segment."""
         entry_data = getattr(self.entry, "data", {}) or {}
@@ -250,7 +246,6 @@ class DiagnosticsCapture:
                 or HA_VERSION
             ),
             "entry_id": self.entry_id,
-            "entry_title": getattr(self.entry, "title", ""),
             "platform": entry_data.get(CONF_PLATFORM, PLATFORM_SDA),
             "environment": (
                 options.get(CONF_ENVIRONMENT)
@@ -643,7 +638,7 @@ def async_download_url(
 
 
 async def async_capture_summary(
-    hass: HomeAssistant, entry: Any, *, recent_limit: int = 50
+    hass: HomeAssistant, entry: Any
 ) -> dict[str, Any]:
     """Return the capture summary included in the standard diagnostics."""
     if hass is None:
@@ -658,15 +653,18 @@ async def async_capture_summary(
         }
     capture = async_get_capture_manager(hass, entry, create=True)
     status = await capture.async_status()
-    status["recent_events"] = status["recent_events"][-recent_limit:]
+    status["recent_events"] = status["recent_events"][-50:]
     return redact_event(status)
 
 
-def _archive_name(entry: Any) -> str:
-    """Return a safe attachment name for the capture bundle."""
-    title = _SAFE_FILENAME.sub("_", str(getattr(entry, "title", "") or "deepal"))
+def _archive_name() -> str:
+    """Return the attachment name for the capture bundle.
+
+    It leaves the entry title out, which defaults to the car nickname and would
+    travel with the file.
+    """
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    return f"deepal_diagnostics_{title[:40]}_{stamp}"
+    return f"deepal_diagnostics_{stamp}"
 
 
 class DiagnosticsDownloadView(HomeAssistantView):
@@ -707,7 +705,6 @@ class DiagnosticsDownloadView(HomeAssistantView):
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             manifest = {
                 "entry_id": entry_id,
-                "entry_title": getattr(entry, "title", ""),
                 "created_at": datetime.now(UTC).isoformat(),
                 "files": [path.name for path in files],
                 "capture_segments": [
@@ -727,7 +724,7 @@ class DiagnosticsDownloadView(HomeAssistantView):
             )
             for path in files:
                 archive.write(path, arcname=path.name)
-        name = f"{_archive_name(entry)}.zip"
+        name = f"{_archive_name()}.zip"
         return web.Response(
             body=buffer.getvalue(),
             content_type="application/zip",

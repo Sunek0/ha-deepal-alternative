@@ -3,11 +3,12 @@
 from typing import Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.const import UnitOfRatio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, PERCENTAGE_UNIT
+from .const import DOMAIN
 from .coordinator import DeepalDataUpdateCoordinator
 from .entity import DeepalEntity, async_setup_control_entities
 from .runtime_data import DeepalConfigEntry
@@ -82,7 +83,7 @@ class DeepalChargeLimitNumber(DeepalEntity, NumberEntity):
     _attr_native_min_value = 60
     _attr_native_max_value = 100
     _attr_native_step = 1
-    _attr_native_unit_of_measurement = PERCENTAGE_UNIT
+    _attr_native_unit_of_measurement = UnitOfRatio.PERCENTAGE
     _attr_mode = NumberMode.SLIDER
 
     def __init__(

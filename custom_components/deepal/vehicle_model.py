@@ -4,6 +4,9 @@ from typing import Any
 
 from .deepal.mqtt import is_s05_model, is_s07_model
 
+#: ``vehicle_status`` of a parked car (1 is in use), in REST and MQTT alike.
+VEHICLE_PARKED = 2
+
 
 def normalize_model(*values: str | None) -> str:
     """Upper-case alphanumerics of the given model fields, for containment checks."""
@@ -82,27 +85,6 @@ def is_s05_phev(vehicle: Any) -> bool:
     return is_s05(vehicle) and is_phev(vehicle)
 
 
-def supports_charge_schedule(vehicle: Any) -> bool:
-    """Return whether the switch/time charge-schedule controls are available.
-
-    The S05 BEV writes the plan through ``add-plan``/``delete-plan`` and the
-    PHEV through ``modify-plan``; both use the model-aware command helper. Other
-    international models keep the control they already had.
-    """
-    return not is_s05(vehicle) or is_s05(vehicle)
-
-
-def supports_charge_plan(vehicle: Any) -> bool:
-    """Return whether the vehicle exposes charge-plan telemetry (read-only).
-
-    Every international vehicle may report a ``chargePlanList``; the platform
-    only builds these read-only entities for the international client. The gate
-    deliberately does not enable the switch/time controls, which keep the
-    stricter :func:`supports_charge_schedule` gate.
-    """
-    return True
-
-
 def supports_fuel(vehicle: Any, capabilities: Any) -> bool:
     """Return whether the vehicle has a fuel tank the fuel entities should expose.
 
@@ -152,6 +134,20 @@ def uses_s05_charge_enum(vehicle: Any, condition: Any) -> bool:
         "legacy-mqtt",
         "mqtt-push",
     )
+
+
+def uses_s07_charge_codes(vehicle: Any, condition: Any) -> bool:
+    """Return whether a condition reports the international S07 charge codes.
+
+    The live MQTT path keeps the last REST code, so this does not depend on the
+    condition source. The domestic SDA payloads are excluded: their
+    ``ChargingState``/``BcuChrgSts`` values are a different, unverified enum.
+    """
+    if vehicle is None or not is_s07(vehicle):
+        return False
+    source = getattr(condition, "condition_source", None) or ""
+    raw = getattr(condition, "raw_data", None) or {}
+    return not source.startswith("sda") and "ChargingState" not in raw
 
 
 def supports_charge_limit(vehicle: Any, capabilities: Any) -> bool:

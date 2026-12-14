@@ -313,7 +313,10 @@ is the intentional typo `vechileCriteria`) and maps the response into `VehicleCo
 integration wires it to the opt-in `enable_location` option; European vehicles currently report no
 position). The position, when present, is searched case-insensitively at any depth (paired
 `lat`/`latitude` and `lng`/`lon`/`longitude`, `(0, 0)` and out-of-range discarded) and exposed as
-`VehicleCondition.latitude`/`longitude`.
+`VehicleCondition.latitude`/`longitude`. `location_timestamp` is when the car fixed it, in Unix seconds:
+the `gpsTime` next to the coordinates (UTC text such as `2026-01-02 03:04:05`), or the report time when
+there is none or it is more than a day ahead of the report. Coordinates with a year-2000 `gpsTime` are
+ignored: the car sends them before its receiver has a fix.
 `parse_condition(raw, vehicle_id, vin=None)` applies the same mapping to a raw payload (used by the
 MQTT path).
 
@@ -333,10 +336,10 @@ Mapping:
 | `vehicleStatus.connectStatus` | Cloud connection (`== 1`) | `connected` |
 | `vehicleStatus.steeringWheelHeater` | Steering wheel heater (`!= 0`) | `climate.steering_wheel_heater_on` |
 | `vehicleStatus.steeringWheelHeaterLevel` | Heater level | `climate.steering_wheel_heater_level` |
-| `charge.chargeStatus` | Charging state (S05 `ChrgSts` enum: `0` not charging, `1` AC connected, `2` DC connected, `3` AC charging, `4` DC charging, `5` charging stopped/finished, `8` AC connected and waiting for the scheduled charge window; anything else unknown). The S07 REST enum is unverified; `2`/`4` are used provisionally as its DC states | `battery.charging_status` (raw string) |
-| `charge.chargeConStatus` | Cable state (`0` not connected, any nonzero value connected; `1` is the DC connected state and `3` the AC connected state). The S05 BEV and PHEV ignore it for the cable state because both report it while unplugged; the MQTT `ChrgSts` path is authoritative | `battery.charger_connected` fallback (`false` for an S05 without a reliable status) |
-| `charge.dcChargeGunConnectStatus` | DC gun (`0` not connected, any nonzero value connected). For an S07 the field is ambiguous: it stays unknown unless `chargeStatus` is `2`/`4`, because the car can report it while AC charging | `battery.dc_gun_connected` (`Optional[bool]`) |
-| `charge.chargeCurrent` / `acChargeCurrent` / `dcChargeCurrent` | Charging currents (A), validated by magnitude to `0-600 A`, or to `0-250 A` for an S05 PHEV identified by a `HEV` model code without `BEV`; negative readings are exposed as their magnitude because the API uses the battery sign convention; the S05 normalization resolves the active field from the state. For an S07, `dc_charge_current_a` stays unknown unless `chargeStatus` is `2`/`4` | `battery.charge_current_a` / `ac_charge_current_a` / `dc_charge_current_a` |
+| `charge.chargeStatus` | Charging state (S05 `ChrgSts` enum: `0` not charging, `1` AC connected, `2` DC connected, `3` AC charging, `4` DC charging, `5` charging stopped/finished, `8` AC connected and waiting for the scheduled charge window; anything else unknown). The S07 REST codes are different: `0` charge complete, `1` not charging, `6` charging | `battery.charging_status` (raw string) |
+| `charge.chargeConStatus` | Cable state (`0` not connected, any nonzero value connected; `1` is the DC connected state and `3` the AC connected state). The S05 BEV and PHEV ignore it for the cable state because both report it while unplugged; the MQTT `ChrgSts` path is authoritative. For an S07, `1` is not connected and `3` connected | `battery.charger_connected` fallback (`false` for an S05 without a reliable status); for an S07 also `battery.ac_gun_connected` |
+| `charge.dcChargeGunConnectStatus` | DC gun (`0` not connected, any nonzero value connected). For an S07, `0`/`1` are not connected, `3` is connected and any other code is unknown | `battery.dc_gun_connected` (`Optional[bool]`) |
+| `charge.chargeCurrent` / `acChargeCurrent` / `dcChargeCurrent` | Charging currents (A), validated by magnitude to `0-600 A`, or to `0-250 A` for an S05 PHEV identified by a `HEV` model code without `BEV`; negative readings are exposed as their magnitude because the API uses the battery sign convention; the S05 normalization resolves the active field from the state. For an S07, `dcChargeCurrent` is the signed pack current, so `dc_charge_current_a` is only set during a DC charge | `battery.charge_current_a` / `ac_charge_current_a` / `dc_charge_current_a` |
 | `charge.remainChargeTime` | Remaining minutes; `8191` = no estimate | `battery.remaining_charge_time_min` (`8191` becomes `None`) |
 | `charge.maxSocPercent` | Charge limit (%). The S05 PHEV condition does not return it; its charge-limit entities are not created until a readable source is verified | `battery.charge_limit_percent` |
 | `charge.chargePlanList[0]` | `startSwitch`, `endSwitch`, `startTime`, `endTime`, `planId`, `planType`, `timeFormat`, `timeZone`. The list is newest first and `planId` is not unique. The SDK uses the entry the official app shows: for an S05 PHEV the first entry (on or off, and a missing `endTime` is a "continue to full charge" plan), otherwise the first `isValid` `1` entry | `battery.charge_schedule_*` (`charge_schedule_enabled` requires both switches `1`) and `battery.charge_plan_*` |
@@ -350,7 +353,7 @@ Mapping:
 | `hvac.acStatus` | AC (`!= 0` on; absent stays unknown) | `climate.power_on` |
 | `hvac.remoteTemp` | Target temperature (tenths of degree) | `climate.target_temperature_c` |
 | `hvac.insideTemp` / `outsideTemp` | Cabin / outside temperature (tenths) | `climate.inside_temperature_c` / `outside_temperature_c` |
-| `hvac.insideHumidity` | Cabin absolute humidity (fixed-point tenths of a gram per cubic metre, `1-1000`; `0` is a no-reading placeholder and becomes unknown). For an S07 the scale is unverified, so the derived humidity stays unknown and the raw value remains in `raw_data` | `climate.absolute_humidity` |
+| `hvac.insideHumidity` | Cabin absolute humidity (fixed-point tenths of a gram per cubic metre, `1-1000`; `0` is a no-reading placeholder and becomes unknown). For an S07 it is the relative humidity in percent | `climate.absolute_humidity`; for an S07 `climate.relative_humidity` |
 | `hvac.insideTemp` (same report) | Used with the absolute humidity to derive the percentage (Magnus) | `climate.relative_humidity` |
 | `hvac.insidePm25` / `insideAirQualityLevel` | Air quality; an S07 `insidePm25` of `1023` or above the plausible range (`> 1000`) becomes unknown | `climate.inside_pm25` / `air_quality_level` |
 | `hvac.defrostStatus` / `fanLevel` | Defrost / fan | `climate.defrost_on` / `fan_level` |
@@ -364,7 +367,7 @@ Notes:
 
 - Missing groups default to `None`, `False` or `0`; no error is raised, so a partial payload is a
   valid snapshot.
-- `hvac.insideHumidity` is a fixed-point integer from 1 to 1000 tenths of a gram per cubic metre
+- Except on the S07 (see below), `hvac.insideHumidity` is a fixed-point integer from 1 to 1000 tenths of a gram per cubic metre
   (`111` is 11.1 g/m³); `0` (a no-reading placeholder while the body module sleeps) and values
   outside `1-1000` become unknown. The live S05 BEV reported 111-147 while occupied at 23-26 °C
   (2026-11-21), which as tenths of a percent would be an implausible 11-15 %RH.
@@ -391,16 +394,18 @@ Notes:
   marker, even while the car is awake; it maps to unknown, not "on". `hvac.insidePm25` `1023` (the
   10-bit ceiling) and any value above the plausible range (`> 1000`) also map to unknown. The raw
   values stay in `raw_data`, and every other model keeps its previous lamp and PM2.5 mapping.
-- **S07 REST humidity:** the `insideHumidity` scale is unverified (percent, tenths of g/m³ and g/m³
-  are all possible: `12.0` at 18.0 °C derived ~7.8 %RH while the owner's app showed ~29 %).
-  `climate.absolute_humidity` and `climate.relative_humidity` therefore stay unknown for an S07
-  and the raw `insideHumidity` remains in `raw_data`. Other models keep the mapping above.
-- **S07 REST charging:** an AC session can report `chargeStatus` `1`, `acChargeCurrent` `0`,
-  `dcChargeGunConnectStatus` `1` and `dcChargeCurrent` `5.1`, which made the DC gun and current look
-  active. For an S07 `charger_connected` stays true, but `battery.dc_gun_connected` (`Optional[bool]`)
-  and `battery.dc_charge_current_a` stay `None` unless `chargeStatus` is `2` or `4`. Those two values
-  are the documented S05 enum, used provisionally because the S07 enum is unverified; the raw values
-  remain in `raw_data`, and the S05 mapping is unchanged.
+- **S07 REST humidity:** `insideHumidity` is the relative humidity in percent, like the live
+  `innerHumidity` (both read `22` on the same Australian car). Values above 100 are tenths of a percent
+  and `0` is no reading. `climate.absolute_humidity` stays unknown for an S07. Other models keep the
+  mapping above.
+- **S07 REST charging:** the S07 does not use the S05 charge states. `chargeStatus` is `0` (charge
+  complete, also sent after a drive with nothing plugged in), `1` (not charging) or `6` (charging).
+  `chargeConStatus` and `dcChargeGunConnectStatus` are `1` when not connected and `3` when connected.
+  Any other code is unknown. `deepal.mqtt.s07_rest_charge_is_active()` and `s07_gun_connected()`
+  decode them. `dcChargeCurrent` is the signed pack current (negative while charging), so
+  `battery.dc_charge_current_a` is only set with the DC gun connected and `chargeStatus` `6`. The codes
+  come from an Australian S07; no DC charge and no paired European capture are available yet. The raw
+  values remain in `raw_data`, and the S05 mapping is unchanged.
 
 ## 8. Vehicle capabilities
 
@@ -561,8 +566,8 @@ keep working. Error messages include the gateway code when one is available.
 
 `enable_api_logging=True` logs each request path, safe headers and redacted payload at `WARNING`
 level, and each response status and redacted body. Redaction masks tokens, keys, VINs, emails,
-phones, PINs, serial numbers and user ids, and truncates strings longer than 500 characters
-(`deepal/redact.py`). Only the non-sensitive headers are logged as-is: `selectcountry`,
+phones, PINs, serial numbers, user ids and nicknames, and truncates strings longer than 500
+characters (`deepal/redact.py`). Only the non-sensitive headers are logged as-is: `selectcountry`,
 `appversion`, `language`, `x-os-version`, `x-tsp-timestamp`, `x-vcs-timestamp`.
 
 The SDK also logs whether a login/refresh produced `cacToken`, `userId`, `caUserId` and

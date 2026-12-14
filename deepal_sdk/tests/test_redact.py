@@ -37,6 +37,8 @@ def test_plate_and_location_masked():
         "longitude": -0.37,
         "carLatitude": 38.9,
         "carLongitude": -0.37,
+        "gpsTime": "2026-01-02 03:04:05",
+        "location_timestamp": 1767323045,
         "latestDate": "2026-09-30T10:00:00Z",
         "soc": 50,
     }
@@ -52,10 +54,21 @@ def test_plate_and_location_masked():
         "longitude",
         "carLatitude",
         "carLongitude",
+        "gpsTime",
+        "location_timestamp",
     ):
         assert out[key] == "[redacted]", key
     assert out["latestDate"] == "2026-09-30T10:00:00Z"
     assert out["soc"] == 50
+
+
+def test_nicknames_masked_but_model_names_visible():
+    nicknames = ("car_name", "carName", "nickName", "nickname")
+    names = {"seriesName": "S05", "model_name": "S05 Max"}
+
+    out = redact_for_log({**dict.fromkeys(nicknames, "Example nickname"), **names})
+
+    assert out == {**dict.fromkeys(nicknames, "[redacted]"), **names}
 
 
 def test_long_strings_truncated():

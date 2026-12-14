@@ -15,10 +15,12 @@ from homeassistant.components.sensor import (
 from homeassistant.const import (
     MATCH_ALL,
     EntityCategory,
+    UnitOfDensity,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfLength,
     UnitOfPower,
+    UnitOfRatio,
     UnitOfSpeed,
     UnitOfTemperature,
     UnitOfTime,
@@ -32,11 +34,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DEFAULT_MODEL,
-    DENSITY_GRAMS_PER_CUBIC_METER,
-    DENSITY_MICROGRAMS_PER_CUBIC_METER,
     DOMAIN,
     MANUFACTURER,
-    PERCENTAGE_UNIT,
     CORNER_POSITIONS,
     POWER_STATUS_ON_VALUES,
 )
@@ -60,12 +59,12 @@ from .entity import remove_entity_registry_entries
 from .values import as_number
 from .runtime_data import DeepalConfigEntry
 from .vehicle_model import (
+    VEHICLE_PARKED,
     is_s05,
     is_s05_phev,
     is_s07,
     seat_function_supported,
     supports_charge_limit,
-    supports_charge_plan,
     supports_fuel,
 )
 
@@ -100,6 +99,9 @@ POWER_STATUS_OPTIONS = ("off", "on")
 POWER_STATUS_OPTION_BY_VALUE = {0: "off"} | {
     value: "on" for value in POWER_STATUS_ON_VALUES
 }
+
+
+VEHICLE_STATUS_OPTION_BY_VALUE = {1: "in_use", VEHICLE_PARKED: "parked"}
 
 
 # Sensors the S05 does not report (verified live on a C857-EU): the MQTT
@@ -139,11 +141,6 @@ S05_PHEV_UNSUPPORTED_SENSOR_KEYS = frozenset({"fuel_tank_capacity"})
 # Pack voltage/current come from the S07 live telemetry only. Other models keep
 # the entity set they already had.
 S07_SENSOR_KEYS = frozenset({"battery_current", "battery_voltage"})
-
-# Charge-schedule sensors exist only on models with the schedule option.
-CHARGE_SCHEDULE_SENSOR_KEYS = frozenset(
-    {"charge_schedule_start", "charge_schedule_end"}
-)
 
 # Keys retired from the platform. Their entity-registry entries are removed on
 # setup so they do not linger as orphaned entities.
@@ -230,6 +227,7 @@ def build_sensors(
             entities.append(DeepalChargeStatusSensor(coordinator, vehicle))
             entities.append(DeepalChargeModeSensor(coordinator, vehicle))
         if s07:
+            entities.append(DeepalVehicleStatusSensor(coordinator, vehicle))
             entities.append(DeepalBatteryPowerSensor(coordinator, vehicle))
             entities.append(DeepalChargingPowerSensor(coordinator, vehicle))
         if s05 or s07:
@@ -256,14 +254,14 @@ def build_sensors(
 
         fuel = supports_fuel(vehicle, capabilities)
         charge_limit = supports_charge_limit(vehicle, capabilities)
-        schedule = supports_charge_plan(vehicle)
 
         def supported(description: DeepalSensorDescription) -> bool:
-            if description.key in CHARGE_SCHEDULE_SENSOR_KEYS and not schedule:
-                return False
             if description.key in FUEL_SENSOR_KEYS and not fuel:
                 return False
             if description.key in S07_SENSOR_KEYS and not s07:
+                return False
+            if description.key == "vehicle_status" and s07:
+                # Replaced by the named DeepalVehicleStatusSensor.
                 return False
             if description.key in S05_PHEV_UNSUPPORTED_SENSOR_KEYS and is_s05_phev(
                 vehicle
@@ -309,8 +307,6 @@ async def async_setup_entry(
                 removed.add("charge_limit")
                 removed.update(S05_PHEV_UNSUPPORTED_SENSOR_KEYS)
             _remove_sensor_entities(registry, vehicle, removed)
-        if not supports_charge_plan(vehicle):
-            _remove_sensor_entities(registry, vehicle, CHARGE_SCHEDULE_SENSOR_KEYS)
         entities.extend(build_sensors(coordinator, vehicle))
 
     async_add_entities(entities)
@@ -343,7 +339,7 @@ class DeepalBatterySocSensor(DeepalBaseSensor):
 
     _attr_device_class = SensorDeviceClass.BATTERY
     _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = PERCENTAGE_UNIT
+    _attr_native_unit_of_measurement = UnitOfRatio.PERCENTAGE
 
     def __init__(self, coordinator: DeepalDataUpdateCoordinator, vehicle: Any) -> None:
         super().__init__(coordinator, vehicle)
@@ -578,6 +574,36 @@ class DeepalPowerStatusSensor(DeepalBaseSensor):
         return {"raw_power_status": status} if status is not None else None
 
 
+class DeepalVehicleStatusSensor(DeepalBaseSensor):
+    """S07 vehicle status, in use or parked.
+
+    Keeps the unique id of the raw numeric sensor the other models use.
+    """
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(VEHICLE_STATUS_OPTION_BY_VALUE.values())
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: DeepalDataUpdateCoordinator, vehicle: Any) -> None:
+        super().__init__(coordinator, vehicle)
+        self._attr_unique_id = f"deepal_{vehicle.car_id}_vehicle_status"
+        self._attr_translation_key = "vehicle_status"
+
+    @property
+    def native_value(self) -> str | None:
+        """Return the named status, unknown for any other code."""
+        cond = self.coordinator.data.get(self._car_id)
+        status = cond.vehicle_status if cond else None
+        return VEHICLE_STATUS_OPTION_BY_VALUE.get(status)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Expose the raw code the state was derived from."""
+        cond = self.coordinator.data.get(self._car_id)
+        status = cond.vehicle_status if cond else None
+        return {"raw_vehicle_status": status} if status is not None else None
+
+
 class DeepalChargeModeSensor(DeepalBaseSensor):
     """Charging type (AC/DC) derived from the S05 charging state.
 
@@ -669,7 +695,7 @@ class DeepalBatteryPowerSensor(DeepalBaseSensor):
         if voltage is not None and current is not None:
             return round(voltage * current / 1000, 2)
         if (
-            cond.vehicle_status == 2
+            cond.vehicle_status == VEHICLE_PARKED
             and cond.power_status == 0
             and (
                 _s07_plugged_in(cond) is False
@@ -827,7 +853,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.climate.relative_humidity,
         device_class=SensorDeviceClass.HUMIDITY,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE_UNIT,
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
     ),
     DeepalSensorDescription(
         key="absolute_humidity",
@@ -835,7 +861,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.climate.absolute_humidity,
         device_class=SensorDeviceClass.ABSOLUTE_HUMIDITY,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=DENSITY_GRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=UnitOfDensity.GRAMS_PER_CUBIC_METER,
     ),
     DeepalSensorDescription(
         key="inside_pm25",
@@ -843,7 +869,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.climate.inside_pm25,
         device_class=None,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=DENSITY_MICROGRAMS_PER_CUBIC_METER,
+        native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
     ),
     DeepalSensorDescription(
         key="air_quality_level",
@@ -927,7 +953,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.battery.charge_limit_percent,
         device_class=None,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE_UNIT,
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
     ),
     DeepalSensorDescription(
         key="charge_schedule_start",
@@ -957,7 +983,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.fuel.level_percent,
         device_class=None,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE_UNIT,
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
     ),
     DeepalSensorDescription(
         key="fuel_range",
@@ -1057,7 +1083,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.window_openings.front_left,
         device_class=None,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE_UNIT,
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
         enabled_default=False,
     ),
     DeepalSensorDescription(
@@ -1066,7 +1092,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.window_openings.front_right,
         device_class=None,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE_UNIT,
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
         enabled_default=False,
     ),
     DeepalSensorDescription(
@@ -1075,7 +1101,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.window_openings.rear_left,
         device_class=None,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE_UNIT,
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
         enabled_default=False,
     ),
     DeepalSensorDescription(
@@ -1084,7 +1110,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         value_fn=lambda cond, vehicle: cond.window_openings.rear_right,
         device_class=None,
         state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=PERCENTAGE_UNIT,
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
         enabled_default=False,
     ),
 )

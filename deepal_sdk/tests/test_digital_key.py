@@ -7,7 +7,6 @@ import pytest
 
 from deepal import DeepalIntlClient
 from deepal.endpoints import (
-    INTL_CA_GET_CAR_AUTH_LIST,
     INTL_CA_GET_DIGITAL_KEY_SUPPORT,
     get_intl_environment,
 )

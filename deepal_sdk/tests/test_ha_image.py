@@ -6,6 +6,10 @@ fetch without starting a Home Assistant runtime. The last test drives
 prove the image proxy receives the bundled fallback before its deadline.
 """
 
+# The imports below must follow ``pytest.importorskip`` and the ``sys.path``
+# bootstrap, so they intentionally are not at the top of the module.
+# ruff: noqa: E402
+
 import asyncio
 import sys
 from datetime import UTC, datetime

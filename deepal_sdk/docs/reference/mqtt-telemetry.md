@@ -264,8 +264,8 @@ call with `condition_source = "legacy-mqtt"` and is not re-emitted as a push.
 The connection uses the identity resolved from `getConnConf` (explicit `clientId`/`userName` or the
 login DID), clean start and the cluster/CONNACK limits. A keepalive task sends `PINGREQ` and closes
 the socket when `PINGRESP` is missing. Reconnects use exponential backoff with jitter; a rejected
-authentication triggers one session refresh and retry; repeated short-lived connections enter a
-conflict backoff instead of a tight loop. The transport lock is held only while connecting; once
+authentication triggers one session refresh and retry; three connections in a row closed within
+60 seconds (`conflict_window`) enter a conflict backoff instead of a tight loop. The transport lock is held only while connecting; once
 connected, a one-shot call acquires the lock, sees the live session and delegates to it. While a
 connection attempt is in flight the one-shot waits briefly, then either delegates or proceeds when
 the session is in backoff.

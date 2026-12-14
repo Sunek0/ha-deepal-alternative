@@ -59,8 +59,8 @@ models; Chinese SDA accounts can also be configured by pasting an access token.
   reauthentication flow. If a verification code does not arrive, the login step can resend it or
   correct the destination; Changan is currently not delivering SMS codes, so the email method is
   recommended.
-- Integration options for the scan interval, the regional environment, the live MQTT connection,
-  the wake behaviour and the full diagnostics capture.
+- Integration options for the scan interval, the live MQTT connection, the wake behaviour, the full
+  diagnostics capture and, on international accounts, the regional environment.
 
 ### Telemetry
 
@@ -71,12 +71,13 @@ models; Chinese SDA accounts can also be configured by pasting an access token.
   connection open and publishes the car's unsolicited reports within seconds, merging partial
   deltas instead of waiting for the next poll. It is enabled by default and falls back to the
   one-shot exchange when it is disabled or the connection drops.
-- **Live MQTT push for the S07** (`protocolType: TLV`, verified on an ASEAN car): the same
-  supervised session receives the car's plain JSON `car_condition` report and overlays it on the
+- **Live MQTT push for the S07** (`protocolType: TLV`), enabled by default on every S07. It is verified
+  on an ASEAN car; European validation is pending. The same supervised session receives the car's plain JSON `car_condition` report and overlays it on the
   REST snapshot. REST remains the initial and fallback source and supplies the charge plan and,
   when the push omits it, the charge limit; remote commands stay on the signed REST path and no
   MQTT wake or condition request is sent. The parked keep-alive is ignored, live-only values
-  (speed, pack voltage/current, fan) expire five minutes after the last real push, and a live
+  (speed, pack voltage/current, fan) expire five minutes after the last real push (a parked car keeps
+  its 0 km/h), and a live
   unplug/replug clears a stale REST charge without rewriting the regional charging enum. Cabin
   temperature and humidity, pack voltage/current, battery power, charging power, front boot and
   the front fog lamp are exposed; `3` is a per-signal no-reading value (lamps, warning lights,
@@ -92,15 +93,16 @@ models; Chinese SDA accounts can also be configured by pasting an access token.
   fan level, the license plate and per-window opening-degree sensors (the opening sensors ship
   disabled by default because the scale is not confirmed).
 - Cabin humidity in two forms: `cabin_humidity` derives the relative percentage from the absolute
-  humidity in g/m³ the car reports, and the `absolute_humidity` sensor exposes that raw value.
+  humidity in g/m³ the car reports, and the `absolute_humidity` sensor exposes that raw value. The
+  S07 reports the percentage itself, so its `absolute_humidity` stays unknown.
   Values the car cannot provide stay unknown.
 - Warning lights follow a settle rule: the self-test the car runs when it wakes is not published as
   a fault until the vehicle has been ready for 60 seconds, and a confirmed fault is hidden while
   the car is off or asleep. Healthy values keep their last known state.
 - Fuel telemetry on PHEV/range-extender vehicles (fuel level, fuel range and tank capacity).
 - **Opt-in vehicle location**: enable *Fetch the vehicle location* in the options to request and
-  expose the car position as a device tracker. **European vehicles currently report no location**, so
-  the tracker may stay unknown.
+  expose the car position as a device tracker. **The European gateway currently only reports the
+  location of the S07**, so the tracker may stay unknown.
 - One Home Assistant device per vehicle, with translated entity names.
 
 ### Vehicle wake
@@ -225,8 +227,9 @@ report its issues in its own repository.
 
 - Redacted diagnostics download with the mapped telemetry, the raw payloads, the unmapped MQTT
   keys and the per-vehicle capability codes reported by the app backend. Credentials, personal
-  identifiers, location values and the device id embedded in MQTT topics are redacted at any
-  nesting depth, without distinguishing letter case.
+  identifiers, nicknames, location values and the device id embedded in MQTT topics are redacted at
+  any nesting depth, without distinguishing letter case. Each vehicle appears as `vehicle_1`,
+  `vehicle_2`... instead of its id.
 - Optional **full diagnostics capture** with every REST and MQTT exchange, stored as JSONL in
   `/config/deepal_diagnostics/<entry_id>/`. The options form reports the active segment, a signed
   download link and the action selector; files rotate at 10 MB and the five newest are kept. This
@@ -272,10 +275,10 @@ Open **Settings > Devices & services > Deepal Alternative > Configure** to chang
   PIN commands wake a sleeping S05 first (disable the wake to protect the 12 V battery if you
   refresh very often), and the live session keeps one MQTT connection open so reports arrive in
   seconds. Both are enabled by default.
-- **Fetch the vehicle location**: opt-in device tracker. European vehicles currently report no
-  location, so it may stay unknown.
-- **Scan interval** and **regional environment**: polling cadence and the gateway set. Leave the
-  defaults unless you are debugging. Every cycle reads each vehicle over MQTT plus the app
+- **Fetch the vehicle location**: opt-in device tracker. The European gateway currently only reports
+  the location of the S07, so it may stay unknown.
+- **Scan interval** and **regional environment** (international accounts only): polling cadence and
+  the gateway set. Leave the defaults unless you are debugging. Every cycle reads each vehicle over MQTT plus the app
   condition, so an account with several cars can raise the interval (for example to 5 minutes) to
   make fewer cloud requests.
 - **Full diagnostics capture**: writes every REST request/response and MQTT exchange to
@@ -284,7 +287,7 @@ Open **Settings > Devices & services > Deepal Alternative > Configure** to chang
   problem and disable it again when you have the file. The section shows the active file and a
   signed download link, and its action selector can start a new file, delete all files or refresh
   the link. Deleting requires the confirmation checkbox. The files are redacted (tokens, keys, VIN,
-  email, phone, PIN, identifiers and location hidden), rotate at 10 MB and keep the five most
+  email, phone, PIN, identifiers, nicknames and location hidden), rotate at 10 MB and keep the five most
   recent segments, so the rotation keeps the disk use bounded.
 
 ## Automation examples
@@ -373,15 +376,13 @@ automation:
 - **S07 live telemetry does not appear**: the S07 (`protocolType: TLV`) keeps the REST
   snapshot when the broker is unavailable or rejects the account token, so charging fields and
   commands keep working. The ASEAN car is verified; the European broker is still pending
-  validation, so an ES car may stay on REST. The session state and any connection error are shown
+  validation, so an ES car may stay on REST. The session is enabled by default and keeps retrying in
+  the background; the log warns once per error. The session state and any connection error are shown
   in the diagnostics report; the investigation note lists the confirmed and unverified signals.
 - **SDA vehicle (E07) remote controls or MQTT telemetry misbehave**: remote controls are not
-  supported on the SDA platform yet. For telemetry or MQTT reports, the release ships two helpers
-  under [`tools/`](tools): the [`sda-mqtt-probe`](tools/sda-mqtt-probe) runs on your computer with no
-  phone setup and reports how the broker session works, and the
-  [`sda-mqtt-capture`](tools/sda-mqtt-capture) kit decodes the official app's MQTT frames locally
-  (secrets, plate and location are masked in the logs they produce). Neither is part of the HACS
-  install.
+  supported on the SDA platform yet. For telemetry or MQTT reports, enable the full diagnostics
+  capture in the integration options and attach the downloaded file; secrets, plate and location
+  are masked in it.
 
 ## Removal
 

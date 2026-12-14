@@ -71,8 +71,8 @@ Pass `enable_api_logging=True` to log every request and response at `WARNING` le
 client = DeepalIntlClient(country="ES", enable_api_logging=True)
 ```
 
-- Tokens, keys, VINs, emails, phones, PINs, serial numbers and user ids are masked; strings longer
-  than 500 characters are truncated (`deepal/redact.py`).
+- Tokens, keys, VINs, emails, phones, PINs, serial numbers, user ids and nicknames are masked;
+  strings longer than 500 characters are truncated (`deepal/redact.py`).
 - Only non-sensitive headers are logged as-is: `selectcountry`, `appversion`, `language`,
   `x-os-version`, `x-tsp-timestamp`, `x-vcs-timestamp`.
 - Logins and refreshes log **booleans** for whether `cacToken`, `userId`, `caUserId` and

@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import asdict, dataclass, field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, NoReturn
@@ -35,17 +35,29 @@ from .deepal import (
     VehicleCondition,
     WarningLightsCondition,
 )
+from .deepal.redact import redact_command_id
 from .snapshot import (
+    SNAPSHOT_REPORTED_STATES,
+    SNAPSHOT_UNPLUGGED_HOLDS,
     SNAPSHOT_VERSION,
     conditions_from_snapshot,
     conditions_to_snapshot,
+    reported_states_from_snapshot,
+    unplugged_holds_from_snapshot,
 )
-from .vehicle_model import is_s05_phev, is_s07, uses_s05_charge_enum
+from .vehicle_model import (
+    VEHICLE_PARKED,
+    is_s05_phev,
+    is_s07,
+    uses_s05_charge_enum,
+    uses_s07_charge_codes,
+)
 from .deepal.mqtt import (
     REST_SUBSYSTEM_WARNING_KEYS,
     S05_CHARGE_GUN_KEYS,
     S05_DASHBOARD_LIGHT_KEYS,
     S05_DC_GUN_KEYS,
+    S07_LIVE_STALE_SECONDS,
     S07_NO_READING_VALUE,
     _as_int,
     is_s05_model,
@@ -88,7 +100,12 @@ _PLAN_HOLD_PREFIXES = ("battery.charge_schedule", "battery.charge_plan")
 _CHARGING_READ_INTERVAL = 600.0
 #: Live-only S07 values REST cannot replace. Five minutes without a real push
 #: means the car or the session stopped; body states are kept.
-LIVE_VALUES_STALE_SECONDS = 300.0
+LIVE_VALUES_STALE_SECONDS = S07_LIVE_STALE_SECONDS
+
+# Pack current that proves an S07 with a gun connected is charging (negative
+# while charging). The margin keeps noise around 0 A from reading as a charge;
+# the weakest home charge (6 A at 230 V) is well beyond it.
+_S07_CHARGING_PACK_CURRENT_A = -1.0
 _LIVE_ONLY_RAW_KEYS = frozenset(
     {
         "vehicleSpeed",
@@ -99,6 +116,14 @@ _LIVE_ONLY_RAW_KEYS = frozenset(
     }
 )
 _LIVE_PUSH_SOURCES = frozenset({"mqtt-push", "legacy-mqtt"})
+#: S07 states the REST condition does not carry, as ``(group, field, live
+#: signals, REST group, REST key)``.
+_S07_LIVE_ONLY_STATES = (
+    ("doors", "hood_open", ("hood", "hoodStatus"), "door", "hood"),
+    ("doors", "front_trunk_open", ("energytrunk",), "door", "liveFrontTrunk"),
+    ("lamps", "front_fog", ("frontFoglamp",), "lamp", "frontFoglamp"),
+    ("lamps", "rear_fog", ("rearFoglamp",), "lamp", "rearFoglamp"),
+)
 
 # A rejected CA/MQTT token triggers a forced session refresh, which bypasses the
 # SDK's own INTL_REFRESH_THROTTLE_SECONDS window (1800 s) because the refresh no
@@ -157,6 +182,8 @@ class _S07ChargeState:
 
     before_remaining: int | None
     rest_charge: tuple[Any, ...] | None
+    #: REST already delivered a last estimate from before the unplug.
+    estimate_refreshed: bool = False
 
 
 @dataclass
@@ -168,8 +195,15 @@ class _S07LiveState:
     rest_charge_fingerprints: dict[str, tuple[Any, ...]] = dataclass_field(
         default_factory=dict
     )
+    #: Last live ``(ac, dc)`` guns with at least one connected.
+    connected_guns: dict[str, tuple[bool, bool]] = dataclass_field(
+        default_factory=dict
+    )
     last_fan: dict[str, float] = dataclass_field(default_factory=dict)
     fan_stopped: set[str] = dataclass_field(default_factory=set)
+    #: States of ``_S07_LIVE_ONLY_STATES`` a source has really reported. A
+    #: stored value outside this set is a parser default, not a reading.
+    reported_states: dict[str, set[str]] = dataclass_field(default_factory=dict)
 
 
 # How long the vehicle needs to complete a command's physical cycle before it
@@ -232,6 +266,18 @@ def _command_failure_error(result: CommandResult) -> HomeAssistantError:
             "message": result.error_message or "",
         },
     )
+
+
+def _is_temporary_error(err: DeepalError) -> bool:
+    """Return whether a failed request says nothing about the session.
+
+    Network errors, rate limits and HTTP 5xx go away on their own. Everything
+    else counts as a rejection, so an unknown gateway code asks for a new login
+    instead of being retried for ever.
+    """
+    if isinstance(err, (DeepalConnectionError, DeepalRateLimitError)):
+        return True
+    return isinstance(err, DeepalAPIError) and (err.status_code or 0) >= 500
 
 
 def _diff_paths(before: Any, after: Any, prefix: str = "") -> dict[str, Any]:
@@ -648,7 +694,8 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             task.cancel()
         self._push_tasks.clear()
         self._push_pending.clear()
-        self._s07_live = _S07LiveState()
+        # The unplugged hold outlives the session: the snapshot still stores it.
+        self._s07_live = _S07LiveState(charge_state=self._s07_live.charge_state)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         session = self._mqtt_session
@@ -699,6 +746,8 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         current = (self.data or {}).get(vehicle_id)
         if self._is_older_condition(current, condition):
             return
+        if not self._live_pushes_are_fresh(vehicle_id):
+            self._forget_stale_live_values(vehicle_id)
         self._s07_live.last_push_at[vehicle_id] = time.monotonic()
         try:
             condition = self._merge_condition(vehicle_id, condition)
@@ -723,14 +772,15 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             _LOGGER.exception("Deepal live MQTT push publication failed")
 
     def _on_live_state(self, state: str, details: dict[str, Any]) -> None:
-        """Keep the last session state for diagnostics and warn on conflicts."""
+        """Keep the last session state for diagnostics and warn once on a conflict."""
         self._mqtt_session_state = {
             "state": state,
             "details": details,
             "at": time.time(),
         }
         if state == "conflict":
-            _LOGGER.warning(
+            _LOGGER.log(
+                logging.DEBUG if details.get("repeated") else logging.WARNING,
                 "Deepal live MQTT session is in conflict; backing off: %s",
                 details,
             )
@@ -1017,11 +1067,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         return True
 
     async def _overlay_app_comfort(
-        self,
-        vehicle: Vehicle,
-        condition: VehicleCondition,
-        *,
-        app_condition: VehicleCondition | None = None,
+        self, vehicle: Vehicle, condition: VehicleCondition
     ) -> VehicleCondition:
         """Overlay the app's seat, steering and charge state onto an MQTT snapshot.
 
@@ -1053,22 +1099,20 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         # register-backed ones are only trusted with a fresh app report: unknown
         # until the app condition confirms them.
         self._apply_s05_warning_rules(vehicle, condition, None)
-        if app_condition is None:
-            try:
-                app_condition = await self.client.get_vehicle_condition(
-                    vehicle.car_id,
-                    vin=vehicle.vin,
-                    model_code=vehicle.model_code,
-                )
-            except DeepalError as err:
-                _LOGGER.debug(
-                    "Deepal app condition overlay failed for %s: %s",
-                    vehicle.car_id,
-                    err,
-                )
-                self._apply_steering_wheel_state(vehicle, condition)
-                return condition
-        assert app_condition is not None
+        try:
+            app_condition = await self.client.get_vehicle_condition(
+                vehicle.car_id,
+                vin=vehicle.vin,
+                model_code=vehicle.model_code,
+            )
+        except DeepalError as err:
+            _LOGGER.debug(
+                "Deepal app condition overlay failed for %s: %s",
+                vehicle.car_id,
+                err,
+            )
+            self._apply_steering_wheel_state(vehicle, condition)
+            return condition
         self._apply_s05_warning_rules(
             vehicle,
             condition,
@@ -1388,9 +1432,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         )
         try:
             return await self._async_refresh_tokens(force=True)
-        except DeepalConnectionError as err:
-            # The CA token is auxiliary to telemetry: a refresh that cannot
-            # reach the gateway must not fail the poll while REST still works.
+        except DeepalError as err:
+            # The CA token is auxiliary to telemetry: a refresh that fails
+            # temporarily must not fail the poll while REST still works.
             _LOGGER.warning(
                 "Deepal session refresh failed (%s); using the REST condition",
                 err,
@@ -1547,10 +1591,10 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         previous = self._previous_condition(vehicle_id)
         self._retain_valid_tire_pressures(vehicle_id, previous, condition)
         if previous is not None:
-            if condition.latitude is None:
+            if condition.latitude is None or condition.longitude is None:
                 condition.latitude = previous.latitude
-            if condition.longitude is None:
                 condition.longitude = previous.longitude
+                condition.location_timestamp = previous.location_timestamp
             self._retain_unknown_warnings(condition, previous)
             _retain_unreported_groups(previous, condition, pending)
             vehicle = self._vehicle(vehicle_id)
@@ -1615,9 +1659,43 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             ):
                 condition.climate.defrost_on = previous.climate.defrost_on
             _retain_seat_levels(previous.seats, condition.seats, pending)
+        self._retain_s07_live_only_states(vehicle_id, previous, condition)
         self._apply_s07_charge_state(vehicle_id, condition)
         self._apply_s07_live_climate(vehicle_id, condition)
         return condition
+
+    def _retain_s07_live_only_states(
+        self,
+        vehicle_id: str,
+        previous: VehicleCondition | None,
+        condition: VehicleCondition,
+    ) -> None:
+        """Keep the S07 states the source of this condition did not carry.
+
+        A signal the report does carry always wins, including the ``3`` that
+        reads unknown. Without a signal ever received the state is unknown,
+        also when a stored condition holds a parser default.
+        """
+        self._ensure_s07_live_state()
+        if not self._is_s07_vehicle(vehicle_id):
+            return
+        reported = self._s07_live.reported_states.setdefault(vehicle_id, set())
+        pushed = (condition.condition_source or "") in _LIVE_PUSH_SOURCES
+        for group, field, signals, rest_group, rest_key in _S07_LIVE_ONLY_STATES:
+            if pushed:
+                raw = condition.mqtt_raw_data or {}
+                carried = any(signal in raw for signal in signals)
+            else:
+                carried = rest_key in (
+                    (condition.raw_data or {}).get(rest_group) or {}
+                )
+            if carried:
+                reported.add(field)
+                continue
+            value = None
+            if previous is not None and field in reported:
+                value = getattr(getattr(previous, group), field)
+            setattr(getattr(condition, group), field, value)
 
     @staticmethod
     def _retain_s07_no_readings(
@@ -1659,10 +1737,25 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             else:
                 condition.doors.locked = previous.doors.locked
         condition.battery.charging_status = previous.battery.charging_status
-        if _as_int(raw.get("carStatus")) not in (None, 1, 2):
-            # A pushed value outside the verified vehicle-status codes must not
-            # blank the REST/previous state.
+        if "obcChrgInpAcI" not in raw:
+            condition.battery.ac_charge_current_a = (
+                previous.battery.ac_charge_current_a
+            )
+        if _as_int(raw.get("carStatus")) not in (1, 2):
+            # A report without the verified vehicle-status codes must not blank
+            # the REST/previous state.
             condition.vehicle_status = previous.vehicle_status
+        if "vehicleSpeed" not in raw:
+            condition.speed_kmh = previous.speed_kmh
+        _copy_missing_fields(
+            condition.battery,
+            previous.battery,
+            ("soc_percentage", "remaining_range_km"),
+        )
+        if "remainChargeTime" not in raw and "chargDeltMins" not in raw:
+            condition.battery.remaining_charge_time_min = (
+                previous.battery.remaining_charge_time_min
+            )
         for warning_field, warning_key in S05_DASHBOARD_LIGHT_KEYS.items():
             if _as_int(raw.get(warning_key)) == S07_NO_READING_VALUE:
                 # The generic warning retention refilled this from the last
@@ -1708,14 +1801,27 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         )
 
     @staticmethod
-    def _charge_fingerprint(condition: VehicleCondition) -> tuple[Any, ...]:
-        """Return the normalized charge values that identify a stale block."""
-        battery = condition.battery
-        return (
-            battery.charger_connected,
-            battery.dc_gun_connected,
-            battery.charging_status,
-            battery.remaining_charge_time_min,
+    def _charge_fingerprint(
+        condition: VehicleCondition,
+    ) -> tuple[Any, ...] | None:
+        """Return the raw REST charge values that identify a stale block.
+
+        The raw payload is used because the hold rewrites the parsed fields and
+        runs more than once per poll: a fingerprint of the parsed values would
+        change on the second pass and release the hold by itself. ``None``
+        means the payload carried no charge block.
+        """
+        charge = (condition.raw_data or {}).get("charge")
+        if not isinstance(charge, dict):
+            return None
+        return tuple(
+            charge.get(key)
+            for key in (
+                "chargeStatus",
+                "chargeConStatus",
+                "dcChargeGunConnectStatus",
+                "remainChargeTime",
+            )
         )
 
     @staticmethod
@@ -1726,76 +1832,144 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         battery.charger_connected = False
         battery.ac_gun_connected = False
         battery.dc_gun_connected = False
+        battery.ac_charge_current_a = 0.0
         battery.remaining_charge_time_min = 0
+
+    def _set_s07_plugged_in(
+        self, vehicle_id: str, condition: VehicleCondition
+    ) -> None:
+        """Apply the live connected guns and the pack current to a condition.
+
+        REST can keep the codes of before the plug-in for several minutes, so
+        a pack current flowing into the battery is enough to report a charge.
+        Without it the REST charge code decides.
+        """
+        battery = condition.battery
+        ac, dc = self._s07_live.connected_guns[vehicle_id]
+        battery.charger_connected = True
+        battery.ac_gun_connected = ac
+        battery.dc_gun_connected = dc
+        current = battery.battery_current_a
+        battery.charging_active = (
+            True
+            if current is not None
+            and current <= _S07_CHARGING_PACK_CURRENT_A
+            and self._live_pushes_are_fresh(vehicle_id)
+            else None
+        )
+
+    @staticmethod
+    def _live_s07_guns(condition: VehicleCondition) -> tuple[bool, bool] | None:
+        """Return the ``(ac, dc)`` guns a push carries, if it has both."""
+        raw = condition.mqtt_raw_data or {}
+        if "acChargeGunConnectionState" not in raw or not any(
+            key in raw for key in S05_DC_GUN_KEYS
+        ):
+            return None
+        ac = condition.battery.ac_gun_connected
+        dc = condition.battery.dc_gun_connected
+        return None if ac is None or dc is None else (ac, dc)
 
     def _apply_s07_charge_state(
         self, vehicle_id: str, condition: VehicleCondition
     ) -> None:
-        """Hold the S07 unplugged state over a stale REST charge block.
+        """Hold the live S07 plug state over a stale REST charge block.
 
         A live report with both guns at ``0`` is authoritative: REST can keep
         saying "charging", cable connected and 89 minutes left after the car is
         unplugged and driven away. The override is remembered with the REST
         charge fingerprint it was captured against, so it survives unchanged
-        polls but yields to a real REST change or a reconnected gun. The raw
-        regional charging enum is never rewritten.
+        polls but yields to a real REST change or a reconnected gun. A live
+        connected gun wins over REST only while pushes are fresh. The raw REST
+        charge code is never rewritten.
         """
         self._ensure_s07_live_state()
         if not self._is_s07_vehicle(vehicle_id):
             return
-        source = condition.condition_source or ""
-        if source in _LIVE_PUSH_SOURCES:
-            raw = condition.mqtt_raw_data or {}
-            if "acChargeGunConnectionState" not in raw or not any(
-                key in raw for key in S05_DC_GUN_KEYS
-            ):
-                return
-            ac = condition.battery.ac_gun_connected
-            dc = condition.battery.dc_gun_connected
-            if ac is None or dc is None:
-                return
-            if not ac and not dc:
-                state = self._s07_live.charge_state.get(vehicle_id)
-                if state is None:
-                    previous = self._previous_condition(vehicle_id)
-                    self._s07_live.charge_state[vehicle_id] = _S07ChargeState(
-                        before_remaining=(
-                            previous.battery.remaining_charge_time_min
-                            if previous is not None
-                            else None
-                        ),
-                        rest_charge=self._s07_live.rest_charge_fingerprints.get(
-                            vehicle_id
-                        ),
-                    )
-                self._set_s07_unplugged(condition)
-                return
-            if ac or dc:
-                state = self._s07_live.charge_state.pop(vehicle_id, None)
-                condition.battery.charging_active = None
-                if (
-                    state is not None
-                    and condition.battery.remaining_charge_time_min is None
-                ):
-                    condition.battery.remaining_charge_time_min = (
-                        state.before_remaining
-                    )
-                return
-            return
+        live = self._s07_live
+        pushed = (condition.condition_source or "") in _LIVE_PUSH_SOURCES
+        if pushed:
+            guns = self._live_s07_guns(condition)
+            if guns is not None:
+                self._remember_s07_guns(vehicle_id, condition, guns)
+        else:
+            self._check_s07_unplugged_hold(vehicle_id, condition)
+        if vehicle_id in live.charge_state:
+            self._set_s07_unplugged(condition)
+        elif vehicle_id in live.connected_guns and (
+            pushed or self._live_pushes_are_fresh(vehicle_id)
+        ):
+            self._set_s07_plugged_in(vehicle_id, condition)
 
-        # REST poll: remember the charge block and keep the unplugged hold only
-        # while that block has not changed.
+    def _remember_s07_guns(
+        self, vehicle_id: str, condition: VehicleCondition, guns: tuple[bool, bool]
+    ) -> None:
+        """Start or release the unplugged hold from the live guns."""
+        live = self._s07_live
+        if any(guns):
+            live.connected_guns[vehicle_id] = guns
+            state = live.charge_state.pop(vehicle_id, None)
+            if state is not None and not condition.battery.remaining_charge_time_min:
+                # The hold had set it to 0.
+                condition.battery.remaining_charge_time_min = state.before_remaining
+            return
+        live.connected_guns.pop(vehicle_id, None)
+        if vehicle_id in live.charge_state:
+            return
+        previous = self._previous_condition(vehicle_id)
+        live.charge_state[vehicle_id] = _S07ChargeState(
+            before_remaining=(
+                previous.battery.remaining_charge_time_min
+                if previous is not None
+                else None
+            ),
+            rest_charge=live.rest_charge_fingerprints.get(vehicle_id),
+        )
+
+    def _check_s07_unplugged_hold(
+        self, vehicle_id: str, condition: VehicleCondition
+    ) -> None:
+        """Release the unplugged hold once REST reports a different charge.
+
+        REST can still deliver the last block from before the unplug, with the
+        same codes and a newer estimate. That single change keeps the hold; a
+        second one means the countdown is running, so the car is charging.
+        """
         fingerprint = self._charge_fingerprint(condition)
-        self._s07_live.rest_charge_fingerprints[vehicle_id] = fingerprint
-        state = self._s07_live.charge_state.get(vehicle_id)
-        if state is None:
+        if fingerprint is None:
             return
-        if state.rest_charge is None:
-            state.rest_charge = fingerprint
-        elif fingerprint != state.rest_charge:
-            self._s07_live.charge_state.pop(vehicle_id, None)
+        live = self._s07_live
+        live.rest_charge_fingerprints[vehicle_id] = fingerprint
+        state = live.charge_state.get(vehicle_id)
+        if state is None or fingerprint == state.rest_charge:
             return
-        self._set_s07_unplugged(condition)
+        if state.rest_charge is not None:
+            same_codes = fingerprint[:-1] == state.rest_charge[:-1]
+            if not same_codes or state.estimate_refreshed:
+                del live.charge_state[vehicle_id]
+                return
+            state.estimate_refreshed = True
+        state.rest_charge = fingerprint
+
+    def _take_rest_charge_code(
+        self, vehicle_id: str, merged: VehicleCondition, polled: VehicleCondition
+    ) -> None:
+        """Take the S07 charge values from a poll older than the last push.
+
+        Pushes are stamped on arrival and never carry the charge code, and not
+        all of them carry the AC current, so the poll is their source even when
+        the rest of the push is newer.
+        """
+        if not self._is_s07_vehicle(vehicle_id):
+            return
+        code = polled.battery.charging_status
+        if code is not None:
+            merged.battery.charging_status = code
+        current = polled.battery.ac_charge_current_a
+        if current is not None and "obcChrgInpAcI" not in (
+            merged.mqtt_raw_data or {}
+        ):
+            merged.battery.ac_charge_current_a = current
 
     def _apply_s07_live_climate(
         self, vehicle_id: str, condition: VehicleCondition
@@ -1826,19 +2000,24 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             condition.climate.power_on = False
         elif (
             self._live_pushes_are_fresh(vehicle_id)
-            and (self._s07_live.last_fan.get(vehicle_id) or 0) > 0
+            and (condition.climate.fan_level or 0) > 0
         ):
             condition.climate.power_on = True
 
     def _expire_s07_live_values(
         self, vehicle_id: str, condition: VehicleCondition
     ) -> None:
-        """Clear the live-only values once pushes have been quiet for five minutes."""
+        """Clear the live-only values once pushes have been quiet for five minutes.
+
+        A last speed of 0 stays while the car reads parked: it stopped before it
+        went quiet, so 0 is still true.
+        """
         if not self._is_s07_vehicle(vehicle_id):
             return
         if self._live_pushes_are_fresh(vehicle_id):
             return
-        condition.speed_kmh = None
+        if condition.speed_kmh != 0 or condition.vehicle_status != VEHICLE_PARKED:
+            condition.speed_kmh = None
         condition.battery.battery_voltage_v = None
         condition.battery.battery_current_a = None
         condition.climate.fan_level = None
@@ -1847,6 +2026,13 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             for key in _LIVE_ONLY_RAW_KEYS:
                 raw.pop(key, None)
 
+    def _forget_stale_live_values(self, vehicle_id: str) -> None:
+        """Start over when pushes resume, so a partial one revives nothing old."""
+        self._s07_live.connected_guns.pop(vehicle_id, None)
+        previous = self._previous_condition(vehicle_id)
+        if previous is not None:
+            self._expire_s07_live_values(vehicle_id, previous)
+
     def _carry_s07_live_values(
         self,
         vehicle_id: str,
@@ -1854,9 +2040,12 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         condition: VehicleCondition,
     ) -> None:
         """Keep the live-only values a newer REST poll cannot replace."""
-        if previous is None or not self._live_pushes_are_fresh(vehicle_id):
+        if previous is None or not self._is_s07_vehicle(vehicle_id):
             return
-        if not self._is_s07_vehicle(vehicle_id):
+        if not self._live_pushes_are_fresh(vehicle_id):
+            if condition.speed_kmh is None and previous.speed_kmh == 0:
+                # ``_expire_s07_live_values`` drops it unless the car is parked.
+                condition.speed_kmh = previous.speed_kmh
             return
         if previous.speed_kmh is not None:
             condition.speed_kmh = previous.speed_kmh
@@ -2046,14 +2235,22 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         if not callable(expires_soon) or not expires_soon():
             return
         _LOGGER.debug("Deepal access token close to expiry; refreshing proactively")
-        await self._async_refresh_tokens()
+        try:
+            await self._async_refresh_tokens()
+        except DeepalAPIError as err:
+            # The gateway answered, so the update is still worth trying with the
+            # current token; an expired one reaches the reactive refresh. A
+            # connection error fails the update instead: it would fail as well.
+            _LOGGER.warning("Deepal proactive token refresh failed: %s", err)
 
     async def _async_refresh_tokens(self, force: bool = False) -> bool:
         """Refresh the international session and persist the new tokens.
 
         The SDK decides whether a request actually happens (its throttle may
         return the current session); success is reported only when the access
-        token changed, so callers never retry an unchanged session.
+        token changed, so callers never retry an unchanged session. A temporary
+        failure is raised: it says nothing about the session, so callers must
+        not treat it as a rejected one.
         """
         refresh = getattr(self.client, "refresh_tokens", None)
         if refresh is None or not getattr(self.client, "refresh_token", None):
@@ -2062,11 +2259,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         previous_access_token = getattr(self.client, "access_token", None)
         try:
             token = await refresh(force=force)
-        except DeepalConnectionError:
-            # A transport failure is not a rejected session: the update path
-            # reports it as UpdateFailed instead of starting reauthentication.
-            raise
         except DeepalError as err:
+            if _is_temporary_error(err):
+                raise
             _LOGGER.error("Deepal token refresh failed: %s", err)
             return False
 
@@ -2101,7 +2296,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         kick-out error until the next poll. Mirrors the update path: refresh
         with the stored refresh token, persist the new tokens and retry the
         failed call once. Re-raises the original error when the session cannot
-        be refreshed.
+        be refreshed, or the refresh error when that failure is temporary.
         """
         try:
             return await action()
@@ -2274,6 +2469,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 # Keep the push's newer MQTT fields but take the REST-only
                 # fields, including a subsystem light the poll just confirmed.
                 merged = self._merge_rest_only_fields(latest, condition)
+                self._take_rest_charge_code(vehicle_id, merged, condition)
                 self._apply_s07_charge_state(vehicle_id, merged)
                 self._apply_s07_live_climate(vehicle_id, merged)
                 self._expire_s07_live_values(vehicle_id, merged)
@@ -2497,7 +2693,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             _LOGGER.warning("Deepal authentication failed, attempting token refresh")
             try:
                 refreshed = await self._async_refresh_tokens(force=True)
-            except DeepalConnectionError as refresh_err:
+            except DeepalRateLimitError as refresh_err:
+                self._raise_rate_limited(refresh_err)
+            except DeepalError as refresh_err:
                 raise UpdateFailed(
                     f"Error refreshing the Deepal session: {refresh_err}"
                 ) from refresh_err
@@ -2541,7 +2739,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 # A push landed while the poll was in flight (possibly with the
                 # same one-second timestamp): keep its MQTT fields and take the
                 # poll's REST-only fields.
-                data[car_id] = self._merge_rest_only_fields(current, condition)
+                merged = self._merge_rest_only_fields(current, condition)
+                self._take_rest_charge_code(car_id, merged, condition)
+                data[car_id] = merged
         for car_id, condition in data.items():
             self._carry_s07_live_values(
                 car_id, self._previous_condition(car_id), condition
@@ -2572,6 +2772,11 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             _LOGGER.debug("Deepal stored condition could not be read", exc_info=True)
             return
         self._restored = conditions_from_snapshot(VehicleCondition, stored)
+        self._ensure_s07_live_state()
+        for car_id, hold in unplugged_holds_from_snapshot(stored).items():
+            self._s07_live.charge_state.setdefault(car_id, _S07ChargeState(**hold))
+        for car_id, fields in reported_states_from_snapshot(stored).items():
+            self._s07_live.reported_states.setdefault(car_id, set()).update(fields)
 
     def _snapshot_payload(self) -> dict[str, Any]:
         """Return the data written to the store (the conditions last published).
@@ -2580,19 +2785,31 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         turning it off removes the coordinates from the stored condition.
         """
         options = getattr(self.entry, "options", None) or {}
-        return conditions_to_snapshot(
+        payload = conditions_to_snapshot(
             self.data,
             include_location=bool(
                 options.get(CONF_ENABLE_LOCATION, DEFAULT_ENABLE_LOCATION)
             ),
         )
+        self._ensure_s07_live_state()
+        payload[SNAPSHOT_REPORTED_STATES] = {
+            car_id: sorted(fields)
+            for car_id, fields in self._s07_live.reported_states.items()
+        }
+        payload[SNAPSHOT_UNPLUGGED_HOLDS] = {
+            car_id: asdict(hold)
+            for car_id, hold in self._s07_live.charge_state.items()
+        }
+        return payload
 
     def _charging_flag(self, car_id: str, condition: VehicleCondition) -> bool | None:
         """Return the charging flag with the vehicle's model semantics."""
         vehicle = self._vehicle(car_id)
         if uses_s05_charge_enum(vehicle, condition):
             return charging_flag(condition, True)
-        return charging_flag(condition)
+        return charging_flag(
+            condition, s07=uses_s07_charge_codes(vehicle, condition)
+        )
 
     def _track_charging(self, data: dict[str, VehicleCondition]) -> None:
         """Feed one telemetry snapshot into the charging-session tracker."""
@@ -2945,7 +3162,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 _LOGGER.debug(
                     "Deepal stateless command %s still pending after %.0fs; "
                     "returning",
-                    command_id,
+                    redact_command_id(command_id),
                     min(timeout, _STATELESS_COMMAND_TIMEOUT),
                 )
                 return
@@ -2974,13 +3191,6 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             return
         data[vehicle_id] = condition
         self.async_set_updated_data(data)
-
-    def vehicle_uses_mqtt(self, car_id: str) -> bool:
-        """Return whether a vehicle reports telemetry over MQTT."""
-        if not isinstance(self.client, DeepalIntlClient):
-            return False
-        vehicle = next((item for item in self.vehicles if item.car_id == car_id), None)
-        return bool(vehicle and self.client.is_mqtt_vehicle(vehicle))
 
     async def _async_poll_command(
         self,
@@ -3060,14 +3270,14 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                     _LOGGER.debug(
                         "Deepal command %s is still pending after %.0fs; keeping "
                         "the optimistic state until the next poll",
-                        command_id,
+                        redact_command_id(command_id),
                         effective_timeout,
                     )
                 else:
                     _LOGGER.warning(
                         "Deepal command %s timed out before the vehicle reported "
                         "new data",
-                        command_id,
+                        redact_command_id(command_id),
                     )
                 return
 
