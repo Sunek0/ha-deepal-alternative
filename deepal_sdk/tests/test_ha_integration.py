@@ -9,7 +9,9 @@ transport and the suite never opens a real socket.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import timedelta
+from enum import Enum
 from unittest.mock import AsyncMock
 
 import httpx
@@ -629,6 +631,17 @@ async def test_entity_platforms_are_registered(
     assert image_state.attributes["friendly_name"] == "Test Car Vehicle image"
 
 
+def _snapshot_plain(value):
+    """Normalize Home Assistant enum keys and values to stable primitives."""
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Mapping):
+        return {str(_snapshot_plain(key)): _snapshot_plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_plain(item) for item in value]
+    return value
+
+
 async def test_loaded_entry_entity_state_snapshot(
     hass: HomeAssistant,
     init_integration,
@@ -655,7 +668,7 @@ async def test_loaded_entry_entity_state_snapshot(
             )
         states[entity_entry.entity_id] = {
             "state": state.state,
-            "attributes": attributes,
+            "attributes": _snapshot_plain(attributes),
         }
     assert states == snapshot
 

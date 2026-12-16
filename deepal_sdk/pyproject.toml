@@ -19,6 +19,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Test tooling without the Home Assistant harness, so CI can pair the harness
+# with the exact Home Assistant version under test.
+test = [
+    "pillow>=13.0.0",
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.4.0",
+    "ruff>=0.17.6",
+]
 dev = [
     "pillow>=13.0.0",
     "pytest>=9.0.3",
