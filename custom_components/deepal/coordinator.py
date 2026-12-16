@@ -1,6 +1,7 @@
 """DataUpdateCoordinator for Changan Deepal integration."""
 
 import asyncio
+import copy
 import logging
 import math
 import time
@@ -43,8 +44,10 @@ from .snapshot import (
     conditions_from_snapshot,
     conditions_to_snapshot,
     reported_states_from_snapshot,
+    snapshot_store_key,
     unplugged_holds_from_snapshot,
 )
+from .save_window import delay_save_by_deadline
 from .vehicle_model import (
     VEHICLE_PARKED,
     is_s05_phev,
@@ -99,7 +102,9 @@ _PLAN_HOLD_SECONDS = 30.0
 _PLAN_HOLD_PREFIXES = ("battery.charge_schedule", "battery.charge_plan")
 _CHARGING_READ_INTERVAL = 600.0
 #: Live-only S07 values REST cannot replace. Five minutes without a real push
-#: means the car or the session stopped; body states are kept.
+#: means the car or the session stopped. The doors, boot and plug state are
+#: kept; the hood, front boot and fog lamps have their own end (see
+#: ``_retain_s07_live_only_states``).
 LIVE_VALUES_STALE_SECONDS = S07_LIVE_STALE_SECONDS
 
 # Pack current that proves an S07 with a gun connected is charging (negative
@@ -134,7 +139,8 @@ _CA_REFRESH_MIN_INTERVAL = 3600.0
 # fraction of the previous value as a meter reset; smaller drops are precision
 # dips that trigger a warning and subtract the delta from the long-term sum.
 _ODOMETER_RESET_RATIO = 0.9
-# The last published condition is written at most this often (seconds).
+# The last published condition is written at most this long after the first
+# unsaved update (seconds), however often updates keep arriving.
 _SNAPSHOT_SAVE_DELAY = 30.0
 # Pushed conditions are coalesced per vehicle to absorb the car's delta bursts.
 # REST-only fields are refreshed by the periodic scan, not by a per-push overlay.
@@ -174,6 +180,23 @@ class _OptimisticFieldHold:
 
     expires: float
     value: Any
+    #: Last non-empty value a report carried while the hold masked it.
+    reported: Any = None
+
+
+@dataclass
+class _OptimisticChange:
+    """The fields one command changed, so a failure undoes exactly those."""
+
+    vehicle_id: str
+    #: Path to the optimistic value.
+    values: dict[str, Any]
+    #: Path to the value shown before the command.
+    before: dict[str, Any]
+    #: Path to the hold of an earlier command this one replaced.
+    replaced: dict[str, _OptimisticFieldHold]
+    #: Paths an earlier command had already marked as unconfirmed.
+    was_pending: set[str]
 
 
 @dataclass
@@ -204,6 +227,9 @@ class _S07LiveState:
     #: States of ``_S07_LIVE_ONLY_STATES`` a source has really reported. A
     #: stored value outside this set is a parser default, not a reading.
     reported_states: dict[str, set[str]] = dataclass_field(default_factory=dict)
+    #: When the record of reported states was restored from the snapshot; it
+    #: counts as live evidence for the expiry of those states after a restart.
+    states_restored_at: dict[str, float] = dataclass_field(default_factory=dict)
 
 
 # How long the vehicle needs to complete a command's physical cycle before it
@@ -297,6 +323,15 @@ def _path_get(obj: Any, path: str) -> Any:
     for part in path.split("."):
         obj = getattr(obj, part)
     return obj
+
+
+def _dump_get(dump: Any, path: str) -> Any:
+    """Return the value at a dotted path of a model dump, ``None`` if absent."""
+    for part in path.split("."):
+        if not isinstance(dump, dict):
+            return None
+        dump = dump.get(part)
+    return dump
 
 
 def _path_set(obj: Any, path: str, value: Any) -> None:
@@ -628,10 +663,24 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         # Last conditions stored before the restart; only the previous state of
         # the merge rules until the first poll of this run has been published.
         self._store: Store[dict[str, Any]] = Store(
-            hass, SNAPSHOT_VERSION, f"{DOMAIN}.{entry.entry_id}.last_condition"
+            hass, SNAPSHOT_VERSION, snapshot_store_key(entry.entry_id)
         )
+        self._snapshot_save_deadline: float | None = None
+        self._stores_closed = False
         self._restored: dict[str, VehicleCondition] = {}
         self._restored_loaded = False
+
+    def _publish(self, data: dict[str, VehicleCondition]) -> None:
+        """Publish new data to the entities without touching the scan timer.
+
+        ``async_set_updated_data`` cancels the refresh timer and the debounced
+        refresh and starts a new interval, so pushes or command updates that
+        arrive more often than the scan interval would stop the periodic poll
+        and shorten a rate-limit deferral. Only the poll itself reschedules.
+        """
+        self.data = data
+        self.last_update_success = True
+        self.async_update_listeners()
 
     def mqtt_attempt(self, vehicle_id: str) -> dict[str, Any] | None:
         """Return the last failed MQTT exchange details for diagnostics."""
@@ -764,10 +813,8 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             self._vehicle_generation[vehicle_id] = (
                 self._vehicle_generation.get(vehicle_id, 0) + 1
             )
-            self.async_set_updated_data(data)
-            store = getattr(self, "_store", None)
-            if store is not None:
-                store.async_delay_save(self._snapshot_payload, _SNAPSHOT_SAVE_DELAY)
+            self._publish(data)
+            self._schedule_snapshot_save()
         except Exception:  # noqa: BLE001 - a bad push must not kill the session
             _LOGGER.exception("Deepal live MQTT push publication failed")
 
@@ -796,8 +843,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
 
         The list changes rarely and the account is rate limited, so it is
         re-checked at most every ten minutes. A failed or empty refresh keeps
-        the current list; a different vehicle set triggers a config entry
-        reload so the platforms are rebuilt for the new set.
+        the current list; an empty first list fails the update so the setup
+        is retried. A different vehicle set triggers a config entry reload so
+        the platforms are rebuilt for the new set.
         """
         now = time.monotonic()
         first_fetch = not self.vehicles
@@ -816,7 +864,13 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             return
         if not vehicles:
             if first_fetch:
-                self.vehicles = []
+                # The config flow rejects accounts without vehicles, so this
+                # is an anomaly. Failing the update makes Home Assistant retry
+                # the setup instead of loading an entry with no entities, and
+                # nothing has touched the registry yet.
+                raise UpdateFailed(
+                    "The Deepal account reported no vehicles; retrying"
+                )
             else:
                 _LOGGER.warning(
                     "Deepal account reported no vehicles; keeping the current list"
@@ -1226,7 +1280,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
 
     def _register_optimistic_hold(
         self, vehicle_id: str, before: dict[str, Any], after: dict[str, Any]
-    ) -> None:
+    ) -> _OptimisticChange | None:
         """Remember the fields a command changed so reports cannot revert them.
 
         Holds are kept per changed field and merged with the holds of earlier
@@ -1234,13 +1288,24 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         while a command that touches the same field refreshes its value and its
         window. The changed paths are also marked as unconfirmed: the merge
         will not restore them from the previous condition once the hold expires
-        unless a report carried them.
+        unless a report carried them. The returned record lets a failed
+        command undo exactly what it changed.
         """
         changes = _diff_paths(before, after)
         if not changes:
-            return
+            return None
         now = time.monotonic()
         hold = self._optimistic_holds.setdefault(vehicle_id, {})
+        pending = self._optimistic_pending.setdefault(vehicle_id, set())
+        change = _OptimisticChange(
+            vehicle_id=vehicle_id,
+            values=dict(changes),
+            before={
+                path: copy.deepcopy(_dump_get(before, path)) for path in changes
+            },
+            replaced={path: hold[path] for path in changes if path in hold},
+            was_pending=pending & set(changes),
+        )
         for path, value in changes.items():
             window = (
                 _PLAN_HOLD_SECONDS
@@ -1248,7 +1313,77 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 else _OPTIMISTIC_HOLD_SECONDS
             )
             hold[path] = _OptimisticFieldHold(now + window, value)
-        self._optimistic_pending.setdefault(vehicle_id, set()).update(changes)
+        pending.update(changes)
+        return change
+
+    def _release_optimistic_change(self, change: _OptimisticChange) -> None:
+        """Undo the optimistic update of one failed command.
+
+        Only the paths this command changed are touched. Each one gets back the
+        last value a report carried while the hold masked it, or else the value
+        shown before the command, and only while it still shows the optimistic
+        value: a newer report with another value wins. The holds and
+        unconfirmed marks of other commands stay.
+        """
+        vehicle_id = change.vehicle_id
+        now = time.monotonic()
+        hold = self._optimistic_holds.get(vehicle_id, {})
+        pending = self._optimistic_pending.get(vehicle_id, set())
+        data = dict(self.data or {})
+        current = data.get(vehicle_id)
+        restored = current.model_copy(deep=True) if current is not None else None
+        changed = False
+        for path, value in change.values.items():
+            fallback = change.before.get(path)
+            entry = hold.get(path)
+            if entry is not None and entry.value == value:
+                if entry.reported is not None:
+                    fallback = entry.reported
+                earlier = change.replaced.get(path)
+                if earlier is not None and now < earlier.expires:
+                    hold[path] = earlier
+                else:
+                    del hold[path]
+            if path not in change.was_pending:
+                pending.discard(path)
+            if restored is None:
+                continue
+            try:
+                if _path_get(restored, path) == value:
+                    _path_set(restored, path, copy.deepcopy(fallback))
+                    changed = True
+            except AttributeError:
+                continue
+        if not hold:
+            self._optimistic_holds.pop(vehicle_id, None)
+        if not pending:
+            self._optimistic_pending.pop(vehicle_id, None)
+        if changed:
+            data[vehicle_id] = restored
+            self._publish(data)
+
+    def _mask_optimistic_hold(
+        self, vehicle_id: str, condition: VehicleCondition
+    ) -> None:
+        """Write the active held values without confirming or releasing any.
+
+        A poll applies the holds per vehicle as it reads them; a command that
+        succeeds before the poll publishes registers a hold the poll has not
+        seen. Running the full apply again would read the masked values as a
+        confirmation, so this pass only writes them.
+        """
+        hold = self._optimistic_holds.get(vehicle_id)
+        if not hold:
+            return
+        now = time.monotonic()
+        for path, entry in hold.items():
+            if now >= entry.expires:
+                continue
+            try:
+                if _path_get(condition, path) != entry.value:
+                    _path_set(condition, path, entry.value)
+            except AttributeError:
+                continue
 
     def _apply_optimistic_hold(
         self, vehicle_id: str, condition: VehicleCondition
@@ -1279,6 +1414,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                             # plan list from before the command.
                             remaining[path] = entry
                         continue
+                    reported = _path_get(condition, path)
+                    if reported is not None:
+                        entry.reported = reported
                     _path_set(condition, path, entry.value)
                 except AttributeError:
                     self._optimistic_pending.get(vehicle_id, set()).discard(path)
@@ -1675,12 +1813,21 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         A signal the report does carry always wins, including the ``3`` that
         reads unknown. Without a signal ever received the state is unknown,
         also when a stored condition holds a parser default.
+
+        Only the live report carries these states, so the retention ends when
+        nothing can correct them any more: a fog lamp that is on turns off when
+        the car reports power off or live data is stale, and the hood and front
+        boot are forgotten when live data is stale or the live session is
+        disabled (see ``_live_only_states_are_fresh``).
         """
         self._ensure_s07_live_state()
         if not self._is_s07_vehicle(vehicle_id):
             return
         reported = self._s07_live.reported_states.setdefault(vehicle_id, set())
         pushed = (condition.condition_source or "") in _LIVE_PUSH_SOURCES
+        fresh = self._live_only_states_are_fresh(vehicle_id)
+        forget_body = not fresh or not getattr(self, "live_session_enabled", True)
+        lamps_off = not fresh or condition.power_status == 0
         for group, field, signals, rest_group, rest_key in _S07_LIVE_ONLY_STATES:
             if pushed:
                 raw = condition.mqtt_raw_data or {}
@@ -1695,7 +1842,32 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             value = None
             if previous is not None and field in reported:
                 value = getattr(getattr(previous, group), field)
+            if group == "doors" and forget_body:
+                reported.discard(field)
+                value = None
+            elif group == "lamps" and lamps_off and value is True:
+                value = False
             setattr(getattr(condition, group), field, value)
+
+    def _live_only_states_are_fresh(self, vehicle_id: str) -> bool:
+        """Return whether the S07 live-only states had live data recently.
+
+        Live data is a real push or, after a restart, the restore of the
+        record of received states, so a restart alone does not forget them.
+        The window is the five minutes of the other live-only values.
+        """
+        live = self._s07_live
+        times = [
+            stamp
+            for stamp in (
+                live.last_push_at.get(vehicle_id),
+                live.states_restored_at.get(vehicle_id),
+            )
+            if stamp is not None
+        ]
+        return bool(times) and (
+            time.monotonic() - max(times) <= LIVE_VALUES_STALE_SECONDS
+        )
 
     @staticmethod
     def _retain_s07_no_readings(
@@ -2478,7 +2650,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 data[vehicle_id] = merged
                 self._track_charging(data)
                 self._sync_charging_read(data)
-                self.async_set_updated_data(data)
+                self._publish(data)
                 return
         self._carry_s07_live_values(
             vehicle_id, self._previous_condition(vehicle_id), condition
@@ -2491,7 +2663,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         data[vehicle_id] = condition
         self._track_charging(data)
         self._sync_charging_read(data)
-        self.async_set_updated_data(data)
+        self._publish(data)
 
     async def _async_wake_and_wait(
         self,
@@ -2743,6 +2915,8 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 self._take_rest_charge_code(car_id, merged, condition)
                 data[car_id] = merged
         for car_id, condition in data.items():
+            # A command may have succeeded after this poll read the car.
+            self._mask_optimistic_hold(car_id, condition)
             self._carry_s07_live_values(
                 car_id, self._previous_condition(car_id), condition
             )
@@ -2758,8 +2932,49 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         for car_id in list(self._restored):
             if car_id in data:
                 del self._restored[car_id]
-        self._store.async_delay_save(self._snapshot_payload, _SNAPSHOT_SAVE_DELAY)
+        self._schedule_snapshot_save()
         return data
+
+    def _schedule_snapshot_save(self) -> None:
+        """Ask for the stored condition to be written within 30 seconds.
+
+        The deadline is fixed when the first request opens the window, so
+        pushes that keep arriving cannot postpone the write for ever. Nothing
+        is saved once the stores were flushed or removed.
+        """
+        store = getattr(self, "_store", None)
+        if store is None or getattr(self, "_stores_closed", False):
+            return
+        self._snapshot_save_deadline = delay_save_by_deadline(
+            store,
+            self._snapshot_payload,
+            _SNAPSHOT_SAVE_DELAY,
+            getattr(self, "_snapshot_save_deadline", None),
+        )
+
+    async def async_flush_stores(self) -> None:
+        """Write the pending saves now and stop saving (entry unload).
+
+        A command that finishes after the unload must not write again, so the
+        stores stay closed for the rest of this coordinator's life.
+        """
+        if getattr(self, "_stores_closed", False):
+            return
+        self._stores_closed = True
+        if getattr(self, "_snapshot_save_deadline", None) is not None:
+            try:
+                await self._store.async_save(self._snapshot_payload())
+            except Exception:  # noqa: BLE001 - unload must continue
+                _LOGGER.debug("Deepal stored condition flush failed", exc_info=True)
+        if self.charging is not None:
+            await self.charging.async_flush()
+
+    async def async_remove_stores(self) -> None:
+        """Delete both stores and cancel their pending saves (entry removal)."""
+        self._stores_closed = True
+        await self._store.async_remove()
+        if self.charging is not None:
+            await self.charging.async_remove()
 
     async def _async_load_snapshot(self) -> None:
         """Load the conditions stored before the restart, once per run."""
@@ -2775,8 +2990,10 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         self._ensure_s07_live_state()
         for car_id, hold in unplugged_holds_from_snapshot(stored).items():
             self._s07_live.charge_state.setdefault(car_id, _S07ChargeState(**hold))
+        restored_at = time.monotonic()
         for car_id, fields in reported_states_from_snapshot(stored).items():
             self._s07_live.reported_states.setdefault(car_id, set()).update(fields)
+            self._s07_live.states_restored_at[car_id] = restored_at
 
     def _snapshot_payload(self) -> dict[str, Any]:
         """Return the data written to the store (the conditions last published).
@@ -3089,6 +3306,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             return
 
         applied_optimistic = False
+        change: _OptimisticChange | None = None
 
         if optimistic_update is not None and current is not None:
             try:
@@ -3101,9 +3319,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                     self._s07_live.fan_stopped.discard(vehicle_id)
                 data = dict(self.data or {})
                 data[vehicle_id] = updated
-                self.async_set_updated_data(data)
+                self._publish(data)
                 applied_optimistic = True
-                self._register_optimistic_hold(
+                change = self._register_optimistic_hold(
                     vehicle_id, before, updated.model_dump()
                 )
             except Exception:  # noqa: BLE001 - never break the command
@@ -3122,9 +3340,32 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 applied_optimistic=applied_optimistic,
             )
         except HomeAssistantError:
-            if applied_optimistic and current is not None:
-                self._restore_condition(vehicle_id, current)
+            if change is not None:
+                self._release_optimistic_change(change)
             raise
+
+    async def _async_read_command_result(
+        self, vehicle_id: str, command_id: str
+    ) -> CommandResult | None:
+        """Read a command result; ``None`` when the read failed temporarily.
+
+        The car may already have accepted the command, so a network error, a
+        rate limit or an HTTP 5xx says nothing about its outcome: the caller
+        tries again at the next interval until its confirmation window ends.
+        """
+        try:
+            return await self._async_with_session_retry(
+                lambda: self.client.control_result_status(vehicle_id, command_id)
+            )
+        except DeepalError as err:
+            if not _is_temporary_error(err):
+                raise
+            _LOGGER.debug(
+                "Deepal command %s: result read failed, retrying: %s",
+                redact_command_id(command_id),
+                err,
+            )
+            return None
 
     async def _async_confirm_stateless_command(
         self,
@@ -3145,14 +3386,12 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         deadline = loop.time() + min(timeout, _STATELESS_COMMAND_TIMEOUT)
 
         while True:
-            result = await self._async_with_session_retry(
-                lambda: self.client.control_result_status(vehicle_id, command_id)
-            )
+            result = await self._async_read_command_result(vehicle_id, command_id)
 
-            if result.status is CommandResultStatus.FAILED:
+            if result is not None and result.status is CommandResultStatus.FAILED:
                 raise _command_failure_error(result)
 
-            if result.status in (
+            if result is not None and result.status in (
                 CommandResultStatus.SUCCESS,
                 CommandResultStatus.ALREADY_DONE,
             ):
@@ -3168,29 +3407,6 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 return
 
             await asyncio.sleep(interval)
-
-    def _restore_condition(
-        self, vehicle_id: str, condition: VehicleCondition
-    ) -> None:
-        """Undo an optimistic update after a command failure.
-
-        The snapshot is only restored when no newer report has replaced it, so
-        a fresh condition that arrived while polling is never discarded.
-        """
-        self._optimistic_holds.pop(vehicle_id, None)
-        self._optimistic_pending.pop(vehicle_id, None)
-        data = dict(self.data or {})
-        current = data.get(vehicle_id)
-        if current is None:
-            return
-        if (
-            current.last_updated_timestamp is not None
-            and condition.last_updated_timestamp is not None
-            and current.last_updated_timestamp != condition.last_updated_timestamp
-        ):
-            return
-        data[vehicle_id] = condition
-        self.async_set_updated_data(data)
 
     async def _async_poll_command(
         self,
@@ -3221,15 +3437,25 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         condition_changed = False
 
         while True:
-            result = await self._async_with_session_retry(
-                lambda: self.client.control_result_status(vehicle_id, command_id)
-            )
-            if result.status is CommandResultStatus.FAILED:
+            result = await self._async_read_command_result(vehicle_id, command_id)
+            if result is not None and result.status is CommandResultStatus.FAILED:
                 raise _command_failure_error(result)
 
             now = loop.time()
+            condition: VehicleCondition | None = None
             if now >= next_condition_at:
-                condition = await self._async_fetch_condition(vehicle_id)
+                next_condition_at = now + condition_interval
+                try:
+                    condition = await self._async_fetch_condition(vehicle_id)
+                except DeepalError as err:
+                    if not _is_temporary_error(err):
+                        raise
+                    _LOGGER.debug(
+                        "Deepal command %s: condition read failed, retrying: %s",
+                        redact_command_id(command_id),
+                        err,
+                    )
+            if condition is not None:
                 # The command confirmation must not expose the unreliable MQTT
                 # steering wheel field: apply the last server-authored state,
                 # as the normal poll's comfort overlay does.
@@ -3241,20 +3467,19 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 # the published condition.
                 self._guard_s05_warning_rules(vehicle_id, condition)
                 condition = self._apply_optimistic_hold(vehicle_id, condition)
-                next_condition_at = now + condition_interval
                 current = (self.data or {}).get(vehicle_id)
                 if self._condition_is_fresh(condition, current):
                     self._update_ready_window(vehicle_id, condition)
                     data = dict(self.data or {})
                     data[vehicle_id] = condition
-                    self.async_set_updated_data(data)
+                    self._publish(data)
                 if (
                     condition.last_updated_timestamp is not None
                     and condition.last_updated_timestamp != previous_last_updated
                 ):
                     condition_changed = True
 
-            if result.status in (
+            if result is not None and result.status in (
                 CommandResultStatus.SUCCESS,
                 CommandResultStatus.ALREADY_DONE,
             ):

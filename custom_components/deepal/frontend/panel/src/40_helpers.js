@@ -66,6 +66,16 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+/** Model label shown by the card, optionally without the brand prefix. */
+function modelDisplayName(model, includeBrand = true) {
+  const text = String(model || "").trim();
+  if (!text || includeBrand) return text;
+  const prefix = `${PANEL_MODEL_BRAND} `;
+  return text.toUpperCase().startsWith(prefix.toUpperCase())
+    ? text.slice(prefix.length).trim()
+    : text;
+}
+
 /** Upper-case alphanumerics of the vehicle model, for containment checks. */
 function normalizeModelText(value) {
   return String(value || "")
@@ -89,12 +99,15 @@ function hasFuelEntities(vehicle) {
  */
 function detectProfile(vehicle) {
   const model = normalizeModelText(vehicle && vehicle.model);
-  if (PANEL_S05_MODEL_TOKENS.some((token) => model.includes(token))) {
+  const matches = (tokens, prefixes) =>
+    tokens.some((token) => model.includes(token)) ||
+    prefixes.some((prefix) => model.startsWith(prefix));
+  if (matches(PANEL_S05_MODEL_TOKENS, PANEL_S05_MODEL_PREFIXES)) {
     return hasFuelEntities(vehicle)
       ? PANEL_PROFILE_S05_PHEV
       : PANEL_PROFILE_S05_EV;
   }
-  if (PANEL_S07_MODEL_TOKENS.some((token) => model.includes(token))) {
+  if (matches(PANEL_S07_MODEL_TOKENS, PANEL_S07_MODEL_PREFIXES)) {
     return PANEL_PROFILE_S07;
   }
   return PANEL_PROFILE_GENERIC;
@@ -135,7 +148,7 @@ function buildVehicles(entities, devices) {
   for (const entry of Object.values(entities)) {
     if (entry.platform !== "deepal") continue;
     if (!entry.device_id || !entry.translation_key) continue;
-    if (entry.disabled_by || entry.hidden_by) continue;
+    if (entry.disabled_by || entry.hidden_by || entry.hidden) continue;
     const domain = String(entry.entity_id).split(".")[0];
     if (!PANEL_DOMAINS.includes(domain)) continue;
     let vehicle = vehicles.get(entry.device_id);
@@ -303,4 +316,101 @@ function formatTime(hass, entityId) {
   if (!state) return null;
   const raw = String(state.state);
   return /^\d{1,2}:\d{2}/.test(raw) ? raw.slice(0, 5).padStart(5, "0") : raw;
+}
+
+
+/** Whole-number state split into number and unit, "—" when not numeric, null when missing. */
+function integerParts(hass, entityId) {
+  const state = stateFor(hass, entityId);
+  if (!state) return null;
+  const value = Number.parseFloat(state.state);
+  if (!Number.isFinite(value)) return { value: "—", unit: "", raw: null };
+  return {
+    value: new Intl.NumberFormat(panelLanguage(hass), { maximumFractionDigits: 0 }).format(Math.round(value)),
+    unit: state.attributes.unit_of_measurement || "",
+    raw: value,
+  };
+}
+
+/** Level (0-100) of a percentage state, or null when it is not a usable number. */
+function percentLevel(hass, entityId) {
+  const state = stateFor(hass, entityId);
+  if (!state) return null;
+  const value = Number.parseFloat(state.state);
+  return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null;
+}
+
+/** Tone of a battery level: critical at 10 % or less, low at 20 % or less. */
+function batteryTone(level) {
+  if (level === null) return "";
+  if (level <= 10) return "bad";
+  if (level <= 20) return "warn";
+  return "";
+}
+
+/** Ring gauge; the circle has a circumference of 100 so the dash is the percentage. */
+function ringSvg(level, extraClass = "") {
+  const fill =
+    level === null || level <= 0
+      ? ""
+      : `<circle class="fill" cx="18" cy="18" r="15.9155" fill="none" stroke-width="3.4" stroke-linecap="round" stroke-dasharray="${level.toFixed(1)} 100"/>`;
+  return `<svg class="ring ${extraClass}" viewBox="0 0 36 36" aria-hidden="true"><circle class="track" cx="18" cy="18" r="15.9155" fill="none" stroke-width="3.4"/>${fill}</svg>`;
+}
+
+/** Short age of a timestamp (5m, 3h, 2d) and its tone, or null. */
+function compactAge(value, now = Date.now()) {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return null;
+  const minutes = Math.max(0, Math.round((now - time) / 60000));
+  const text =
+    minutes < 1 ? "<1m" : minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
+  return { text, tone: minutes <= 60 ? "" : minutes <= 1440 ? "warn" : "bad" };
+}
+
+/** Whether a CSS colour is light (true), dark (false) or unknown (null). */
+function colorIsLight(value) {
+  const text = String(value || "").trim();
+  let rgb = null;
+  let match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text);
+  if (match) {
+    const hex = match[1].length === 3 ? match[1].split("").map((c) => c + c).join("") : match[1];
+    rgb = [0, 2, 4].map((i) => Number.parseInt(hex.slice(i, i + 2), 16));
+  } else {
+    match = /^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/i.exec(text);
+    if (match) rgb = [Number(match[1]), Number(match[2]), Number(match[3])];
+  }
+  if (!rgb) return null;
+  const [r, g, b] = rgb.map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.4;
+}
+
+/**
+ * Mark an element as light or dark from the theme card background so its own
+ * tokens follow the theme. Elements in their own shadow root (the settings and
+ * the card editor) cannot inherit the card attribute, so each one calls this.
+ */
+function applySchemeTo(element, hass) {
+  let light = null;
+  if (typeof getComputedStyle === "function") {
+    light = colorIsLight(getComputedStyle(element).getPropertyValue("--card-background-color"));
+  }
+  if (light === null && hass && hass.themes && hass.themes.darkMode === false) light = true;
+  element.setAttribute("data-scheme", light ? "light" : "dark");
+}
+
+
+/** Target temperature of a climate state as a number, or null when it reports none. */
+function climateTarget(state) {
+  const raw = state && state.attributes ? state.attributes.temperature : null;
+  if (raw === null || raw === undefined) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Temperature unit of the Home Assistant instance. */
+function temperatureUnit(hass) {
+  return (hass && hass.config && hass.config.unit_system && hass.config.unit_system.temperature) || "°C";
 }

@@ -1,5 +1,8 @@
 """Tests for the official vehicle-model asset manager and view."""
 
+# The imports below must follow ``pytest.importorskip``.
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import hashlib
@@ -8,6 +11,9 @@ import zipfile
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("homeassistant")
+
 from PIL import Image
 from aiohttp import web
 
@@ -245,6 +251,16 @@ async def test_view_serves_cached_image_and_rejects_bad_paths(tmp_path: Path) ->
     ):
         with pytest.raises(web.HTTPNotFound):
             await view.get(None, car_id, token, path)
+
+
+@pytest.mark.asyncio
+async def test_view_rejects_a_non_ascii_token_as_not_found(tmp_path: Path) -> None:
+    hass, client, manager = _manager(tmp_path, _pack_bytes())
+    await manager.async_prefetch(_vehicle())
+    view = VehicleModelAssetView(hass)
+
+    with pytest.raises(web.HTTPNotFound):
+        await view.get(None, "car-1", "t\u00f6ken-\u00e9", "overlook/Ocar1.png")
 
 
 @pytest.mark.asyncio

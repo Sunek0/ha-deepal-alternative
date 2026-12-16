@@ -14,6 +14,7 @@ const PANEL_LANGUAGE_NAMES = {
   pt: "Português",
 };
 const PANEL_ASSETS_URL = "/deepal/frontend/assets";
+const PANEL_MODEL_BRAND = "Deepal";
 
 // Model profiles detected from the registry model plus the entities: the S05
 // family splits into EV and PHEV, the S07 has its own artwork, and anything
@@ -22,8 +23,13 @@ const PANEL_PROFILE_S05_EV = "s05_ev";
 const PANEL_PROFILE_S05_PHEV = "s05_phev";
 const PANEL_PROFILE_S07 = "s07";
 const PANEL_PROFILE_GENERIC = "generic";
+// The same rules as the integration's S05 and S07 classifiers (SDK
+// `is_s05_model` / `is_s07_model`): series names and series codes anywhere in
+// the text, model codes as a prefix (the E07 `SC6501` matches neither).
 const PANEL_S05_MODEL_TOKENS = ["S05", "C857"];
-const PANEL_S07_MODEL_TOKENS = ["S07"];
+const PANEL_S05_MODEL_PREFIXES = ["SC646"];
+const PANEL_S07_MODEL_TOKENS = ["S07", "C673"];
+const PANEL_S07_MODEL_PREFIXES = ["SC6471"];
 // The integration creates the fuel sensors only for fuel vehicles (PHEV /
 // range extender), so their presence is the EV/PHEV discriminator.
 const PANEL_FUEL_ENTITY_KEYS = ["fuel_level", "fuel_range"];
@@ -286,6 +292,20 @@ const PANEL_KEYS = {
   },
   image: { vehicle_image: "vehicle_image" },
 };
+
+// Binary sensors that report something open: doors, windows, trunk and hood.
+const PANEL_OPENING_KEYS = [
+  "door_front_left",
+  "door_front_right",
+  "door_rear_left",
+  "door_rear_right",
+  "window_front_left",
+  "window_front_right",
+  "window_rear_left",
+  "window_rear_right",
+  "trunk",
+  "hood",
+];
 
 // Health warnings, in the order the card lists them, with their icons. The
 // warnings section only renders while at least one of them is active.

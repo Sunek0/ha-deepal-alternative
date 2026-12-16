@@ -16,11 +16,10 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MANUFACTURER, DEFAULT_MODEL
 from .charging import charging_flag
 from .coordinator import DeepalDataUpdateCoordinator
 from .deepal import DeepalIntlClient
-from .entity import remove_entity_registry_entries
+from .entity import remove_entity_registry_entries, vehicle_device_info
 from .runtime_data import DeepalConfigEntry
 from .vehicle_model import (
     is_s05,
@@ -161,12 +160,7 @@ class DeepalBaseBinarySensor(CoordinatorEntity[DeepalDataUpdateCoordinator], Bin
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.vehicle.car_id)},
-            name=self.vehicle.series_name or DEFAULT_MODEL,
-            manufacturer=MANUFACTURER,
-            model=self.vehicle.series_name or DEFAULT_MODEL,
-        )
+        return vehicle_device_info(self.vehicle)
 
 
 class DeepalChargerPluggedBinarySensor(DeepalBaseBinarySensor):

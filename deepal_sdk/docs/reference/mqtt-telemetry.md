@@ -110,10 +110,13 @@ MQTT 5.0 (protocol level 5) with an empty CONNECT properties block, like the app
    over `base64 + gzip + JSON`.
 7. Decrypt the `rs`/`sers` fields of the responses and accumulate the parameters of the
    `car_condition`, `BDC_Service`, `BMS_Service`, `OBC_Service` and `THU_Service` services.
-8. Send `PINGREQ` when the effective keepalive expires while waiting. Before closing, publish the
+8. Send `PINGREQ` when the effective keepalive expires while waiting; one `MqttPacketReader` per
+   connection keeps the ping deadline and a partially read packet across reads, and acknowledges a
+   QoS 1 message before its payload is decoded. Before closing, publish the
    `logout` service on the login topic at the effective QoS (only when the login completed) and
    then send `DISCONNECT` (reason code `0`). A logout failure is recorded and never prevents the
-   socket from closing.
+   socket from closing. The wait for the peer's close is bounded by the connect timeout; a silent
+peer is aborted.
 
 The exchange returns as soon as a `/properties/get/res` message carries more than 10 parameters, or
 once the accumulated partial set exceeds 30 parameters after the request, or at the timeout
@@ -264,11 +267,16 @@ call with `condition_source = "legacy-mqtt"` and is not re-emitted as a push.
 The connection uses the identity resolved from `getConnConf` (explicit `clientId`/`userName` or the
 login DID), clean start and the cluster/CONNACK limits. A keepalive task sends `PINGREQ` and closes
 the socket when `PINGRESP` is missing. Reconnects use exponential backoff with jitter; a rejected
-authentication triggers one session refresh and retry; three connections in a row closed within
-60 seconds (`conflict_window`) enter a conflict backoff instead of a tight loop. The transport lock is held only while connecting; once
-connected, a one-shot call acquires the lock, sees the live session and delegates to it. While a
-connection attempt is in flight the one-shot waits briefly, then either delegates or proceeds when
-the session is in backoff.
+authentication triggers one session refresh and retry. A connected session shorter than
+`conflict_window` (60 seconds) counts as short; three short sessions that end within
+`conflict_period` (10 minutes), with no session of at least 60 seconds between them, enter a
+conflict backoff instead of a tight loop. Failed attempts that never connect do not count. The
+transport lock is held only while connecting; once connected, a one-shot call acquires the lock,
+sees the live session and delegates to it. While a connection attempt is in flight the one-shot
+waits briefly (5 seconds), then either delegates or proceeds when the session is in backoff. A
+one-shot call queues behind another one-shot exchange for up to 60 seconds. The TLV probe holds the
+same lock for its whole listen window, so the live session waits to reconnect and one-shot calls
+fail fast while it runs. A missing `PINGRESP` aborts the socket at once.
 
 Limitations:
 
@@ -301,10 +309,12 @@ CA host:
 `open_sda_session(vehicle_id, device_ids=None, topics=None, seconds=10.0, login=False)` connects
 read-only with the app's confirmed `authType 2` identity (`clientId` and `username` are a device
 DID, the password is the `vot-auth` token; the DID candidates found in the CA configuration and the
-function tree are tried in order), subscribes to the configured or derived topics and never
-publishes a control command. `login=True` opts into the app's `client/loginout` exchange. It
-returns an `SdaSessionResult`; a CONNACK rejection raises `DeepalAuthError` and an unreachable
-broker `DeepalConnectionError`.
+function tree are tried in order; a DID whose connection closes or is rejected leaves the next one
+to try), subscribes to the configured topics or to the topics derived for the DID the broker
+accepted, and never publishes a control command. `login=True` opts into the app's
+`client/loginout` exchange. It returns an `SdaSessionResult`; an authentication rejection (`0x86`,
+`0x87`, `0x8C`) raises `DeepalAuthError`, any other rejection and every transport failure raise
+`DeepalConnectionError`. The socket is closed on every exit path.
 
 Condition reads have two paths:
 

@@ -85,8 +85,10 @@ from deepal.exceptions import (
     DeepalRateLimitError,
     parse_retry_after,
 )
-from deepal.redact import is_sensitive_key, redact_for_log, safe_headers
+from deepal.redact import is_sensitive_key, mask_identifier, redact_for_log, safe_headers
 from deepal.location import apply_location
+from deepal.timeouts import HTTP_TIMEOUT_SECONDS
+from deepal.exchange import error_body, new_exchange_id, rest_event
 from deepal.models import (
     AuthToken,
     BatteryCondition,
@@ -112,7 +114,10 @@ from deepal.models import (
 from deepal.mqtt import (
     _as_float,
     _as_int,
+    AC_GUN_STATES,
+    CHARGE_STATE_CHARGE_STOPPED,
     CHARGE_TIME_SENTINEL,
+    DC_GUN_STATES,
     MAX_CHARGE_CURRENT_A,
     MAX_PHEV_CHARGE_CURRENT_A,
     MQTT_AUTH_REJECTION_CODES,
@@ -120,6 +125,7 @@ from deepal.mqtt import (
     MQTT_DEFAULT_KEEPALIVE,
     MQTT_SDA_PROBE_GRACE,
     MqttBrokerSettings,
+    MqttPacketReader,
     MqttTopics,
     S05_SERVICE_CODES,
     SDA_CONDITION_COMMAND,
@@ -138,6 +144,7 @@ from deepal.mqtt import (
     build_publish_packet,
     build_subscribe_packet,
     clean_charge_current_magnitude,
+    close_mqtt_writer,
     condition_request_payload,
     condition_request_services,
     config_mqtt_identity,
@@ -154,11 +161,10 @@ from deepal.mqtt import (
     normalize_sda_params,
     parse_connack_info,
     parse_mqtt_broker_settings,
-    parse_publish,
     parse_sda_broker_config,
     parse_suback,
-    read_packet,
-    read_packet_with_keepalive,
+    parse_publish_raw,
+    publish_json,
     resolve_mqtt_topics,
     s07_gun_connected,
     s07_relative_humidity,
@@ -176,6 +182,12 @@ from deepal.mqtt import (
 )
 
 logger = logging.getLogger("deepal_sdk")
+
+#: S05 ``chargeStatus`` values that mean a cable is connected: the AC and DC gun
+#: states (``8``, waiting for the schedule, included) and ``5`` (charge stopped).
+S05_PLUGGED_CHARGE_STATES = AC_GUN_STATES | DC_GUN_STATES | {
+    CHARGE_STATE_CHARGE_STOPPED
+}
 
 if TYPE_CHECKING:
     from deepal.intl_mqtt import DeepalIntlMqttSession
@@ -265,6 +277,12 @@ MQTT_EXCHANGE_TIMEOUT = 20.0
 #: before falling back to its own exchange. The live session is the only
 #: transport while it is connected; this wait only covers the transition.
 MQTT_LIVE_FALLBACK_WAIT = 5.0
+
+#: How long a one-shot call waits behind another one-shot exchange. Each
+#: exchange is bounded (connect, login, a 20 s read and one auth retry), so a
+#: queued call proceeds when the open one closes instead of failing after the
+#: short live-session wait.
+MQTT_ONESHOT_QUEUE_WAIT = 60.0
 
 
 @dataclass(frozen=True)
@@ -553,6 +571,34 @@ def _is_local_hostname(host: str) -> bool:
     )
 
 
+def _http_status_error(
+    response: httpx.Response, failure: Optional[str] = None
+) -> Optional[DeepalError]:
+    """Map a non-success HTTP status to the SDK error taxonomy.
+
+    Used by the model-archive download so a 429 or an authentication rejection
+    keeps its dedicated exception there. ``failure`` replaces the generic
+    message of the plain API error; the gateway ``_request`` keeps its own
+    status handling because it also emits exchange events per branch.
+    """
+    if response.status_code == 429:
+        return DeepalRateLimitError(
+            "Deepal rate limit: HTTP 429.",
+            status_code=429,
+            retry_after=parse_retry_after(response.headers.get("Retry-After")),
+        )
+    if response.status_code in (401, 403):
+        return DeepalAuthError(
+            f"Authentication failed with HTTP {response.status_code}."
+        )
+    if not response.is_success:
+        return DeepalAPIError(
+            failure or f"API Error: HTTP {response.status_code}",
+            status_code=response.status_code,
+        )
+    return None
+
+
 async def _async_host_is_public(host: str, resolver: Any = None) -> bool:
     """Return whether a URL host may be fetched by the SDK."""
     if not host or _is_internal_address(host) or _is_local_hostname(host):
@@ -601,7 +647,6 @@ class DeepalIntlClient:
         base_url: Optional[str] = None,
         ca_base_url: Optional[str] = None,
         sda_base_url: Optional[str] = None,
-        timeout: float = 30.0,
         enable_api_logging: bool = False,
         signing_policy: str = SIGNING_POLICY_APP,
         httpx_client: Optional[httpx.AsyncClient] = None,
@@ -646,7 +691,6 @@ class DeepalIntlClient:
         self.sda_base_url = (
             sda_base_url or environment_config.sda_base_url
         ).rstrip("/")
-        self.timeout = timeout
         self.enable_api_logging = enable_api_logging
         self.on_exchange = on_exchange
         self.signing_policy = signing_policy
@@ -666,10 +710,19 @@ class DeepalIntlClient:
         self._client: Optional[httpx.AsyncClient] = httpx_client
         self._client_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
-        self._mqtt_lock = asyncio.Lock()
-        # Serializes live-session connection setup with one-shot exchanges.
-        # The live session releases it once connected; a one-shot acquires it,
-        # checks the session and delegates instead of opening a second socket.
+        # Serializes control-PIN exchanges so concurrent commands share one
+        # fresh rcToken instead of clearing each other's token.
+        self._rc_token_lock = asyncio.Lock()
+        # One-shot exchanges queue here before they take the transport lock,
+        # so a second one-shot waits for the first one instead of giving up
+        # after the short wait meant for a connecting live session.
+        self._mqtt_oneshot_lock = asyncio.Lock()
+        # The MQTT transport lock: only its holder may open a broker session
+        # with the account identity. The live session holds it while it
+        # connects and releases it once connected; a one-shot exchange and the
+        # TLV probe hold it for their whole session. A one-shot acquires it,
+        # checks the live session and delegates instead of opening a second
+        # socket.
         self._live_mqtt_lock = asyncio.Lock()
         self.mqtt_session: Optional[Any] = None
         self._mqtt_ssl_context_cached: Optional[ssl.SSLContext] = None
@@ -679,6 +732,11 @@ class DeepalIntlClient:
         self._refresh_attempt_sequence = 0
         self._refresh_attempt_error: Optional[BaseException] = None
         self._last_refresh_kept_token = False
+
+    @property
+    def timeout(self) -> float:
+        """Return the fixed HTTP timeout bound (30 seconds)."""
+        return HTTP_TIMEOUT_SECONDS
 
     @property
     def mqtt_keepalive(self) -> float:
@@ -699,7 +757,7 @@ class DeepalIntlClient:
             async with self._client_lock:
                 if self._client is None:
                     self._client = await asyncio.to_thread(
-                        httpx.AsyncClient, timeout=self.timeout
+                        httpx.AsyncClient, timeout=HTTP_TIMEOUT_SECONDS
                     )
         return self._client
 
@@ -883,6 +941,23 @@ class DeepalIntlClient:
             )
 
         started = time.monotonic()
+
+        exchange_id = new_exchange_id()
+
+        def _event(event: str, **fields: Any) -> dict[str, Any]:
+            return rest_event(
+                event,
+                "intl",
+                exchange_id=exchange_id,
+                method=method.upper(),
+                path=path,
+                url=url,
+                query=query,
+                request=json_data,
+                headers=headers,
+                **fields,
+            )
+
         try:
             http_client = await self._http_client()
             if method.upper() == "GET":
@@ -891,7 +966,7 @@ class DeepalIntlClient:
                     url=url,
                     params=query,
                     headers=headers,
-                    timeout=self.timeout,
+                    timeout=HTTP_TIMEOUT_SECONDS,
                 )
             else:
                 response = await http_client.request(
@@ -899,45 +974,27 @@ class DeepalIntlClient:
                     url=url,
                     content=body,
                     headers=headers,
-                    timeout=self.timeout,
+                    timeout=HTTP_TIMEOUT_SECONDS,
                 )
         except httpx.RequestError as exc:
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "error",
-                    "client": "intl",
-                    "method": method.upper(),
-                    "path": path,
-                    "url": url,
-                    "query": query,
-                    "request": json_data,
-                    "headers": headers,
-                    "error": str(exc),
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "error",
+                    error=str(exc),
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             logger.error("Network error requesting %s: %s", url, exc)
             raise DeepalConnectionError(f"Failed to connect to Deepal API: {exc}") from exc
 
         if response.status_code == 429:
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "response",
-                    "client": "intl",
-                    "method": method.upper(),
-                    "path": path,
-                    "url": url,
-                    "query": query,
-                    "request": json_data,
-                    "headers": headers,
-                    "status": response.status_code,
-                    "response": response.text[:2000],
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "response",
+                    status=response.status_code,
+                    response=error_body(response),
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             raise DeepalRateLimitError(
                 "Deepal rate limit: HTTP 429.",
@@ -947,21 +1004,12 @@ class DeepalIntlClient:
 
         if response.status_code in (401, 403):
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "response",
-                    "client": "intl",
-                    "method": method.upper(),
-                    "path": path,
-                    "url": url,
-                    "query": query,
-                    "request": json_data,
-                    "headers": headers,
-                    "status": response.status_code,
-                    "response": response.text[:2000],
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "response",
+                    status=response.status_code,
+                    response=error_body(response),
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             raise DeepalAuthError(
                 f"Authentication failed with HTTP {response.status_code}."
@@ -973,26 +1021,17 @@ class DeepalIntlClient:
             invalid_json = False
         except ValueError:
             payload = None
-            response_body = response.text[:2000]
+            response_body = error_body(response)
             invalid_json = True
 
         self._emit_exchange(
-            {
-                "ts": datetime.now(UTC).isoformat(),
-                "kind": "rest",
-                "event": "response",
-                "client": "intl",
-                "method": method.upper(),
-                "path": path,
-                "url": url,
-                "query": query,
-                "request": json_data,
-                "headers": headers,
-                "status": response.status_code,
-                "response": response_body,
-                "error": "invalid_json" if invalid_json else None,
-                "duration_ms": round((time.monotonic() - started) * 1000, 1),
-            }
+            _event(
+                "response",
+                status=response.status_code,
+                response=response_body,
+                error="invalid_json" if invalid_json else None,
+                duration_ms=round((time.monotonic() - started) * 1000, 1),
+            )
         )
 
         if invalid_json:
@@ -1015,8 +1054,21 @@ class DeepalIntlClient:
                 redact_for_log(payload),
             )
 
-        if payload.get("success") is False:
-            code = payload.get("code")
+        code = payload.get("code")
+        # Error envelopes: ``success: false``, any non-2xx status, or a body
+        # without the ``success`` flag (the China SDA convention) whose code is
+        # an authentication failure. Other flagless codes are not treated as
+        # errors, because the SDA bootstrap answers succeed without the flag.
+        flagless_auth_failure = (
+            "success" not in payload
+            and code is not None
+            and _auth_failure_class(code) is not None
+        )
+        if (
+            payload.get("success") is False
+            or not response.is_success
+            or flagless_auth_failure
+        ):
             msg = payload.get("msg") or payload.get("message") or f"HTTP {response.status_code}"
             if str(code) == "CAC_1_1_01_033":
                 raise DeepalRateLimitError(
@@ -1056,13 +1108,6 @@ class DeepalIntlClient:
                 code=code,
             )
 
-        if not response.is_success:
-            code = payload.get("code")
-            raise DeepalAPIError(
-                f"API Error: HTTP {response.status_code} ({code})",
-                status_code=response.status_code,
-                code=code,
-            )
 
         return payload.get("data")
 
@@ -1089,12 +1134,17 @@ class DeepalIntlClient:
             raise DeepalAuthError("Login response did not contain an access token.")
 
         self.access_token = str(data["token"])
-        self.refresh_token = data.get("refreshToken")
-        self.cac_token = data.get("cacToken")
+        self.refresh_token = _text(data.get("refreshToken"))
+        self.cac_token = _text(data.get("cacToken"))
         self.access_token_expires_at = self._jwt_expiry(self.access_token)
-        self.user_id = data.get("userId")
-        self.ca_user_id = data.get("caUserId")
-        self.cac_user_id = data.get("cacUserId")
+        self.user_id = _text(data.get("userId"))
+        self.ca_user_id = _text(data.get("caUserId"))
+        self.cac_user_id = _text(data.get("cacUserId"))
+        # A login may switch accounts: the command token and the MQTT
+        # credentials of the previous session must not be reused.
+        self.rc_token = None
+        self._invalidate_mqtt_token()
+        self._invalidate_mqtt_config()
         self._log_session_fields()
 
         return AuthToken(
@@ -1266,20 +1316,25 @@ class DeepalIntlClient:
         """
         if not self.access_token:
             return
-        try:
-            await self._request(INTL_LOGOUT, json_data={}, auth_required=True)
-        except DeepalError as exc:
-            logger.warning(
-                "Deepal logout failed (%s); clearing the local session anyway", exc
-            )
-        finally:
-            self.access_token = None
-            self.refresh_token = None
-            self.cac_token = None
-            self.rc_token = None
-            self.access_token_expires_at = None
-            self._invalidate_mqtt_token()
-            self._invalidate_mqtt_config()
+        # Holding the refresh lock lets an in-flight refresh finish first, so
+        # it cannot store new tokens after the session was cleared.
+        async with self._refresh_lock:
+            if not self.access_token:
+                return
+            try:
+                await self._request(INTL_LOGOUT, json_data={}, auth_required=True)
+            except DeepalError as exc:
+                logger.warning(
+                    "Deepal logout failed (%s); clearing the local session anyway", exc
+                )
+            finally:
+                self.access_token = None
+                self.refresh_token = None
+                self.cac_token = None
+                self.rc_token = None
+                self.access_token_expires_at = None
+                self._invalidate_mqtt_token()
+                self._invalidate_mqtt_config()
 
     @staticmethod
     def _jwt_expiry(token: Optional[str]) -> Optional[int]:
@@ -1303,7 +1358,9 @@ class DeepalIntlClient:
             return False
         return time.time() >= self.access_token_expires_at - margin_seconds
 
-    async def refresh_tokens(self, force: bool = False) -> AuthToken:
+    async def refresh_tokens(
+        self, force: bool = False, rejected_token: Optional[str] = None
+    ) -> AuthToken:
         """Refresh the international session tokens.
 
         Periodic attempts are throttled with the app's monotonic 30-minute
@@ -1311,12 +1368,27 @@ class DeepalIntlClient:
         cause at most one request in flight and share its outcome. A refresh
         justified by the access token JWT ``exp``, or an explicit ``force`` for
         an authentication rejection, bypasses the throttle.
+
+        ``rejected_token`` is the access token the failed call was sent with.
+        When the session already holds another token (a concurrent caller
+        refreshed it after that call went out), the current session is
+        returned without a request, so a late rejection cannot force a second
+        refresh of a fresh session. Callers should treat a returned token that
+        differs from ``rejected_token`` as refreshed.
         """
         if not self.refresh_token:
             raise DeepalAuthError("No refresh token is available.")
 
         seen_attempt = self._refresh_attempt_sequence
         async with self._refresh_lock:
+            if not self.refresh_token:
+                raise DeepalAuthError("No refresh token is available.")
+            if (
+                rejected_token is not None
+                and self.access_token
+                and self.access_token != rejected_token
+            ):
+                return self._current_auth_token()
             if self._refresh_attempt_sequence != seen_attempt:
                 if self._refresh_attempt_error is not None:
                     raise self._refresh_attempt_error
@@ -1357,12 +1429,12 @@ class DeepalIntlClient:
                 )
 
             self.access_token = str(data["token"])
-            self.refresh_token = data.get("refreshToken") or self.refresh_token
-            self.cac_token = data.get("cacToken") or self.cac_token
+            self.refresh_token = _text(data.get("refreshToken")) or self.refresh_token
+            self.cac_token = _text(data.get("cacToken")) or self.cac_token
             self.access_token_expires_at = self._jwt_expiry(self.access_token)
-            self.user_id = data.get("userId") or self.user_id
-            self.ca_user_id = data.get("caUserId") or self.ca_user_id
-            self.cac_user_id = data.get("cacUserId") or self.cac_user_id
+            self.user_id = _text(data.get("userId")) or self.user_id
+            self.ca_user_id = _text(data.get("caUserId")) or self.ca_user_id
+            self.cac_user_id = _text(data.get("cacUserId")) or self.cac_user_id
             self._log_session_fields()
             self._invalidate_mqtt_token()
 
@@ -1419,9 +1491,8 @@ class DeepalIntlClient:
                 Vehicle(
                     car_id=str(car_id),
                     vin=_text(item.get("vin")) or "",
-                    series_name=(
-                        _text(item.get("seriesName") or item.get("series_name"))
-                        or "Deepal"
+                    series_name=_text(
+                        item.get("seriesName") or item.get("series_name")
                     ),
                     series_code=_text(
                         item.get("seriesCode") or item.get("series_code")
@@ -1507,18 +1578,39 @@ class DeepalIntlClient:
         the caller's responsibility.
         """
         asset = await self.get_vehicle_model(vehicle_id, car_platform)
-        parsed_url = urlsplit(asset.model_url)
-        if parsed_url.scheme != "https" or not parsed_url.hostname:
+        try:
+            parsed_url = urlsplit(asset.model_url)
+            hostname = parsed_url.hostname
+        except ValueError as exc:
+            raise DeepalAPIError(
+                "Vehicle model URL is malformed; refusing to download it."
+            ) from exc
+        if parsed_url.scheme != "https" or not hostname:
             raise DeepalAPIError(
                 "Vehicle model URL is not HTTPS; refusing to download it."
             )
-        if not await _async_host_is_public(parsed_url.hostname):
+        if not await _async_host_is_public(hostname):
             raise DeepalAPIError(
                 "Vehicle model URL points to a local or internal host; "
                 "refusing to download it."
             )
 
         started = time.monotonic()
+
+        exchange_id = new_exchange_id()
+
+        def _event(event: str, **fields: Any) -> dict[str, Any]:
+            return rest_event(
+                event,
+                "intl",
+                exchange_id=exchange_id,
+                method="GET",
+                path=asset.model_url,
+                url=asset.model_url,
+                vehicle_id=vehicle_id,
+                **fields,
+            )
+
         try:
             http_client = await self._http_client()
             response = await http_client.get(
@@ -1529,22 +1621,15 @@ class DeepalIntlClient:
             )
         except httpx.RequestError as exc:
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "error",
-                    "client": "intl",
-                    "method": "GET",
-                    "path": asset.model_url,
-                    "url": asset.model_url,
-                    "vehicle_id": vehicle_id,
-                    "error": str(exc),
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "error",
+                    error=str(exc),
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             logger.error(
                 "Network error downloading vehicle model for %s: %s",
-                vehicle_id,
+                mask_identifier(vehicle_id),
                 exc,
             )
             raise DeepalConnectionError(
@@ -1553,66 +1638,44 @@ class DeepalIntlClient:
 
         if response.is_redirect:
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "response",
-                    "client": "intl",
-                    "method": "GET",
-                    "path": asset.model_url,
-                    "url": asset.model_url,
-                    "vehicle_id": vehicle_id,
-                    "status": response.status_code,
-                    "bytes": len(response.content),
-                    "error": "redirect",
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "response",
+                    status=response.status_code,
+                    bytes=len(response.content),
+                    error="redirect",
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             raise DeepalAPIError(
                 "Vehicle model download returned a redirect; refusing to follow it."
             )
-        if not response.is_success:
+        status_error = _http_status_error(
+            response,
+            f"Vehicle model download failed with HTTP {response.status_code}.",
+        )
+        if status_error is not None:
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "response",
-                    "client": "intl",
-                    "method": "GET",
-                    "path": asset.model_url,
-                    "url": asset.model_url,
-                    "vehicle_id": vehicle_id,
-                    "status": response.status_code,
-                    "bytes": len(response.content),
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "response",
+                    status=response.status_code,
+                    bytes=len(response.content),
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
-            raise DeepalAPIError(
-                f"Vehicle model download failed with HTTP {response.status_code}.",
-                status_code=response.status_code,
-            )
+            raise status_error
 
         content = response.content
         if asset.md5:
             actual = hashlib.md5(content).hexdigest()
             if actual.lower() != asset.md5.lower():
                 self._emit_exchange(
-                    {
-                        "ts": datetime.now(UTC).isoformat(),
-                        "kind": "rest",
-                        "event": "response",
-                        "client": "intl",
-                        "method": "GET",
-                        "path": asset.model_url,
-                        "url": asset.model_url,
-                        "vehicle_id": vehicle_id,
-                        "status": response.status_code,
-                        "bytes": len(content),
-                        "error": "checksum_mismatch",
-                        "duration_ms": round(
-                            (time.monotonic() - started) * 1000, 1
-                        ),
-                    }
+                    _event(
+                        "response",
+                        status=response.status_code,
+                        bytes=len(content),
+                        error="checksum_mismatch",
+                        duration_ms=round((time.monotonic() - started) * 1000, 1),
+                    )
                 )
                 raise DeepalAPIError(
                     "Vehicle model archive checksum mismatch: "
@@ -1620,19 +1683,12 @@ class DeepalIntlClient:
                 )
 
         self._emit_exchange(
-            {
-                "ts": datetime.now(UTC).isoformat(),
-                "kind": "rest",
-                "event": "response",
-                "client": "intl",
-                "method": "GET",
-                "path": asset.model_url,
-                "url": asset.model_url,
-                "vehicle_id": vehicle_id,
-                "status": response.status_code,
-                "bytes": len(content),
-                "duration_ms": round((time.monotonic() - started) * 1000, 1),
-            }
+            _event(
+                "response",
+                status=response.status_code,
+                bytes=len(content),
+                duration_ms=round((time.monotonic() - started) * 1000, 1),
+            )
         )
         return content
 
@@ -1683,7 +1739,8 @@ class DeepalIntlClient:
             codes = data.get("confList") if isinstance(data, dict) else None
             if not isinstance(codes, list):
                 logger.debug(
-                    "Vehicle capabilities response carried no confList: %r", data
+                    "Vehicle capabilities response carried no confList: %s",
+                    redact_for_log(data),
                 )
                 return None
             logger.debug(
@@ -1744,7 +1801,9 @@ class DeepalIntlClient:
 
         flag = data.get("flag") if isinstance(data, dict) else None
         if not isinstance(flag, int) or isinstance(flag, bool):
-            logger.debug("Digital key support response carried no flag: %r", data)
+            logger.debug(
+                "Digital key support response carried no flag: %s", redact_for_log(data)
+            )
             return None
         logger.debug("Digital key support flag=%s", flag)
         return DigitalKeySupport.from_flag(flag, raw=data)
@@ -1953,8 +2012,9 @@ class DeepalIntlClient:
             # least 17 minutes after the unplug, and 3 in every REST condition
             # of the 2026-10-26 PHEV capture. Without a reliable chargeStatus
             # the normalized MQTT booleans are the only cable source; the raw
-            # value stays in raw_data for diagnostics.
-            if parsed_status in (1, 2, 3, 4, 5):
+            # value stays in raw_data for diagnostics. State 8 (AC cable
+            # connected, waiting for the schedule) is a plugged state too.
+            if parsed_status in S05_PLUGGED_CHARGE_STATES:
                 charger_connected = True
             elif parsed_status == 0:
                 charger_connected = False
@@ -2541,9 +2601,12 @@ class DeepalIntlClient:
         the known DIDs in order and keeping the accepted one. Subscriptions
         default to the event and login topics the broker configuration and the
         CA configuration describe. No command is ever published; ``login`` opts
-        into the ``client/loginout`` exchange that opens the app's session. A
-        broker rejection raises a typed error so the integration can
-        reauthenticate.
+        into the ``client/loginout`` exchange that opens the app's session.
+        The subscriptions use the DID the broker accepted. An authentication
+        rejection (``0x86``, ``0x87``, ``0x8C``) raises
+        :class:`DeepalAuthError` so the integration can reauthenticate; any
+        other rejection and every transport failure raise
+        :class:`DeepalConnectionError`.
         """
         config = await self.get_sda_broker_config(vehicle_id)
         if not config.usable or not config.host or not config.port:
@@ -2561,34 +2624,48 @@ class DeepalIntlClient:
                 "SDA session needs the car's device DID; none was found in the "
                 "CA configuration or the function tree."
             )
-        subscriptions = (
-            tuple(topics)
-            if topics is not None
-            else sda_session_topics(config.payload, candidates[0], car_id=vehicle_id)
-        )
-        result = await sda_broker_session(
-            config.host,
-            config.port,
-            device_ids=candidates,
-            password=token,
-            topics=subscriptions,
-            seconds=seconds,
-            timeout=MQTT_SOCKET_TIMEOUT,
-            keepalive=self.mqtt_keepalive,
-            ssl_context=await self._async_mqtt_ssl_context(),
-            login=login,
-        )
+        broker_payload = config.payload
+
+        def subscriptions(device_id: str) -> Sequence[str]:
+            # The topics follow the DID the broker accepted, not the first
+            # candidate: the real broker rejects one of the two E07 DIDs.
+            if topics is not None:
+                return tuple(topics)
+            return sda_session_topics(broker_payload, device_id, car_id=vehicle_id)
+
+        try:
+            result = await sda_broker_session(
+                config.host,
+                config.port,
+                device_ids=candidates,
+                password=token,
+                topics=subscriptions,
+                seconds=seconds,
+                timeout=MQTT_SOCKET_TIMEOUT,
+                keepalive=self.mqtt_keepalive,
+                ssl_context=await self._async_mqtt_ssl_context(),
+                login=login,
+            )
+        except (OSError, EOFError, asyncio.TimeoutError, ValueError) as exc:
+            raise DeepalConnectionError(
+                f"SDA broker session failed: {type(exc).__name__}: {exc}"
+            ) from exc
         if result.connected:
             return result
         if result.connack_reason is not None:
             reason = MQTT_CONNACK_REASONS.get(
                 result.connack_reason, "unknown reason code"
             )
-            raise DeepalAuthError(
+            message = (
                 "SDA broker rejected the session: "
-                f"reason code {result.connack_reason} ({reason}); the account "
-                "session or the device DID may be stale."
+                f"reason code {result.connack_reason} ({reason})"
             )
+            if result.connack_reason in MQTT_AUTH_REJECTION_CODES:
+                raise DeepalAuthError(
+                    f"{message}; the account session or the device DID may be "
+                    "stale."
+                )
+            raise DeepalConnectionError(message)
         raise DeepalConnectionError(
             "Could not reach the SDA broker for the resolved device DIDs."
         )
@@ -2654,6 +2731,38 @@ class DeepalIntlClient:
             return False
         return True
 
+    async def _acquire_oneshot_mqtt(
+        self, *, queue_timeout: float, live_timeout: float
+    ) -> None:
+        """Queue behind another one-shot exchange, then take the transport lock.
+
+        A one-shot holder is waited for up to ``queue_timeout``; the transport
+        lock itself, which only a connecting live session or the TLV probe can
+        hold at that point, is waited for up to ``live_timeout``. Raises
+        :class:`DeepalAPIError` when either wait runs out. Release with
+        :meth:`_release_oneshot_mqtt`.
+        """
+        try:
+            await asyncio.wait_for(
+                self._mqtt_oneshot_lock.acquire(),
+                timeout=max(0.05, queue_timeout),
+            )
+        except asyncio.TimeoutError as err:
+            raise DeepalAPIError(
+                "Another MQTT exchange is still running; try again later."
+            ) from err
+        if not await self._acquire_live_mqtt_lock(live_timeout):
+            self._mqtt_oneshot_lock.release()
+            raise DeepalAPIError(
+                "The MQTT transport is busy: the live session is still "
+                "connecting or a probe is running; try again later."
+            )
+
+    def _release_oneshot_mqtt(self) -> None:
+        """Release the locks taken by :meth:`_acquire_oneshot_mqtt`."""
+        self._live_mqtt_lock.release()
+        self._mqtt_oneshot_lock.release()
+
     async def s05_mqtt_condition(
         self, vehicle_id: str, vin: Optional[str] = None, *, sda: bool = False
     ) -> VehicleCondition:
@@ -2667,7 +2776,9 @@ class DeepalIntlClient:
         with fresh bootstrap material. When a live session covers the vehicle,
         the read is delegated to it instead of opening a second connection.
         While the live session is connecting, the call waits briefly for that
-        transition; a session in backoff leaves the one-shot exchange free.
+        transition; a session in backoff leaves the one-shot exchange free. A
+        one-shot call queues behind another one-shot exchange for up to
+        ``MQTT_ONESHOT_QUEUE_WAIT`` seconds.
         """
         session = self.mqtt_session
         if not sda and session is not None and session.supports(vehicle_id):
@@ -2688,10 +2799,10 @@ class DeepalIntlClient:
                         vehicle_id,
                         timeout=self.mqtt_exchange_timeout or MQTT_EXCHANGE_TIMEOUT,
                     )
-        if not await self._acquire_live_mqtt_lock(MQTT_LIVE_FALLBACK_WAIT):
-            raise DeepalAPIError(
-                "The live MQTT session is still connecting; try again later."
-            )
+        await self._acquire_oneshot_mqtt(
+            queue_timeout=MQTT_ONESHOT_QUEUE_WAIT,
+            live_timeout=MQTT_LIVE_FALLBACK_WAIT,
+        )
         try:
             session = self.mqtt_session
             if not (
@@ -2700,14 +2811,13 @@ class DeepalIntlClient:
                 and session.supports(vehicle_id)
                 and session.is_connected
             ):
-                async with self._mqtt_lock:
-                    return await self._retry_mqtt_auth(
-                        lambda: self._s05_mqtt_condition_locked(
-                            vehicle_id, vin=vin, sda=sda
-                        )
+                return await self._retry_mqtt_auth(
+                    lambda: self._s05_mqtt_condition_locked(
+                        vehicle_id, vin=vin, sda=sda
                     )
+                )
         finally:
-            self._live_mqtt_lock.release()
+            self._release_oneshot_mqtt()
         # Delegate outside the transport lock so a slow response does not block
         # a reconnect; the session's own reader resolves or fails the future.
         if session is None:
@@ -2799,6 +2909,9 @@ class DeepalIntlClient:
                     method=method,
                     query=query,
                 )
+            except DeepalRateLimitError:
+                # Another variant would only add requests to a rate limit.
+                raise
             except DeepalAPIError as exc:
                 last_error = exc
                 continue
@@ -2848,6 +2961,9 @@ class DeepalIntlClient:
                     method=method,
                     query=query,
                 )
+            except DeepalRateLimitError:
+                # Another endpoint would only add requests to a rate limit.
+                raise
             except DeepalAPIError as exc:
                 logger.debug(
                     "Deepal SDA function config %s %s failed: %s",
@@ -2856,6 +2972,17 @@ class DeepalIntlClient:
                     exc,
                 )
                 continue
+            if isinstance(data, list) and data:
+                # The live appGetCarConfFunc returns the nodes as a list
+                # (docs/apk-1.12.0-international-protocol.md); keep the dict
+                # return type and let the tree walk find them.
+                logger.debug(
+                    "Deepal SDA function config %s %s returned %d nodes",
+                    method,
+                    path,
+                    len(data),
+                )
+                return {"functionList": data}
             if isinstance(data, dict) and data:
                 logger.debug(
                     "Deepal SDA function config %s %s returned keys=%s",
@@ -3038,7 +3165,7 @@ class DeepalIntlClient:
         settings: Optional[MqttBrokerSettings] = None,
         exchange: Optional[MqttExchangeResult] = None,
     ) -> tuple[
-        asyncio.StreamReader,
+        MqttPacketReader,
         asyncio.StreamWriter,
         MqttTopics,
         dict[str, Any],
@@ -3049,7 +3176,10 @@ class DeepalIntlClient:
         """Connect, subscribe and log in; return the open session and login result.
 
         The caller owns the returned writer and must close it with
-        :meth:`_close_s05_mqtt`. The trailing settings carry the resolved
+        :meth:`_close_s05_mqtt`, passing the returned packet reader so its
+        pending read is cancelled. Every later read of the session must go
+        through that packet reader: it keeps a partial packet and the ping
+        deadline across calls. The trailing settings carry the resolved
         cluster values and the CONNACK limits applied to the session.
         """
         if settings is None:
@@ -3105,6 +3235,7 @@ class DeepalIntlClient:
             asyncio.open_connection(host, port, ssl=context, server_hostname=host),
             timeout=settings.connect_timeout,
         )
+        packets = MqttPacketReader(reader, writer)
         try:
             writer.write(
                 build_connect_packet(
@@ -3116,15 +3247,14 @@ class DeepalIntlClient:
                 )
             )
             await writer.drain()
-            first, body = await asyncio.wait_for(
-                read_packet(reader), timeout=settings.connect_timeout
-            )
+            first, body = await packets.read(settings.connect_timeout)
             connack = parse_connack_info(first, body)
             if connack is None:
                 raise DeepalAPIError(
                     "S05 MQTT broker returned a malformed CONNACK."
                 )
             settings = settings.with_connack(connack)
+            packets.keepalive = settings.effective_keepalive
             if exchange is not None:
                 self.last_mqtt_exchange = replace(
                     exchange,
@@ -3172,9 +3302,7 @@ class DeepalIntlClient:
                 )
             )
             await writer.drain()
-            first, body = await asyncio.wait_for(
-                read_packet(reader), timeout=settings.connect_timeout
-            )
+            first, body = await packets.read(settings.connect_timeout)
             packet_id, reasons = parse_suback(first, body)
             if packet_id != 1 or not reasons or any(
                 reason >= 0x80 for reason in reasons
@@ -3223,26 +3351,19 @@ class DeepalIntlClient:
             deadline = loop.time() + MQTT_EXCHANGE_TIMEOUT
             while loop.time() < deadline and secret_key is None:
                 try:
-                    first, body = await read_packet_with_keepalive(
-                        reader,
-                        writer,
-                        max(0.05, deadline - loop.time()),
-                        settings.effective_keepalive,
+                    raw = await packets.read_publish(
+                        max(0.05, deadline - loop.time())
                     )
+                    if raw is None:
+                        continue
+                    topic, payload = raw.topic, publish_json(raw)
                 except asyncio.TimeoutError:
                     break
-                if first >> 4 != 3:
-                    continue
-                try:
-                    topic, payload, packet_id = parse_publish(first, body)
                 except ValueError as err:
                     logger.debug(
                         "Deepal MQTT: skipping a malformed PUBLISH packet (%s)", err
                     )
                     continue
-                if packet_id is not None:
-                    writer.write(build_puback_packet(packet_id))
-                    await writer.drain()
                 received_secret = secret_from_login_payload(payload)
                 self._emit_mqtt(
                     "receive",
@@ -3261,9 +3382,11 @@ class DeepalIntlClient:
                     stage="login",
                 )
         except BaseException:
-            await self._close_s05_mqtt(writer, vehicle_id=vehicle_id)
+            await self._close_s05_mqtt(
+                writer, vehicle_id=vehicle_id, packets=packets
+            )
             raise
-        return reader, writer, resolved, basic_info, secret_key, plan, settings
+        return packets, writer, resolved, basic_info, secret_key, plan, settings
 
     async def _close_s05_mqtt(
         self,
@@ -3272,8 +3395,17 @@ class DeepalIntlClient:
         vehicle_id: Optional[str] = None,
         logout: Optional[_S05Logout] = None,
         timeout: float = MQTT_SOCKET_TIMEOUT,
+        packets: Optional[MqttPacketReader] = None,
     ) -> _S05CloseResult:
-        """Publish the optional logout, send DISCONNECT and close the session."""
+        """Publish the optional logout, send DISCONNECT and close the session.
+
+        ``timeout`` bounds each drain and the wait for the peer's close; a
+        peer that does not answer is aborted instead of holding the caller for
+        asyncio's 30-second TLS close wait. ``packets`` cancels the session's
+        pending read.
+        """
+        if packets is not None:
+            packets.close()
         logout_sent = False
         logout_error: Optional[str] = None
         if logout is not None:
@@ -3326,10 +3458,8 @@ class DeepalIntlClient:
             await asyncio.wait_for(writer.drain(), timeout=timeout)
         except Exception as exc:
             logger.debug("Deepal MQTT DISCONNECT failed: %s", exc)
-        finally:
-            writer.close()
         try:
-            await writer.wait_closed()
+            await close_mqtt_writer(writer, timeout)
         except Exception as exc:
             logger.debug("Deepal MQTT close wait failed: %s", exc)
         return _S05CloseResult(
@@ -3356,7 +3486,7 @@ class DeepalIntlClient:
             effective_keepalive=settings.effective_keepalive,
         )
         (
-            reader,
+            packets,
             writer,
             resolved,
             basic_info,
@@ -3405,6 +3535,7 @@ class DeepalIntlClient:
                 vehicle_id=vehicle_id,
                 logout=logout,
                 timeout=settings.connect_timeout,
+                packets=packets,
             )
             return replace(
                 result,
@@ -3559,21 +3690,15 @@ class DeepalIntlClient:
                 ):
                     wait = min(wait, max(0.05, probe_deadline - loop.time()))
                 try:
-                    first, body = await read_packet_with_keepalive(
-                        reader,
-                        writer,
-                        max(0.05, wait),
-                        settings.effective_keepalive,
-                    )
+                    raw = await packets.read_publish(max(0.05, wait))
+                    if raw is None:
+                        continue
+                    topic, payload = raw.topic, publish_json(raw)
                 except asyncio.TimeoutError:
                     if advance_probe():
                         await writer.drain()
                         continue
                     break
-                if first >> 4 != 3:
-                    continue
-                try:
-                    topic, payload, packet_id = parse_publish(first, body)
                 except ValueError as err:
                     self._emit_mqtt(
                         "error",
@@ -3585,9 +3710,6 @@ class DeepalIntlClient:
                         "Deepal MQTT: skipping a malformed PUBLISH packet (%s)", err
                     )
                     continue
-                if packet_id is not None:
-                    writer.write(build_puback_packet(packet_id))
-                    await writer.drain()
 
                 params = self._s05_params_from_payload(payload, secret_key)
                 model_code = self._model_code_from_payload(payload) or model_code
@@ -3656,6 +3778,7 @@ class DeepalIntlClient:
                 vehicle_id=vehicle_id,
                 logout=logout,
                 timeout=settings.connect_timeout,
+                packets=packets,
             )
             if self.last_mqtt_exchange is not None:
                 self.last_mqtt_exchange = replace(
@@ -3704,12 +3827,10 @@ class DeepalIntlClient:
                         interval=interval,
                         timeout=max(0.05, deadline - loop.time()),
                     )
-        if not await self._acquire_live_mqtt_lock(
-            max(0.05, deadline - loop.time())
-        ):
-            raise DeepalAPIError(
-                "The live MQTT session did not become available in time."
-            )
+        await self._acquire_oneshot_mqtt(
+            queue_timeout=max(0.05, deadline - loop.time()),
+            live_timeout=max(0.05, deadline - loop.time()),
+        )
         try:
             session = self.mqtt_session
             if not (
@@ -3725,7 +3846,7 @@ class DeepalIntlClient:
                     vin=vin,
                 )
         finally:
-            self._live_mqtt_lock.release()
+            self._release_oneshot_mqtt()
         # The long wait must not hold the transport lock: a reconnect has to be
         # able to close the socket and fail the pending request.
         if session is None:
@@ -3753,123 +3874,123 @@ class DeepalIntlClient:
         arrives or the caller's ``timeout`` expires, so a wake refresh does not
         open one session per poll. Returns ``None`` when no newer report
         arrives in time; a broken session raises ``DeepalAPIError`` so the
-        caller can retry with the remaining budget. The session stays under the
-        client's MQTT lock for its whole (bounded) duration because the broker
+        caller can retry with the remaining budget. The caller holds the MQTT
+        transport lock for the whole (bounded) session because the broker
         closes concurrent sessions that share the account identity.
         """
-        async with self._mqtt_lock:
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
 
-            async def open_session() -> tuple[Any, ...]:
-                """Bootstrap and open a session with fresh material each try."""
-                config = await self.get_mqtt_config(vehicle_id)
-                token = await self.get_mqtt_token()
-                return await self._open_s05_mqtt(
-                    config, token, vehicle_id=vehicle_id
-                )
-
-            try:
-                (
-                    reader,
-                    writer,
-                    resolved,
-                    basic_info,
-                    secret_key,
-                    _plan,
-                    settings,
-                ) = await asyncio.wait_for(
-                    self._retry_mqtt_auth(open_session),
-                    timeout=max(0.05, deadline - loop.time()),
-                )
-            except (asyncio.TimeoutError, EOFError, OSError, ssl.SSLError) as exc:
-                self._emit_mqtt(
-                    "error",
-                    vehicle_id=vehicle_id,
-                    stage="report_wait",
-                    error=str(exc),
-                    error_type=type(exc).__name__,
-                )
-                raise DeepalAPIError(
-                    f"S05 MQTT report wait failed: {exc}"
-                ) from exc
-            logout = self._logout_context(
-                resolved, basic_info, secret_key, settings
+        async def open_session() -> tuple[Any, ...]:
+            """Bootstrap and open a session with fresh material each try."""
+            config = await self.get_mqtt_config(vehicle_id)
+            token = await self.get_mqtt_token()
+            return await self._open_s05_mqtt(
+                config, token, vehicle_id=vehicle_id
             )
-            try:
-                if loop.time() >= deadline:
-                    return None
-                request_timeout = (
-                    self.mqtt_exchange_timeout or MQTT_EXCHANGE_TIMEOUT
+
+        try:
+            (
+                packets,
+                writer,
+                resolved,
+                basic_info,
+                secret_key,
+                _plan,
+                settings,
+            ) = await asyncio.wait_for(
+                self._retry_mqtt_auth(open_session),
+                timeout=max(0.05, deadline - loop.time()),
+            )
+        except (asyncio.TimeoutError, EOFError, OSError, ssl.SSLError) as exc:
+            self._emit_mqtt(
+                "error",
+                vehicle_id=vehicle_id,
+                stage="report_wait",
+                error=str(exc),
+                error_type=type(exc).__name__,
+            )
+            raise DeepalAPIError(
+                f"S05 MQTT report wait failed: {exc}"
+            ) from exc
+        logout = self._logout_context(
+            resolved, basic_info, secret_key, settings
+        )
+        try:
+            if loop.time() >= deadline:
+                return None
+            request_timeout = (
+                self.mqtt_exchange_timeout or MQTT_EXCHANGE_TIMEOUT
+            )
+            while True:
+                wait = max(
+                    0.05, min(request_timeout, deadline - loop.time())
                 )
-                while True:
-                    wait = max(
-                        0.05, min(request_timeout, deadline - loop.time())
+                try:
+                    condition = await self._request_condition_on_session(
+                        packets,
+                        writer,
+                        resolved,
+                        basic_info,
+                        secret_key,
+                        vehicle_id,
+                        vin,
+                        settings,
+                        wait,
+                        require_timestamp=previous_timestamp is not None,
                     )
-                    try:
-                        condition = await self._request_condition_on_session(
-                            reader,
-                            writer,
-                            resolved,
-                            basic_info,
-                            secret_key,
-                            vehicle_id,
-                            vin,
-                            settings,
-                            wait,
-                            require_timestamp=previous_timestamp is not None,
-                        )
-                    except (
-                        asyncio.TimeoutError,
-                        EOFError,
-                        OSError,
-                        ssl.SSLError,
-                    ) as exc:
+                except (
+                    asyncio.TimeoutError,
+                    EOFError,
+                    OSError,
+                    ssl.SSLError,
+                ) as exc:
+                    self._emit_mqtt(
+                        "error",
+                        vehicle_id=vehicle_id,
+                        stage="report_wait",
+                        error=str(exc),
+                        error_type=type(exc).__name__,
+                    )
+                    raise DeepalAPIError(
+                        f"S05 MQTT report wait failed: {exc}"
+                    ) from exc
+                if condition is not None:
+                    timestamp = condition.last_updated_timestamp
+                    if previous_timestamp is None or (
+                        timestamp is not None
+                        and timestamp > previous_timestamp
+                    ):
                         self._emit_mqtt(
-                            "error",
+                            "result",
                             vehicle_id=vehicle_id,
                             stage="report_wait",
-                            error=str(exc),
-                            error_type=type(exc).__name__,
+                            source="legacy-mqtt",
+                            timestamp=timestamp,
                         )
-                        raise DeepalAPIError(
-                            f"S05 MQTT report wait failed: {exc}"
-                        ) from exc
-                    if condition is not None:
-                        timestamp = condition.last_updated_timestamp
-                        if previous_timestamp is None or (
-                            timestamp is not None
-                            and timestamp > previous_timestamp
-                        ):
-                            self._emit_mqtt(
-                                "result",
-                                vehicle_id=vehicle_id,
-                                stage="report_wait",
-                                source="legacy-mqtt",
-                                timestamp=timestamp,
-                            )
-                            return condition
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        self._emit_mqtt(
-                            "timeout",
-                            vehicle_id=vehicle_id,
-                            stage="report_wait",
-                            previous_timestamp=previous_timestamp,
-                        )
-                        return None
-                    await asyncio.sleep(min(interval, remaining))
-            finally:
-                await self._close_s05_mqtt(
-                    writer,
-                    vehicle_id=vehicle_id,
-                    logout=logout,
-                    timeout=settings.connect_timeout,
-                )
+                        return condition
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    self._emit_mqtt(
+                        "timeout",
+                        vehicle_id=vehicle_id,
+                        stage="report_wait",
+                        previous_timestamp=previous_timestamp,
+                    )
+                    return None
+                await asyncio.sleep(min(interval, remaining))
+        finally:
+            await self._close_s05_mqtt(
+                writer,
+                vehicle_id=vehicle_id,
+                logout=logout,
+                timeout=settings.connect_timeout,
+                packets=packets,
+            )
 
     async def _request_condition_on_session(
         self,
-        reader: asyncio.StreamReader,
+        packets: MqttPacketReader,
         writer: asyncio.StreamWriter,
         resolved: MqttTopics,
         basic_info: Mapping[str, Any],
@@ -3927,12 +4048,12 @@ class DeepalIntlClient:
         model_code: Optional[str] = None
         while loop.time() < deadline:
             try:
-                first, body = await read_packet_with_keepalive(
-                    reader,
-                    writer,
-                    max(0.05, deadline - loop.time()),
-                    settings.effective_keepalive,
+                raw = await packets.read_publish(
+                    max(0.05, deadline - loop.time())
                 )
+                if raw is None:
+                    continue
+                topic, payload = raw.topic, publish_json(raw)
             except asyncio.TimeoutError:
                 self._emit_mqtt(
                     "timeout",
@@ -3942,10 +4063,6 @@ class DeepalIntlClient:
                     partial=partial,
                 )
                 return None
-            if first >> 4 != 3:
-                continue
-            try:
-                topic, payload, packet_id = parse_publish(first, body)
             except ValueError as err:
                 self._emit_mqtt(
                     "error",
@@ -3957,9 +4074,6 @@ class DeepalIntlClient:
                     "Deepal MQTT: skipping a malformed PUBLISH packet (%s)", err
                 )
                 continue
-            if packet_id is not None:
-                writer.write(build_puback_packet(packet_id))
-                await writer.drain()
             # The vehicle may answer the condition request directly or emit an
             # asynchronous properties/report with its own request id. Both are
             # valid sources as long as they decrypt and carry a newer report;
@@ -4040,10 +4154,10 @@ class DeepalIntlClient:
                         ),
                     )
                     return
-        if not await self._acquire_live_mqtt_lock(MQTT_LIVE_FALLBACK_WAIT):
-            raise DeepalAPIError(
-                "The live MQTT session is still connecting; try again later."
-            )
+        await self._acquire_oneshot_mqtt(
+            queue_timeout=MQTT_ONESHOT_QUEUE_WAIT,
+            live_timeout=MQTT_LIVE_FALLBACK_WAIT,
+        )
         try:
             session = self.mqtt_session
             if not (
@@ -4054,7 +4168,7 @@ class DeepalIntlClient:
                 await self._wake_vehicle_oneshot(vehicle_id)
                 return
         finally:
-            self._live_mqtt_lock.release()
+            self._release_oneshot_mqtt()
         if session is None:
             raise DeepalAPIError("The live MQTT session is not available.")
         await session.wake(
@@ -4068,21 +4182,20 @@ class DeepalIntlClient:
         Publishes the app's ``TxWakeup``/``Cnr_ReWakeup`` service on the
         ``properties/set/req`` topic and returns once the gateway acknowledges
         it with ``000000``. The vehicle then reports within a few seconds; the
-        caller polls the condition for the fresh snapshot. Sessions are
-        serialized per client because all vehicles of an account share the
+        caller polls the condition for the fresh snapshot. The caller holds
+        the MQTT transport lock because all vehicles of an account share the
         broker client identity. A failed wake drops the cached connection
         configuration and auth token, so the next attempt does not reuse
         material that may have caused the failure.
         """
-        async with self._mqtt_lock:
-            try:
-                await self._retry_mqtt_auth(
-                    lambda: self._wake_vehicle_locked(vehicle_id)
-                )
-            except Exception:
-                self._mqtt_configs.pop(vehicle_id, None)
-                self._invalidate_mqtt_token()
-                raise
+        try:
+            await self._retry_mqtt_auth(
+                lambda: self._wake_vehicle_locked(vehicle_id)
+            )
+        except Exception:
+            self._mqtt_configs.pop(vehicle_id, None)
+            self._invalidate_mqtt_token()
+            raise
 
     async def _wake_vehicle_locked(self, vehicle_id: str) -> None:
         self.last_mqtt_exchange = None
@@ -4095,7 +4208,7 @@ class DeepalIntlClient:
         exchange = MqttExchangeResult(params={}, source="wake", qos=1)
         try:
             (
-                reader,
+                packets,
                 writer,
                 resolved,
                 basic_info,
@@ -4123,7 +4236,7 @@ class DeepalIntlClient:
             logger.warning(
                 "Deepal MQTT broker caps QoS at 0 for %s; the wake cannot be "
                 "queued while the vehicle is offline",
-                vehicle_id,
+                mask_identifier(vehicle_id),
             )
 
         logout = self._logout_context(
@@ -4174,7 +4287,7 @@ class DeepalIntlClient:
                 await writer.drain()
                 logger.info(
                     "Deepal wake for %s published on the properties/set topic",
-                    vehicle_id,
+                    mask_identifier(vehicle_id),
                 )
 
                 loop = asyncio.get_running_loop()
@@ -4184,11 +4297,8 @@ class DeepalIntlClient:
                 observed: list[str] = []
                 while loop.time() < deadline:
                     try:
-                        first, body = await read_packet_with_keepalive(
-                            reader,
-                            writer,
-                            max(0.05, deadline - loop.time()),
-                            settings.effective_keepalive,
+                        first, body = await packets.read(
+                            max(0.05, deadline - loop.time())
                         )
                     except asyncio.TimeoutError:
                         break
@@ -4196,16 +4306,19 @@ class DeepalIntlClient:
                         observed.append(f"packet_type={first >> 4}")
                         continue
                     try:
-                        topic, payload, packet_id = parse_publish(first, body)
+                        raw = parse_publish_raw(first, body)
+                        if raw.packet_id is not None:
+                            # Acknowledge before decoding: a QoS 1 message
+                            # that is not JSON must not be redelivered.
+                            writer.write(build_puback_packet(raw.packet_id))
+                            await writer.drain()
+                        topic, payload = raw.topic, publish_json(raw)
                     except ValueError as err:
                         logger.debug(
                             "Deepal MQTT: skipping a malformed PUBLISH packet (%s)",
                             err,
                         )
                         continue
-                    if packet_id is not None:
-                        writer.write(build_puback_packet(packet_id))
-                        await writer.drain()
                     matched = payload.get("r") == req_id
                     result = self._service_result_from_payload(payload, secret_key)
                     self._emit_mqtt(
@@ -4240,7 +4353,7 @@ class DeepalIntlClient:
                         logger.info(
                             "Deepal wake for %s acknowledged with code %s after "
                             "%.1f s",
-                            vehicle_id,
+                            mask_identifier(vehicle_id),
                             code,
                             loop.time() - started,
                         )
@@ -4267,7 +4380,7 @@ class DeepalIntlClient:
                 )
                 logger.warning(
                     "Deepal wake for %s got no acknowledgement within %.0f s: %s",
-                    vehicle_id,
+                    mask_identifier(vehicle_id),
                     wait_seconds,
                     summary or "no publishes received",
                 )
@@ -4287,6 +4400,7 @@ class DeepalIntlClient:
                 vehicle_id=vehicle_id,
                 logout=logout,
                 timeout=settings.connect_timeout,
+                packets=packets,
             )
             if self.last_mqtt_exchange is not None:
                 self.last_mqtt_exchange = replace(
@@ -4454,16 +4568,27 @@ class DeepalIntlClient:
         return data
 
     def decrypt_serial_no(self, serial_data: str) -> str:
-        """Decrypt a serial number with the login private key."""
+        """Decrypt a serial number with the login private key.
+
+        A malformed ciphertext, a failed decryption or a result that is not a
+        printable serial (PKCS#1 v1.5 with the wrong key can return garbage
+        without an error) raises ``DeepalCommandAuthError``.
+        """
         private_key = self._load_private_key()
-        ciphertext = base64.b64decode("".join(serial_data.split()))
+        failure = DeepalCommandAuthError(
+            "Could not decrypt the vehicle serial number; log in again to "
+            "register a new command-signing key."
+        )
         try:
-            return private_key.decrypt(ciphertext, padding.PKCS1v15()).decode().strip()
-        except ValueError as exc:
-            raise DeepalCommandAuthError(
-                "Could not decrypt the vehicle serial number; log in again to "
-                "register a new command-signing key."
-            ) from exc
+            ciphertext = base64.b64decode(
+                "".join(str(serial_data).split()), validate=True
+            )
+            serial = private_key.decrypt(ciphertext, padding.PKCS1v15()).decode().strip()
+        except ValueError as exc:  # binascii.Error and UnicodeError included
+            raise failure from exc
+        if not serial or not serial.isprintable():
+            raise failure
+        return serial
 
     async def get_security_code_status(self) -> dict[str, Any]:
         """Fetch the control PIN status before exchanging it.
@@ -4499,6 +4624,35 @@ class DeepalIntlClient:
         self.rc_token = str(data["rcToken"])
         return self.rc_token
 
+    async def _exchange_rc_token(self, rejected: Optional[str] = None) -> str:
+        """Return a usable rcToken, exchanging the control PIN at most once.
+
+        Runs under a lock: a caller whose token was rejected gets the token
+        another command already exchanged instead of clearing it, and only a
+        token that is still the rejected one (or no token) triggers a new PIN
+        exchange.
+        """
+        async with self._rc_token_lock:
+            current = self.rc_token
+            if current and current != rejected:
+                return current
+            self.rc_token = None
+            return await self.check_control_code(self.control_pin)
+
+    @staticmethod
+    def _is_coded_rejection(exc: DeepalError) -> bool:
+        """Return whether a command error proves the gateway rejected it.
+
+        A 5xx answer, an invalid body or an error without a gateway code may
+        come after the command was forwarded to the car, so it must not be
+        replayed. Authentication rejections stay retryable.
+        """
+        if not isinstance(exc, DeepalAPIError):
+            return True
+        if exc.status_code is not None and exc.status_code >= 500:
+            return False
+        return exc.code not in (None, "")
+
     async def _signed_command(
         self,
         path: str,
@@ -4513,11 +4667,15 @@ class DeepalIntlClient:
                 "Login private key is required to sign commands."
             )
         reused_rc_token = False
+        rc_token: Optional[str] = None
         if require_rc_token:
-            if self.rc_token:
+            # The token is kept locally: another command may clear or replace
+            # ``self.rc_token`` while this one fetches its serial number.
+            rc_token = self.rc_token
+            if rc_token:
                 reused_rc_token = True
             elif self.control_pin:
-                await self.check_control_code(self.control_pin)
+                rc_token = await self._exchange_rc_token()
             else:
                 raise DeepalCommandNotReady("Control PIN is required for this command.")
 
@@ -4528,8 +4686,8 @@ class DeepalIntlClient:
             "seriralNo": serial_no,
             "vehicleId": vehicle_id,
         }
-        if require_rc_token and self.rc_token:
-            signed_payload["rcToken"] = self.rc_token
+        if require_rc_token and rc_token:
+            signed_payload["rcToken"] = rc_token
         signed_payload["sign"] = self.sign_payload(
             signed_payload, omit_keys=sign_omit_keys
         )
@@ -4543,16 +4701,21 @@ class DeepalIntlClient:
             # one of the account's attempts and replaying the command ignores
             # the gateway backoff. Let the caller handle the rate limit.
             raise
-        except (DeepalAPIError, DeepalAuthError):
+        except (DeepalAPIError, DeepalAuthError) as exc:
             # A cached rcToken is a session that expires (the official app asks
             # for the control PIN again roughly weekly); the server only reveals
             # it is stale when it rejects a command that reused it. Exchange a
-            # fresh token with the stored PIN and retry once.
-            if not (require_rc_token and reused_rc_token and self.control_pin):
+            # fresh token with the stored PIN and retry once, but only after a
+            # coded rejection: a 5xx or codeless failure may have reached the car.
+            if not (
+                require_rc_token
+                and reused_rc_token
+                and self.control_pin
+                and self._is_coded_rejection(exc)
+            ):
                 raise
-            self.rc_token = None
-            await self.check_control_code(self.control_pin)
-            signed_payload["rcToken"] = self.rc_token or ""
+            rc_token = await self._exchange_rc_token(rejected=rc_token)
+            signed_payload["rcToken"] = rc_token or ""
             signed_payload["sign"] = self.sign_payload(
                 signed_payload, omit_keys=sign_omit_keys
             )

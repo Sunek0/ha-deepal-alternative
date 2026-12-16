@@ -621,7 +621,7 @@ async def test_probe_refuses_while_a_live_session_is_connected() -> None:
 
     assert report["result"] == "error"
     assert report["errors"][0]["stage"] == "live_session"
-    assert client._mqtt_lock.locked() is False
+    assert client._live_mqtt_lock.locked() is False
 
 
 @pytest.mark.asyncio
@@ -638,3 +638,79 @@ async def test_probe_does_not_publish_a_condition(monkeypatch) -> None:
     assert broker.condition_payload is None
     assert broker.wake_payload is None
     assert broker.logout_payload is not None
+
+
+@pytest.mark.asyncio
+async def test_probe_excludes_a_live_session_in_backoff(monkeypatch) -> None:
+    """A live session in backoff must not reconnect while the probe listens."""
+    from test_intl_client import _live_s07_vehicle
+
+    state = {"opened": 0, "open_now": 0, "peak": 0}
+
+    class _CountingBroker(_FakeMqttBroker):
+        _closed = False
+
+        def close(self) -> None:
+            if not self._closed:
+                self._closed = True
+                state["open_now"] -= 1
+            super().close()
+
+    async def fake_open_connection(host, port, *, ssl=None, server_hostname=None):
+        state["opened"] += 1
+        if state["opened"] == 1:
+            raise ConnectionRefusedError("first live connect fails")
+        broker = _CountingBroker({})
+        state["open_now"] += 1
+        state["peak"] = max(state["peak"], state["open_now"])
+        return broker.reader, broker
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+    client = _client(_handler())
+    client.access_token = "test-access-token"
+    client.user_id = "test-user-1"
+    session = client.create_mqtt_session(
+        [_live_s07_vehicle()], backoff_initial=0.3, backoff_max=0.3
+    )
+    await session.start()
+    for _ in range(100):
+        if session.state == "backoff":
+            break
+        await asyncio.sleep(0.01)
+    assert session.state == "backoff"
+
+    report = await probe_mqtt_vehicle(client, "car-1", seconds=1.0)
+
+    assert report["connection"]["connected"] is True
+    assert state["peak"] == 1
+    for _ in range(200):
+        if session.is_connected:
+            break
+        await asyncio.sleep(0.01)
+    # The live session connects once the probe released the transport.
+    assert session.is_connected
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_probe_refuses_a_live_session_that_connected_while_it_waited() -> None:
+    client = _client(_handler())
+    client.access_token = "test-access-token"
+    client.user_id = "test-user-1"
+    live = SimpleNamespace(is_connected=False, is_connecting=False)
+    client.mqtt_session = live
+    await client._live_mqtt_lock.acquire()
+
+    async def connect_then_release() -> None:
+        await asyncio.sleep(0.05)
+        live.is_connected = True
+        client._live_mqtt_lock.release()
+
+    releaser = asyncio.create_task(connect_then_release())
+    report = await probe_mqtt_vehicle(client, "car-1", seconds=0.1)
+    await releaser
+    await client.close()
+
+    assert report["errors"][0]["stage"] == "live_session"
+    assert client._live_mqtt_lock.locked() is False

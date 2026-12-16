@@ -46,6 +46,7 @@ const CARD_INFO_IDS = Object.keys(CARD_INFO_ITEMS);
 const CARD_DEFAULTS = {
   hero_style: "auto",
   hero_show: ["name", "model", "plate", "range", "lock", "cloud", "updated"],
+  hero_model_brand: true,
   order: ["actions", "charging", "info", "seats", "climate", "tires", "driving", "energy", "diagnostics"],
   hidden: ["climate", "tires", "driving", "energy"],
   buttons: CARD_BUTTONS.slice(),
@@ -89,6 +90,7 @@ function mergeCardConfig(yaml, local) {
   const c = { ...cardClone(CARD_DEFAULTS), ...raw };
   if (c.hero_style === "carview") c.hero_style = "iso";
   c.hero_show = cardUniq((Array.isArray(c.hero_show) ? c.hero_show : []).filter((value) => CARD_HERO_ITEMS.includes(value)));
+  c.hero_model_brand = c.hero_model_brand !== false;
   c.order = cardFixOrder(c.order, CARD_SECTIONS);
   c.hidden = cardUniq((Array.isArray(c.hidden) ? c.hidden : []).filter((value) => CARD_SECTIONS.includes(value)));
   c.buttons = cardFixOrder(c.buttons, CARD_BUTTONS);
@@ -332,6 +334,9 @@ class DeepalCard extends DeepalCardBase {
   async _persist() {
     try {
       await this._saveYaml();
+      // The YAML now holds the values: a copy left in the user data by an
+      // earlier fallback save would override it on the next load.
+      await this._clearRemote();
       this._toast = { type: "ok", text: this._t("settings_saved") };
     } catch (error) {
       await this._saveRemote();
@@ -361,6 +366,19 @@ class DeepalCard extends DeepalCardBase {
       });
     } catch (error) {
       // A read-only user still gets the in-memory configuration for this view.
+    }
+  }
+
+  async _clearRemote() {
+    if (!this._hass || typeof this._hass.callWS !== "function") return;
+    try {
+      await this._hass.callWS({
+        type: "frontend/set_user_data",
+        key: this._userDataKey(),
+        value: {},
+      });
+    } catch (error) {
+      // Best effort: the YAML save already succeeded.
     }
   }
 
@@ -504,29 +522,64 @@ class DeepalCard extends DeepalCardBase {
     return html || `<div class="hero-empty"><ha-icon icon="${PANEL_ICONS.car_electric}"></ha-icon></div>`;
   }
 
-  _heroChips(vehicle, show = null) {
+  /** Tone of the battery ring: ok while charging, otherwise by level. */
+  _batteryRingTone(level, charging) {
+    return charging ? "" : batteryTone(level);
+  }
+
+  /** Number of open doors, windows, trunk and hood, or null when none is reported. */
+  _openCount(vehicle) {
     const hass = this._hass;
-    const chips = [];
-    const locked = lockStateFor(hass, vehicle);
-    if (locked !== null && (!show || show.has("lock"))) {
-      chips.push(
-        `<span class="hero-chip ${locked ? "" : "warn"}">
-          <ha-icon icon="${locked ? PANEL_ICONS.lock : PANEL_ICONS.unlock}"></ha-icon>
-          ${escapeHtml(locked ? this._t("locked") : this._t("unlocked"))}
-        </span>`,
-      );
+    let known = false;
+    let open = 0;
+    for (const key of PANEL_OPENING_KEYS) {
+      const state = stateFor(hass, entityFor(vehicle, "binary_sensor", key));
+      if (!state) continue;
+      known = true;
+      if (state.state === "on") open += 1;
     }
+    return known ? open : null;
+  }
+
+  /**
+   * The single status line at the bottom of the hero. Priority: charging,
+   * plugged in, then the lock state. While the lock action is on the card it
+   * already reports the lock, so the hero only adds the openings summary.
+   */
+  _heroStatus(vehicle, show) {
+    const hass = this._hass;
     const charging = isOn(hass, entityFor(vehicle, "binary_sensor", "charging"));
     const plugged = isOn(hass, entityFor(vehicle, "binary_sensor", "charger_plugged"));
+    const locked = lockStateFor(hass, vehicle);
+    const actionsShown = !(this._config.hidden || []).includes("actions");
+    const lockAction = actionsShown && this._actionDefs(vehicle).some((def) => def.id === "lock");
+    let main = "";
+    let icon = "";
+    let tone = "";
     if (charging || plugged) {
-      chips.push(
-        `<span class="hero-chip on">
-          <ha-icon icon="${PANEL_ICONS.charging}"></ha-icon>
-          ${escapeHtml(charging ? this._t("charging") : this._t("plugged"))}
-        </span>`,
-      );
+      main = this._t(charging ? "charging" : "plugged");
+      icon = PANEL_ICONS.charging;
+      tone = "ok";
+    } else if (locked !== null && show.has("lock") && !lockAction) {
+      main = this._t(locked ? "locked" : "unlocked");
+      icon = locked ? PANEL_ICONS.lock : PANEL_ICONS.unlock;
+      tone = locked ? "ok" : "warn";
     }
-    return chips.join("");
+    const open = this._openCount(vehicle);
+    const sub = open === null ? "" : open > 0 ? this._t("open_count", { n: open }) : this._t("all_closed");
+    if (!main && !sub) return "";
+    if (!main) {
+      icon = open ? PANEL_ICONS.open_alert : PANEL_ICONS.all_closed;
+      tone = open ? "warn" : "ok";
+    }
+    const subTone = open ? "warn" : "ok";
+    return `<div class="hero-status ${tone}">
+      <ha-icon icon="${icon}"></ha-icon>
+      <div class="st-text">
+        <span class="st-main">${escapeHtml(main || sub)}</span>
+        ${main && sub ? `<span class="st-sub" data-tone="${subTone}">${escapeHtml(sub)}</span>` : ""}
+      </div>
+    </div>`;
   }
 
   _renderHero(vehicle) {
@@ -534,9 +587,12 @@ class DeepalCard extends DeepalCardBase {
     const show = new Set(this._config.hero_show || []);
     const style = this._heroStyle(vehicle);
     const name = vehicle.name || this._t("title");
-    const model = vehicle.model || "";
+    const model = modelDisplayName(
+      vehicle.model || "",
+      this._config.hero_model_brand !== false,
+    );
     const plate = formatState(hass, entityFor(vehicle, "sensor", "license_plate"));
-    const range = formatIntegerState(hass, entityFor(vehicle, "sensor", "range"));
+    const range = integerParts(hass, entityFor(vehicle, "sensor", "range"));
     const fuelRange = formatIntegerState(hass, entityFor(vehicle, "sensor", "fuel_range"));
     const connectedId = entityFor(vehicle, "binary_sensor", "connected");
     const connected = stateFor(hass, connectedId);
@@ -552,28 +608,35 @@ class DeepalCard extends DeepalCardBase {
         : "",
       show.has("plate") && plate ? `<span class="hero-plate">${escapeHtml(plate)}</span>` : "",
     ].join("");
-    const rangeParts = [
-      range ? `<span class="big">${escapeHtml(range)}</span>` : "",
-      range ? `<span class="unit">${escapeHtml(this._t("range"))}</span>` : "",
-    ].join("");
-    const split = [];
-    if (fuelRange) {
-      split.push(
-        `<span><ha-icon icon="${PANEL_ICONS.fuel}"></ha-icon>${escapeHtml(fuelRange)}</span>`,
-      );
-    }
+    const split = fuelRange
+      ? `<span class="split"><span><ha-icon icon="${PANEL_ICONS.fuel}"></ha-icon>${escapeHtml(fuelRange)}</span></span>`
+      : "";
+    const rangeHtml =
+      show.has("range") && range
+        ? `<div class="hero-range">
+            <div class="figure"><span class="big">${escapeHtml(range.value)}</span>${range.unit ? `<span class="unit">${escapeHtml(range.unit)}</span>` : ""}</div>
+            <span class="caption">${escapeHtml(this._t("range"))}</span>
+            ${split}
+          </div>`
+        : "";
     const refreshId = entityFor(vehicle, "button", "refresh");
-    const refresh =
-      this._config.refresh_button !== false && refreshId
-        ? `<button class="icon-button ${this._refreshPending ? "pending" : ""}"
+    const hasRefresh = this._config.refresh_button !== false && Boolean(refreshId);
+    const age = show.has("updated") && updatedState ? compactAge(updatedState.state) : null;
+    const refreshHint = [this._t("refresh_hint"), updated].filter(Boolean).join(" · ");
+    const refresh = hasRefresh
+      ? `<button class="icon-button ${this._refreshPending ? "pending" : ""}"
             data-action="refresh"
-            title="${escapeHtml(this._t("refresh_hint"))}"
-            aria-label="${escapeHtml(this._t("refresh_hint"))}"
+            title="${escapeHtml(refreshHint)}"
+            aria-label="${escapeHtml(refreshHint)}"
             ${this._refreshPending ? "disabled" : ""}>
             <ha-icon icon="${PANEL_ICONS.refresh}"></ha-icon>
+            ${age ? `<i class="age ${age.tone}">${escapeHtml(age.text)}</i>` : ""}
           </button>`
-        : "";
+      : "";
+    const ageText =
+      age && !hasRefresh ? `<span class="age-text ${age.tone}" title="${escapeHtml(updated || "")}">${escapeHtml(age.text)}</span>` : "";
     const meta = [
+      ageText,
       show.has("cloud") && connected
         ? `<span class="hero-cloud ${connected.state === "on" ? "ok" : "bad"}" title="${escapeHtml(connected.state === "on" ? this._t("online") : this._t("offline"))}">
             <ha-icon icon="${connected.state === "on" ? PANEL_ICONS.cloud : PANEL_ICONS.cloud_off}"></ha-icon>
@@ -581,19 +644,19 @@ class DeepalCard extends DeepalCardBase {
         : "",
       refresh,
     ].join("");
-    const chips = this._heroChips(vehicle, show);
     return `
       <div class="hero" style="--hero-aspect:${escapeHtml(this._heroAspect(style, vehicle))};--hero-scale:${this._config.image_scale || 1}">
         <div class="hero-stage" data-style="${escapeHtml(style)}">${this._heroStageHtml(vehicle, style)}</div>
         <div class="hero-shade"></div>
         <div class="hero-top">
-          <div class="hero-title">${title}</div>
+          <div class="hero-main">
+            <div class="hero-title">${title}</div>
+            ${rangeHtml}
+          </div>
           <div class="hero-actions">${meta}</div>
         </div>
-        ${show.has("range") && rangeParts ? `<div class="hero-range">${rangeParts}${split.length ? `<span class="split">${split.join("")}</span>` : ""}</div>` : ""}
         <div class="hero-bottom">
-          <div class="hero-chips">${chips}</div>
-          ${show.has("updated") && updated ? `<span class="hero-updated">${escapeHtml(updated)}</span>` : ""}
+          ${this._heroStatus(vehicle, show)}
         </div>
       </div>`;
   }
@@ -624,16 +687,19 @@ class DeepalCard extends DeepalCardBase {
     const hass = this._hass;
     const entity = (domain, key) => entityFor(vehicle, domain, key);
     const defs = [];
-    const locked = lockStateFor(hass, vehicle);
+    // The lock state binary sensor alone is not a control: without the lock
+    // entity (no control PIN) the action would do nothing.
+    const locked = entity("lock", "doors") ? lockStateFor(hass, vehicle) : null;
     if (locked !== null) {
+      const service = locked ? "unlock" : "lock";
       defs.push({
         id: "lock",
         icon: PANEL_ICONS.door_lock,
         label: locked ? this._t("unlock_doors") : this._t("lock_doors"),
         value: locked ? this._t("locked") : this._t("unlocked"),
-        tone: locked ? "" : "warn",
+        tone: locked ? "ok" : "warn",
         confirm: locked ? "unlock" : "lock",
-        execute: () => this._executeAction("lock-toggle"),
+        execute: () => this._executeAction("lock-toggle", { service }),
       });
     }
     const coverDef = (id, icon, openLabel, closedLabel, confirmKey) => {
@@ -647,7 +713,11 @@ class DeepalCard extends DeepalCardBase {
         value: open ? this._t("open") : this._t("closed"),
         tone: open ? "warn" : "",
         confirm: open ? null : confirmKey,
-        execute: () => this._executeAction("cover-toggle", { key: id }),
+        execute: () =>
+          this._executeAction("cover-toggle", {
+            key: id,
+            service: open ? "close_cover" : "open_cover",
+          }),
       });
     };
     coverDef("windows", PANEL_ICONS.doors, this._t("open_windows"), this._t("close_windows"), "windows");
@@ -661,7 +731,7 @@ class DeepalCard extends DeepalCardBase {
         id: "climate",
         icon: PANEL_ICONS.climate,
         label: this._t("climate"),
-        value: on ? this._t("on") : this._t("off"),
+        value: on ? this._climateOnText(climateState) : this._t("off"),
         tone: on ? "on" : "",
         modal: "vehicle",
         modalTab: "climate",
@@ -738,7 +808,9 @@ class DeepalCard extends DeepalCardBase {
   }
 
   _runAction(id) {
-    const def = this._actionDefs(this._vehicle).find((item) => item.id === id);
+    const vehicle = this._vehicle;
+    if (!vehicle) return;
+    const def = this._actionDefs(vehicle).find((item) => item.id === id);
     if (!def) return;
     if (def.modal) {
       this._openVehicleDialog(def.modalTab || "climate");
@@ -798,6 +870,13 @@ class DeepalCard extends DeepalCardBase {
     }
   }
 
+  /** "On" plus the target temperature when the climate reports one. */
+  _climateOnText(climateState) {
+    const value = climateTarget(climateState);
+    if (value === null) return this._t("on");
+    return `${this._t("on")} · ${Number.isInteger(value) ? value : value.toFixed(1)}°`;
+  }
+
   _actionHtml(def) {
     const labels = this._config.button_labels || "both";
     const showTitle = labels === "title" || labels === "both";
@@ -806,18 +885,22 @@ class DeepalCard extends DeepalCardBase {
     const size = ["s", "m", "l"].includes(this._config.button_size)
       ? this._config.button_size
       : "m";
+    const tone = def.tone || "";
     const attrs = def.static
-      ? `class="action static ${def.tone || ""} size-${size}"`
-      : `class="action ${def.tone || ""} size-${size}" data-action="card-action" data-id="${escapeHtml(def.id)}" title="${escapeHtml(def.label)}" aria-label="${escapeHtml(def.label)}"`;
+      ? `class="action static ${tone} size-${size}"`
+      : `class="action ${tone} size-${size}" data-action="card-action" data-id="${escapeHtml(def.id)}" title="${escapeHtml(def.label)}" aria-label="${escapeHtml(def.value ? `${def.label}: ${def.value}` : def.label)}"`;
     const customIcon = PANEL_ICON_SVGS[def.icon];
     return `<${tag} ${attrs}>
-      ${
-        customIcon
-          ? `<svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true">${customIcon}</svg>`
-          : `<ha-icon icon="${def.icon}"></ha-icon>`
-      }
-      ${showTitle ? `<span class="action-label">${escapeHtml(def.label)}</span>` : ""}
+      <span class="action-orb">
+        ${
+          customIcon
+            ? `<svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true">${customIcon}</svg>`
+            : `<ha-icon icon="${def.icon}"></ha-icon>`
+        }
+        ${tone === "warn" ? `<i class="dot"></i>` : ""}
+      </span>
       ${showValue && def.value ? `<span class="action-value">${escapeHtml(def.value)}</span>` : ""}
+      ${showTitle ? `<span class="action-label">${escapeHtml(def.label)}</span>` : ""}
     </${tag}>`;
   }
 
@@ -862,32 +945,50 @@ class DeepalCard extends DeepalCardBase {
   }
 
   _sectionEnergy(vehicle) {
-    if (!hasFuelEntities(vehicle)) return "";
+    const hass = this._hass;
     const entity = (domain, key) => entityFor(vehicle, domain, key);
-    const values = [
-      ["battery", "battery"],
-      ["range", "range"],
-      ["fuel", "fuel_level"],
-      ["fuel_range", "fuel_range"],
-      ["fuel_tank_capacity", "fuel_tank_capacity"],
-    ]
-      .map(([labelKey, key]) => {
-        const id = entity("sensor", key);
-        return id
-          ? this._metric(
-              this._t(labelKey),
-              formatIntegerState(this._hass, id),
-            )
-          : "";
-      })
-      .filter(Boolean);
-    if (!values.length) return "";
+    const batteryId = entity("sensor", "battery");
+    const level = batteryId ? percentLevel(hass, batteryId) : null;
+    const range = integerParts(hass, entity("sensor", "range"));
+    const fuel = hasFuelEntities(vehicle);
+    const figures = [];
+    if (range) {
+      figures.push(
+        `<div class="energy-figure"><ha-icon icon="${PANEL_ICONS.charging}"></ha-icon><span>${escapeHtml(range.value)} ${escapeHtml(range.unit)}</span><small>${escapeHtml(this._t("range"))}</small></div>`,
+      );
+    }
+    for (const [key, labelKey, icon] of [
+      ["fuel_range", "fuel_range", PANEL_ICONS.fuel],
+      ["fuel_level", "fuel", PANEL_ICONS.fuel],
+      ["fuel_tank_capacity", "fuel_tank_capacity", PANEL_ICONS.fuel],
+    ]) {
+      const value = formatIntegerState(hass, entity("sensor", key));
+      if (value === null) continue;
+      figures.push(
+        `<div class="energy-figure"><ha-icon icon="${icon}"></ha-icon><span>${escapeHtml(value)}</span><small>${escapeHtml(this._t(labelKey))}</small></div>`,
+      );
+    }
+    if (!batteryId && !figures.length) return "";
+    const charging = isOn(hass, entity("binary_sensor", "charging"));
+    const tone = this._batteryRingTone(level, charging);
+    const gauge = batteryId
+      ? `<div class="gauge">
+          ${ringSvg(level, charging ? "charging" : "")}
+          <span class="centre">${level === null ? "—" : `<span>${escapeHtml(String(Math.round(level)))}<small>%</small></span>`}</span>
+        </div>`
+      : "";
     return `<div class="section">
       <div class="section-head">
-        <ha-icon icon="${PANEL_ICONS.fuel}"></ha-icon>
+        <ha-icon icon="${fuel ? PANEL_ICONS.fuel : PANEL_ICONS.charging}"></ha-icon>
         <span class="section-title">${escapeHtml(this._t("energy"))}</span>
       </div>
-      <div class="metrics">${values.join("")}</div>
+      <div class="energy ${tone}">
+        <div class="energy-figures">
+          ${charging ? `<span class="energy-now">${escapeHtml(this._t("charging_now"))}</span>` : ""}
+          ${figures.join("")}
+        </div>
+        ${gauge}
+      </div>
     </div>`;
   }
 
@@ -947,10 +1048,13 @@ class DeepalCard extends DeepalCardBase {
         ? formatIntegerState(hass, entityId)
         : formatState(hass, entityId);
       if (value === null) continue;
-      tiles.push(`<div class="info-tile static">
-        <ha-icon icon="${PANEL_ICONS[iconKey] || PANEL_ICONS.info}"></ha-icon>
+      const level = id === "battery" ? percentLevel(hass, entityId) : null;
+      const ring = id === "battery";
+      const charging = ring && isOn(hass, entity("binary_sensor", "charging"));
+      tiles.push(`<button class="info-tile ${ring ? this._batteryRingTone(level, charging) : ""}" data-action="more-info" data-entity="${escapeHtml(entityId)}">
+        ${ring ? ringSvg(level, charging ? "charging" : "") : `<ha-icon icon="${PANEL_ICONS[iconKey] || PANEL_ICONS.info}"></ha-icon>`}
         <div><div class="info-value">${escapeHtml(value)}</div><div class="info-label">${escapeHtml(this._t(labelKey))}</div></div>
-      </div>`);
+      </button>`);
     }
     for (const item of this._config.info_custom || []) {
       const value = formatState(hass, item.entity);
@@ -1069,7 +1173,9 @@ class DeepalCard extends DeepalCardBase {
     const id = entityFor(vehicle, "number", key);
     if (!id) return "";
     const state = stateFor(this._hass, id);
-    return `<div class="control">
+    const level = state ? Number(state.state) : 0;
+    const tone = key.includes("ventilation") ? "cool" : "hot";
+    return `<div class="control ${tone} ${level > 0 ? "on" : ""}">
       <span class="label">${escapeHtml(label)}</span>
       <div class="stepper">
         <button data-action="number-step" data-key="${key}" data-delta="-1" aria-label="-">&minus;</button>
@@ -1134,6 +1240,7 @@ class DeepalCard extends DeepalCardBase {
       this._modalScroll = previousModalBody.scrollTop;
     }
     super._render();
+    this._applyScheme();
     if (this._modalScrollReset) {
       this._modalScroll = 0;
       this._modalScrollReset = false;
@@ -1168,14 +1275,28 @@ class DeepalCard extends DeepalCardBase {
     this._saveUiState();
   }
 
+  connectedCallback() {
+    super.connectedCallback();
+    // The theme variables only resolve once the card is in the document.
+    this._applyScheme();
+  }
+
+  /** Mark the host as light or dark from the theme card background. */
+  _applyScheme() {
+    applySchemeTo(this, this._hass);
+  }
+
   _renderKey() {
     return [
       super._renderKey(),
+      this._hass && this._hass.themes ? `theme:${this._hass.themes.theme || ""}:${this._hass.themes.darkMode}` : "",
       this._modal || "",
       this._modalTab || "",
       this._confirm ? this._confirm.id : "",
       this._moreOpen ? "more" : "",
       this._refreshPending ? "refresh" : "",
+      // The data age badge moves on with the clock, at most once a minute.
+      Math.floor(Date.now() / 60000),
       this._toast ? `${this._toast.type}:${this._toast.text}` : "",
     ].join("|");
   }
@@ -1255,12 +1376,21 @@ class DeepalCardSettings extends HTMLElement {
     this.shadowRoot.addEventListener("change", (event) => this._onChange(event));
   }
 
+  connectedCallback() {
+    // The theme variables only resolve once the element is in the document.
+    applySchemeTo(this, this._hass);
+  }
+
   set hass(value) {
+    // hass arrives on every state change: only a new theme object needs the scheme again.
+    const themeChanged = Boolean(value) && (!this._hass || this._hass.themes !== value.themes);
     this._hass = value;
+    if (themeChanged) applySchemeTo(this, value);
   }
 
   set config(value) {
     this._config = value;
+    applySchemeTo(this, this._hass);
     this._render();
   }
 
@@ -1313,12 +1443,12 @@ class DeepalCardSettings extends HTMLElement {
     ).join("")}</select>`;
   }
 
-  _check(key, value, label, hint = "") {
-    return `<label class="setting-row"><span>${escapeHtml(this._t(label))}${hint ? `<small>${escapeHtml(hint)}</small>` : ""}</span><input type="checkbox" data-setting="${key}" ${value ? "checked" : ""}></label>`;
+  _check(key, value, label, hint = "", className = "") {
+    return `<label class="setting-row${className ? ` ${className}` : ""}"><span>${escapeHtml(this._t(label))}${hint ? `<small>${escapeHtml(hint)}</small>` : ""}</span><input type="checkbox" role="switch" data-setting="${key}" ${value ? "checked" : ""}></label>`;
   }
 
   _arrayCheck(key, item, values, label) {
-    return `<label class="setting-row"><span>${escapeHtml(this._t(label))}</span><input type="checkbox" data-array="${key}" data-value="${item}" ${(values || []).includes(item) ? "checked" : ""}></label>`;
+    return `<label class="setting-row"><span>${escapeHtml(this._t(label))}</span><input type="checkbox" role="switch" data-array="${key}" data-value="${item}" ${(values || []).includes(item) ? "checked" : ""}></label>`;
   }
 
   _orderList(key, values, all, labelOf, hiddenKey, visibleKey = null) {
@@ -1336,9 +1466,9 @@ class DeepalCardSettings extends HTMLElement {
           <button data-order="${key}" data-id="${id}" data-dir="1" ${index === list.length - 1 ? "disabled" : ""} aria-label="${escapeHtml(this._t("move_down"))}"><ha-icon icon="${PANEL_ICONS.down}"></ha-icon></button>
           ${
             visibleKey
-              ? `<input type="checkbox" data-array="${visibleKey}" data-value="${id}" ${isVisible ? "checked" : ""} aria-label="${escapeHtml(this._t("show"))}">`
+              ? `<input type="checkbox" role="switch" data-array="${visibleKey}" data-value="${id}" ${isVisible ? "checked" : ""} aria-label="${escapeHtml(this._t("show"))}">`
               : hiddenKey
-                ? `<input type="checkbox" data-hide="${hiddenKey}" data-value="${id}" ${isVisible ? "checked" : ""} aria-label="${escapeHtml(this._t("show"))}">`
+                ? `<input type="checkbox" role="switch" data-hide="${hiddenKey}" data-value="${id}" ${isVisible ? "checked" : ""} aria-label="${escapeHtml(this._t("show"))}">`
                 : ""
           }
         </span>
@@ -1373,7 +1503,11 @@ class DeepalCardSettings extends HTMLElement {
     </div>
     <div class="settings-group">
       <h4>${escapeHtml(this._t("show_on_hero"))}</h4>
-      ${CARD_HERO_ITEMS.map((item) => this._arrayCheck("hero_show", item, c.hero_show, item === "model" ? "model" : item === "plate" ? "plate" : item)).join("")}
+      ${CARD_HERO_ITEMS.map((item) => {
+        const row = this._arrayCheck("hero_show", item, c.hero_show, item === "model" ? "model" : item === "plate" ? "plate" : item);
+        if (item !== "model" || !(c.hero_show || []).includes("model")) return row;
+        return row + this._check("hero_model_brand", c.hero_model_brand !== false, "include_model_brand", "", "sub");
+      }).join("")}
     </div>`;
   }
 
@@ -1524,14 +1658,27 @@ class DeepalCardEditor extends HTMLElement {
     this._settings = null;
   }
 
+  connectedCallback() {
+    applySchemeTo(this, this._hass);
+  }
+
   setConfig(config) {
+    const previous = this._config.device_id;
     this._config = { ...(config || {}) };
+    if (this._settings && this._config.device_id === previous) {
+      // Home Assistant passes every change back through setConfig: update
+      // the settings in place so the tab and the controls stay put.
+      this._settings.config = mergeCardConfig(this._config, null);
+      return;
+    }
     this._draw();
   }
 
   set hass(value) {
     const first = !this._hass;
+    const themeChanged = Boolean(value) && (first || this._hass.themes !== value.themes);
     this._hass = value;
+    if (themeChanged) applySchemeTo(this, value);
     if (this._settings) {
       this._settings.hass = value;
       if (first) this._draw();
@@ -1553,9 +1700,10 @@ class DeepalCardEditor extends HTMLElement {
         </label>
         <deepal-card-settings embedded></deepal-card-settings>
       </div>`;
+    const tab = (this._settings && this._settings._tab) || "hero";
     const settings = this.shadowRoot.querySelector("deepal-card-settings");
     settings.hass = this._hass;
-    settings.tab = "hero";
+    settings.tab = tab;
     settings.config = mergeCardConfig(this._config, null);
     settings.addEventListener("settings-change", (event) => {
       this._config = { ...this._config, ...event.detail };

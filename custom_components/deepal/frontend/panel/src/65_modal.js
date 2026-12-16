@@ -85,28 +85,10 @@ function climateTabHtml(card, vehicle) {
   const climateId = entity("climate", "cabin");
   const climateState = stateFor(hass, climateId);
   const on = Boolean(climateState && climateState.state !== "off");
-  const humidity = formatState(hass, entity("sensor", "cabin_humidity"));
-  const metrics = [
-    humidity ? card._metric(card._t("cabin_humidity"), humidity) : "",
-  ].filter(Boolean);
   return `${climateStageHtml(card, vehicle)}
     <div class="modal-section">
-      ${
-        metrics.length
-          ? `<div class="metrics climate-metrics">${metrics.join("")}</div>`
-          : ""
-      }
+      ${climateDialHtml(card, vehicle, on)}
       ${climateWheelHtml(card, vehicle)}
-      <div class="segmented">
-        <button class="segment" aria-pressed="${on}" data-action="climate-mode" data-mode="heat_cool">
-          <ha-icon icon="${PANEL_ICONS.climate}"></ha-icon>
-          <span>${escapeHtml(card._t("climate_on"))}</span>
-        </button>
-        <button class="segment" aria-pressed="${!on}" data-action="climate-mode" data-mode="off">
-          <ha-icon icon="${PANEL_ICONS.climate}"></ha-icon>
-          <span>${escapeHtml(card._t("climate_off"))}</span>
-        </button>
-      </div>
     </div>`;
 }
 
@@ -175,7 +157,7 @@ function seatFallbackBodyHtml(card, vehicle) {
   const steeringId = entityFor(vehicle, "switch", "steering_wheel_heating");
   const steeringOn = isOn(card._hass, steeringId);
   const steering = steeringId
-    ? `<button class="tile ${steeringOn ? "on" : ""}" data-action="toggle-switch" data-key="steering_wheel_heating">
+    ? `<button class="tile heat ${steeringOn ? "on" : ""}" data-action="toggle-switch" data-key="steering_wheel_heating">
         <ha-icon icon="${PANEL_ICONS.steering}"></ha-icon>
         <span class="tile-body">
           <span class="tile-label">${escapeHtml(card._t("steering_wheel"))}</span>

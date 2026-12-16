@@ -36,6 +36,11 @@ SNAPSHOT_REPORTED_STATES = "s07_reported_states"
 SNAPSHOT_VERSION = 1
 
 
+def snapshot_store_key(entry_id: str) -> str:
+    """Return the storage key of a config entry's stored condition."""
+    return f"deepal.{entry_id}.last_condition"
+
+
 def conditions_to_snapshot(
     conditions: dict[str, Any] | None, *, include_location: bool = True
 ) -> dict[str, Any]:

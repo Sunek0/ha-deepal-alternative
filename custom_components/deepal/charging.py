@@ -3,7 +3,7 @@
 Pure logic, with no Home Assistant imports, so the session rules can be
 unit-tested on their own (``deepal_sdk/tests/test_charging.py``). The manager
 receives a duck-typed store (``async_load``, ``async_delay_save``,
-``async_remove``): the integration passes a
+``async_save``, ``async_remove``): the integration passes a
 ``homeassistant.helpers.storage.Store`` and the tests a fake.
 
 Rules, mirroring upstream ``dec_deepal``'s ``charging.py`` (MIT):
@@ -24,6 +24,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from .deepal.mqtt import charge_is_active, s07_rest_charge_is_active
+from .save_window import delay_save_by_deadline
 from .values import as_number
 
 CURRENT = "current"
@@ -189,7 +190,10 @@ class ChargingSessionManager:
     """Track every vehicle's sessions and persist them through a store.
 
     The store is duck-typed (``async_load``, ``async_delay_save``,
-    ``async_remove``) so this class stays importable without Home Assistant.
+    ``async_save``, ``async_remove``) so this class stays importable without
+    Home Assistant. A change is written at most ``SAVE_DELAY`` seconds after
+    the first unsaved one, a pending save is written on unload, and nothing is
+    saved once the store was flushed or removed.
     """
 
     SAVE_DELAY = 5.0
@@ -197,6 +201,8 @@ class ChargingSessionManager:
     def __init__(self, store: Any) -> None:
         self._store = store
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._save_deadline: float | None = None
+        self._closed = False
 
     async def async_load(self) -> None:
         """Restore the stored sessions; an unreadable store starts empty."""
@@ -230,14 +236,27 @@ class ChargingSessionManager:
             self._sessions[car_id] = state
         else:
             self._sessions.pop(car_id, None)
-        self._store.async_delay_save(self._snapshot, self.SAVE_DELAY)
+        if self._closed:
+            return
+        self._save_deadline = delay_save_by_deadline(
+            self._store, self._snapshot, self.SAVE_DELAY, self._save_deadline
+        )
 
     def attributes(self, car_id: str) -> dict[str, Any]:
         """Return the attributes for one vehicle's charging entity."""
         return attributes(self._sessions.get(car_id))
 
+    async def async_flush(self) -> None:
+        """Write a pending save now and stop saving (entry unload)."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._save_deadline is not None:
+            await self._store.async_save(self._snapshot())
+
     async def async_remove(self) -> None:
-        """Drop every session and remove the stored data."""
+        """Drop every session and remove the stored data for good."""
+        self._closed = True
         self._sessions = {}
         await self._store.async_remove()
 

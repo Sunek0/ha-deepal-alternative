@@ -40,7 +40,7 @@
       "message": "Deepal-Befehl mit Ergebniscode {code} fehlgeschlagen: {message} (das Fahrzeug hat den Befehl nicht angenommen; es ist möglicherweise offline oder beschäftigt, versuche es erneut, wenn es wach ist)"
     },
     "invalid_charge_schedule_time": {
-      "message": "Ungültige Ladezeit {value!r}; verwende HH:MM oder HHMM."
+      "message": "Ungültige Ladezeit {value}; verwende HH:MM oder HHMM."
     },
     "charge_schedule_no_target": {
       "message": "Kein Deepal-Fahrzeug passt zum Dienstziel."
@@ -59,6 +59,15 @@
     },
     "charge_schedule_set_outside_off": {
       "message": "Der Ladeplan konnte nicht ausgeschaltet werden: Er wurde in der Deepal-App oder im Auto festgelegt, und das Auto lässt keine Änderung aus Home Assistant zu. Schalte ihn in der App oder im Auto aus."
+    },
+    "charge_schedule_off_failed": {
+      "message": "Der Ladeplan konnte nicht ausgeschaltet werden: {error}"
+    },
+    "charge_schedule_off_still_active": {
+      "message": "Der Ladeplan konnte nicht ausgeschaltet werden: Das Auto führt den Plan bzw. die Pläne {plans} weiterhin als aktiv."
+    },
+    "charge_schedule_off_unconfirmed": {
+      "message": "Das Ausschalten des Ladeplans wurde gesendet, aber die Planliste des Autos konnte zur Bestätigung nicht gelesen werden. Prüfe den Ladeplan in ein paar Minuten erneut."
     },
     "tlv_probe_unavailable": {
       "message": "Der Echtzeitverbindungstest ist nur für TLV-Fahrzeuge mit einer Kontositzung verfügbar."
@@ -245,6 +254,8 @@
     "error": {
       "invalid_pin": "Die Steuerungs-PIN ist für dieses Konto ungültig.",
       "pin_rate_limited": "Keine PIN-Versuche mehr übrig; warte, bevor du es erneut versuchst.",
+      "cannot_connect": "Die Changan Deepal API ist nicht erreichbar, um die PIN zu prüfen. Versuche es später erneut.",
+      "session_expired": "Die Kontositzung ist abgelaufen, daher konnte die PIN nicht geprüft werden. Warte, bis die Integration sie erneuert, oder authentifiziere den Eintrag erneut und versuche es dann noch einmal.",
       "confirm_delete": "Aktiviere „Löschen bestätigen“, um die Diagnosedateien zu löschen.",
       "no_diagnostics_file": "Es gibt noch keine Datei zum Herunterladen.",
       "diagnostics_action_failed": "Die Diagnoseaktion konnte nicht abgeschlossen werden. Prüfe das Home-Assistant-Protokoll."
@@ -264,7 +275,7 @@
         "name": "Restreichweite"
       },
       "total_odometer": {
-        "name": "Kilometerstand gesamt"
+        "name": "Gesamtkilometerstand"
       },
       "tire_pressure_front_left": {
         "name": "Reifendruck vorne links"
@@ -279,49 +290,49 @@
         "name": "Reifendruck hinten rechts"
       },
       "seat_heating_level_front_left": {
-        "name": "Sitzheizung Stufe vorne links"
+        "name": "Sitzheizungsstufe vorne links"
       },
       "seat_heating_level_front_right": {
-        "name": "Sitzheizung Stufe vorne rechts"
+        "name": "Sitzheizungsstufe vorne rechts"
       },
       "seat_heating_level_rear_left": {
-        "name": "Sitzheizung Stufe hinten links"
+        "name": "Sitzheizungsstufe hinten links"
       },
       "seat_heating_level_rear_right": {
-        "name": "Sitzheizung Stufe hinten rechts"
+        "name": "Sitzheizungsstufe hinten rechts"
       },
       "seat_ventilation_level_front_left": {
-        "name": "Sitzbelüftung Stufe vorne links"
+        "name": "Sitzbelüftungsstufe vorne links"
       },
       "seat_ventilation_level_front_right": {
-        "name": "Sitzbelüftung Stufe vorne rechts"
+        "name": "Sitzbelüftungsstufe vorne rechts"
       },
       "seat_ventilation_level_rear_left": {
-        "name": "Sitzbelüftung Stufe hinten links"
+        "name": "Sitzbelüftungsstufe hinten links"
       },
       "seat_ventilation_level_rear_right": {
-        "name": "Sitzbelüftung Stufe hinten rechts"
+        "name": "Sitzbelüftungsstufe hinten rechts"
       },
       "speed": {
         "name": "Geschwindigkeit"
       },
       "inside_temperature": {
-        "name": "Klima Innentemperatur"
+        "name": "Innentemperatur"
       },
       "outside_temperature": {
-        "name": "Klima Außentemperatur"
+        "name": "Außentemperatur"
       },
       "cabin_humidity": {
-        "name": "Klima Innenraum-Luftfeuchtigkeit"
+        "name": "Luftfeuchtigkeit im Innenraum"
       },
       "absolute_humidity": {
-        "name": "Klima absolute Luftfeuchtigkeit"
+        "name": "Absolute Luftfeuchtigkeit im Innenraum"
       },
       "inside_pm25": {
-        "name": "Klima PM2.5 innen"
+        "name": "PM2.5 innen"
       },
       "air_quality_level": {
-        "name": "Klima Luftqualitätsstufe"
+        "name": "Luftqualitätsstufe"
       },
       "charge_status": {
         "name": "Ladestatus",
@@ -336,7 +347,7 @@
         }
       },
       "charge_mode": {
-        "name": "Laden Art",
+        "name": "Ladeart",
         "state": {
           "ac": "AC",
           "dc": "DC"
@@ -346,13 +357,13 @@
         "name": "Ladestrom"
       },
       "ac_charge_current": {
-        "name": "Laden AC-Strom"
+        "name": "AC-Ladestrom"
       },
       "dc_charge_current": {
-        "name": "Laden DC-Strom"
+        "name": "DC-Ladestrom"
       },
       "remaining_charge_time": {
-        "name": "Laden Restzeit"
+        "name": "Restladezeit"
       },
       "charge_limit": {
         "name": "Ladelimit"
@@ -399,7 +410,7 @@
         "name": "Letzte Aktualisierung"
       },
       "remaining_charge_time_formatted": {
-        "name": "Laden Restzeit (H:MM)"
+        "name": "Restladezeit (H:MM)"
       },
       "climate_target_temperature": {
         "name": "Klima-Zieltemperatur"
@@ -414,16 +425,16 @@
         "name": "VIN"
       },
       "window_opening_front_left": {
-        "name": "Fenster vorne links Öffnung"
+        "name": "Fensteröffnung vorne links"
       },
       "window_opening_front_right": {
-        "name": "Fenster vorne rechts Öffnung"
+        "name": "Fensteröffnung vorne rechts"
       },
       "window_opening_rear_left": {
-        "name": "Fenster hinten links Öffnung"
+        "name": "Fensteröffnung hinten links"
       },
       "window_opening_rear_right": {
-        "name": "Fenster hinten rechts Öffnung"
+        "name": "Fensteröffnung hinten rechts"
       },
       "battery_voltage": {
         "name": "Batteriespannung"
@@ -443,10 +454,10 @@
     },
     "binary_sensor": {
       "charger_plugged": {
-        "name": "Laden angeschlossen"
+        "name": "Ladekabel angeschlossen"
       },
       "doors_lock_state": {
-        "name": "Tür Verriegelung"
+        "name": "Türverriegelungsstatus"
       },
       "tire_alarm_front_left": {
         "name": "Reifenalarm vorne links"
@@ -485,22 +496,22 @@
         "name": "Cloud-Verbindung"
       },
       "high_beam": {
-        "name": "Licht Fernlicht"
+        "name": "Fernlicht"
       },
       "low_beam": {
-        "name": "Licht Abblendlicht"
+        "name": "Abblendlicht"
       },
       "position_lamp": {
-        "name": "Licht Standlicht"
+        "name": "Standlicht"
       },
       "left_turn_signal": {
-        "name": "Licht Blinker links"
+        "name": "Blinker links"
       },
       "right_turn_signal": {
-        "name": "Licht Blinker rechts"
+        "name": "Blinker rechts"
       },
       "any_door_open": {
-        "name": "Tür irgendeine offen"
+        "name": "Irgendeine Tür offen"
       },
       "door_front_left": {
         "name": "Tür vorne links"
@@ -521,13 +532,13 @@
         "name": "Motorhaube"
       },
       "dc_gun_connected": {
-        "name": "Laden DC-Stecker angeschlossen"
+        "name": "DC-Stecker angeschlossen"
       },
       "ac_gun_connected": {
-        "name": "Laden AC-Stecker angeschlossen"
+        "name": "AC-Stecker angeschlossen"
       },
       "charging": {
-        "name": "Laden aktiv"
+        "name": "Lädt"
       },
       "charge_schedule_enabled": {
         "name": "Ladezeitplan aktiviert"
@@ -554,10 +565,10 @@
         "name": "Schlüsselbatterie schwach"
       },
       "air_recirculation": {
-        "name": "Klima Umluft"
+        "name": "Umluft"
       },
       "rear_fog_lamp": {
-        "name": "Licht Nebelschluss"
+        "name": "Nebelschlussleuchte"
       },
       "warning_12v_battery": {
         "name": "Warnleuchte 12-V-Batterie"
@@ -639,28 +650,28 @@
         "name": "Ladelimit"
       },
       "seat_heating_level_front_left": {
-        "name": "Sitzheizung Stufe vorne links"
+        "name": "Sitzheizungsstufe vorne links"
       },
       "seat_heating_level_front_right": {
-        "name": "Sitzheizung Stufe vorne rechts"
+        "name": "Sitzheizungsstufe vorne rechts"
       },
       "seat_heating_level_rear_left": {
-        "name": "Sitzheizung Stufe hinten links"
+        "name": "Sitzheizungsstufe hinten links"
       },
       "seat_heating_level_rear_right": {
-        "name": "Sitzheizung Stufe hinten rechts"
+        "name": "Sitzheizungsstufe hinten rechts"
       },
       "seat_ventilation_level_front_left": {
-        "name": "Sitzbelüftung Stufe vorne links"
+        "name": "Sitzbelüftungsstufe vorne links"
       },
       "seat_ventilation_level_front_right": {
-        "name": "Sitzbelüftung Stufe vorne rechts"
+        "name": "Sitzbelüftungsstufe vorne rechts"
       },
       "seat_ventilation_level_rear_left": {
-        "name": "Sitzbelüftung Stufe hinten links"
+        "name": "Sitzbelüftungsstufe hinten links"
       },
       "seat_ventilation_level_rear_right": {
-        "name": "Sitzbelüftung Stufe hinten rechts"
+        "name": "Sitzbelüftungsstufe hinten rechts"
       }
     },
     "switch": {

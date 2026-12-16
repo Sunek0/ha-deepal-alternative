@@ -1,10 +1,10 @@
 """Asynchronous HTTP Client for Changan Deepal API."""
 
+import asyncio
 import logging
 import math
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
 from typing import Any, Optional
 import httpx
 
@@ -24,6 +24,7 @@ from .exceptions import (
     DeepalRateLimitError,
     parse_retry_after,
 )
+from .exchange import error_body, new_exchange_id, rest_event
 from .models import (
     AuthToken,
     Vehicle,
@@ -32,6 +33,7 @@ from .models import (
     DoorsCondition,
     ClimateCondition,
 )
+from .timeouts import HTTP_TIMEOUT_SECONDS
 
 logger = logging.getLogger("deepal_sdk")
 
@@ -66,6 +68,38 @@ def _percentage(value: Any) -> Optional[int]:
     return number if number is not None and 0 <= number <= 100 else None
 
 
+def _optional_float(value: Any) -> Optional[float]:
+    """Return a finite float reading, or ``None`` when missing or unparsable."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _flag(value: Any) -> bool:
+    """Return whether an on/off flag is set; absent or unparsable is not.
+
+    Booleans are taken as they are and numeric strings by their value, so
+    ``"0"`` reads as off instead of as a non-empty string.
+    """
+    if isinstance(value, bool):
+        return value
+    number = _optional_int(value)
+    return number is not None and number != 0
+
+
+def _first_present(data: dict[str, Any], *keys: str) -> Any:
+    """Return the first value that is not ``None``, so a ``0`` reading stays."""
+    for key in keys:
+        value = data.get(key)
+        if value is not None:
+            return value
+    return None
+
+
 def _text(value: Any) -> Optional[str]:
     """Return a string for a scalar field, or ``None`` when it is unusable."""
     if value is None or isinstance(value, (dict, list, tuple)):
@@ -80,16 +114,34 @@ class DeepalClient:
         self,
         access_token: Optional[str] = None,
         base_url: str = DEFAULT_BASE_URL,
-        timeout: float = 30.0,
         httpx_client: Optional[httpx.AsyncClient] = None,
         on_exchange: Optional[Callable[[dict[str, Any]], None]] = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.access_token = access_token
-        self.timeout = timeout
         self.on_exchange = on_exchange
         self._external_client = httpx_client is not None
-        self._client = httpx_client or httpx.AsyncClient(timeout=timeout)
+        self._client: Optional[httpx.AsyncClient] = httpx_client
+        self._client_lock = asyncio.Lock()
+
+    @property
+    def timeout(self) -> float:
+        """Return the fixed HTTP timeout bound (30 seconds)."""
+        return HTTP_TIMEOUT_SECONDS
+
+    async def _http_client(self) -> httpx.AsyncClient:
+        """Return the managed HTTP client, creating it outside the event loop.
+
+        Building ``httpx.AsyncClient`` loads the certificate stores, which is
+        blocking work, so it runs in a worker thread on the first request.
+        """
+        if self._client is None:
+            async with self._client_lock:
+                if self._client is None:
+                    self._client = await asyncio.to_thread(
+                        httpx.AsyncClient, timeout=HTTP_TIMEOUT_SECONDS
+                    )
+        return self._client
 
     def _emit_exchange(self, event: dict[str, Any]) -> None:
         """Deliver one structured exchange event to the optional callback."""
@@ -103,7 +155,9 @@ class DeepalClient:
 
     async def close(self) -> None:
         """Close the underlying HTTP client if managed internally."""
-        if not self._external_client and not self._client.is_closed:
+        if self._external_client or self._client is None:
+            return
+        if not self._client.is_closed:
             await self._client.aclose()
 
     async def __aenter__(self) -> "DeepalClient":
@@ -112,14 +166,19 @@ class DeepalClient:
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self.close()
 
-    def _get_headers(self) -> dict[str, str]:
+    def _get_headers(self, authenticated: bool = True) -> dict[str, str]:
+        """Return the request headers.
+
+        The VCS session header is only sent on authenticated requests: the
+        SMS code request and the token bind never carry it.
+        """
         headers = {
             "Content-Type": "application/json;charset=utf-8",
             "Timestamp": str(int(time.time())),
             "Version": "1.12.0",
             "User-Agent": "MyChangan/1.12.0 (Android; Deepal S05)",
         }
-        if self.access_token:
+        if authenticated and self.access_token:
             # The SDA gateway authenticates with the VCS header and ignores
             # Authorization/token (verified live: without it the gateway
             # answers 40005 "X-VCS-User-Token cannot be empty").
@@ -161,7 +220,7 @@ class DeepalClient:
             raise DeepalAuthError("Access token is required for this operation.")
 
         url = f"{self.base_url}{path}" if path.startswith("/") else path
-        headers = self._get_headers()
+        headers = self._get_headers(authenticated=auth_required)
         is_form = form_data is not None
         payload = form_data if is_form else json_data
         body = {"data": form_data} if is_form else {"json": json_data}
@@ -170,52 +229,51 @@ class DeepalClient:
         method = method.upper()
         started = time.monotonic()
 
+        exchange_id = new_exchange_id()
+
+        def _event(event: str, **fields: Any) -> dict[str, Any]:
+            return rest_event(
+                event,
+                "sda",
+                exchange_id=exchange_id,
+                method=method,
+                path=path,
+                url=url,
+                query=params,
+                request=payload,
+                headers=headers,
+                **fields,
+            )
+
         try:
-            response = await self._client.request(
+            http_client = await self._http_client()
+            response = await http_client.request(
                 method=method,
                 url=url,
                 params=params,
                 headers=headers,
-                timeout=self.timeout,
+                timeout=HTTP_TIMEOUT_SECONDS,
                 **body,
             )
         except httpx.RequestError as exc:
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "error",
-                    "client": "sda",
-                    "method": method,
-                    "path": path,
-                    "url": url,
-                    "query": params,
-                    "request": payload,
-                    "headers": headers,
-                    "error": str(exc),
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "error",
+                    error=str(exc),
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             logger.error("Network error requesting %s: %s", url, exc)
             raise DeepalConnectionError(f"Failed to connect to Deepal API: {exc}") from exc
 
         if response.status_code == 429:
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "response",
-                    "client": "sda",
-                    "method": method,
-                    "path": path,
-                    "url": url,
-                    "query": params,
-                    "request": payload,
-                    "headers": headers,
-                    "status": response.status_code,
-                    "response": response.text[:2000],
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "response",
+                    status=response.status_code,
+                    response=error_body(response),
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             raise DeepalRateLimitError(
                 "Deepal rate limit: HTTP 429.",
@@ -225,21 +283,12 @@ class DeepalClient:
 
         if response.status_code in (401, 403):
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "response",
-                    "client": "sda",
-                    "method": method,
-                    "path": path,
-                    "url": url,
-                    "query": params,
-                    "request": payload,
-                    "headers": headers,
-                    "status": response.status_code,
-                    "response": response.text[:2000],
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "response",
+                    status=response.status_code,
+                    response=error_body(response),
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             raise DeepalAuthError("Authentication token expired or invalid.")
 
@@ -247,22 +296,13 @@ class DeepalClient:
             data = response.json()
         except ValueError as exc:
             self._emit_exchange(
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "kind": "rest",
-                    "event": "response",
-                    "client": "sda",
-                    "method": method,
-                    "path": path,
-                    "url": url,
-                    "query": params,
-                    "request": payload,
-                    "headers": headers,
-                    "status": response.status_code,
-                    "response": response.text[:2000],
-                    "error": "invalid_json",
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                _event(
+                    "response",
+                    status=response.status_code,
+                    response=error_body(response),
+                    error="invalid_json",
+                    duration_ms=round((time.monotonic() - started) * 1000, 1),
+                )
             )
             raise DeepalAPIError(
                 f"Invalid JSON response: {response.text[:200]}",
@@ -270,26 +310,18 @@ class DeepalClient:
             ) from exc
 
         self._emit_exchange(
-            {
-                "ts": datetime.now(UTC).isoformat(),
-                "kind": "rest",
-                "event": "response",
-                "client": "sda",
-                "method": method,
-                "path": path,
-                "url": url,
-                "query": params,
-                "request": payload,
-                "headers": headers,
-                "status": response.status_code,
-                "response": data,
-                "duration_ms": round((time.monotonic() - started) * 1000, 1),
-            }
+            _event(
+                "response",
+                status=response.status_code,
+                response=data,
+                duration_ms=round((time.monotonic() - started) * 1000, 1),
+            )
         )
 
         if not response.is_success or (isinstance(data, dict) and data.get("code") not in (0, 200, "0", "200", None)):
-            code = data.get("code") if isinstance(data, dict) else response.status_code
-            msg = data.get("msg") or data.get("message") or f"HTTP {response.status_code}"
+            body = data if isinstance(data, dict) else {}
+            code = body.get("code", response.status_code)
+            msg = body.get("msg") or body.get("message") or f"HTTP {response.status_code}"
             if self._is_auth_failure(
                 code,
                 str(msg),
@@ -311,7 +343,7 @@ class DeepalClient:
         res = await self._request(
             "POST", LOGIN_SMS_CODE, form_data=payload, auth_required=False
         )
-        return res.get("code") in (0, 200, "0", "200")
+        return isinstance(res, dict) and res.get("code") in (0, 200, "0", "200")
 
     async def login_with_code(self, phone: str, code: str) -> AuthToken:
         """Login using phone number and SMS verification code."""
@@ -319,16 +351,18 @@ class DeepalClient:
         data = await self._request(
             "POST", OAUTH_TOKEN_BIND, form_data=payload, auth_required=False
         )
-        result_data = data.get("data", {})
-        token_str = result_data.get("token") or result_data.get("access_token")
+        result_data = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(result_data, dict):
+            result_data = {}
+        token_str = _text(result_data.get("token") or result_data.get("access_token"))
         if not token_str:
             raise DeepalAuthError("Login response did not contain access token.")
 
         self.access_token = token_str
         return AuthToken(
             access_token=token_str,
-            expires_in=result_data.get("expires_in"),
-            user_id=result_data.get("user_id"),
+            expires_in=_optional_int(result_data.get("expires_in")),
+            user_id=_text(result_data.get("user_id")),
         )
 
     async def get_vehicles(self) -> list[Vehicle]:
@@ -358,9 +392,8 @@ class DeepalClient:
                 Vehicle(
                     car_id=str(car_id),
                     vin=_text(c.get("vin")) or "",
-                    series_name=(
-                        _text(c.get("series_name") or c.get("carModelName"))
-                        or "Deepal S05"
+                    series_name=_text(
+                        c.get("series_name") or c.get("carModelName")
                     ),
                     car_name=_text(c.get("car_name") or c.get("nickName")),
                     license_plate=_text(
@@ -384,38 +417,43 @@ class DeepalClient:
         """
         params = {"carId": car_id}
         res = await self._request("GET", GET_CAR_FULL_CONDITION, params=params)
-        raw_data = res.get("data", {})
+        # An unusable ``data`` value (null, a list, or a non-object body) reads
+        # as an empty condition instead of leaking ``AttributeError``.
+        raw_data = res.get("data") if isinstance(res, dict) else None
+        if not isinstance(raw_data, dict):
+            raw_data = {}
 
-        # Parse telemetry parameters
-        tot_milg = raw_data.get("CdcTotMilg") or raw_data.get("total_odometer")
-        try:
-            tot_milg_val = float(tot_milg) if tot_milg is not None else None
-        except (ValueError, TypeError):
-            tot_milg_val = None
-
-        soc_val = raw_data.get("BatterySoc") or raw_data.get("battery_level")
-        range_val = raw_data.get("RemainingRange") or raw_data.get("battery_range")
+        # Parse telemetry parameters. The keys are chosen by presence, so a
+        # ``0`` reading is kept instead of falling through to the alias.
+        tot_milg_val = _optional_float(
+            _first_present(raw_data, "CdcTotMilg", "total_odometer")
+        )
+        soc_val = _first_present(raw_data, "BatterySoc", "battery_level")
+        range_val = _first_present(raw_data, "RemainingRange", "battery_range")
 
         battery = BatteryCondition(
             soc_percentage=_percentage(soc_val),
             remaining_range_km=_optional_int(range_val),
             charging_status=_text(raw_data.get("ChargingState")),
-            charger_connected=bool(raw_data.get("ChargerPlugged", False)),
+            charger_connected=_flag(raw_data.get("ChargerPlugged")),
         )
 
+        # A missing lock signal keeps the model's "locked" default: the model
+        # has no unknown lock state.
+        locked = raw_data.get("DoorsLocked")
         doors = DoorsCondition(
-            locked=bool(raw_data.get("DoorsLocked", True)),
-            driver_door_open=bool(raw_data.get("DoorFLOpen", False)),
-            passenger_door_open=bool(raw_data.get("DoorFROpen", False)),
-            rear_left_door_open=bool(raw_data.get("DoorRLOpen", False)),
-            rear_right_door_open=bool(raw_data.get("DoorRROpen", False)),
-            trunk_open=bool(raw_data.get("TrunkOpen", False)),
-            hood_open=bool(raw_data.get("HoodOpen", False)),
+            locked=True if locked is None else _flag(locked),
+            driver_door_open=_flag(raw_data.get("DoorFLOpen")),
+            passenger_door_open=_flag(raw_data.get("DoorFROpen")),
+            rear_left_door_open=_flag(raw_data.get("DoorRLOpen")),
+            rear_right_door_open=_flag(raw_data.get("DoorRROpen")),
+            trunk_open=_flag(raw_data.get("TrunkOpen")),
+            hood_open=_flag(raw_data.get("HoodOpen")),
         )
 
         climate = ClimateCondition(
-            power_on=bool(raw_data.get("AcPowerOn", False)),
-            target_temperature_c=raw_data.get("AcTargetTemp"),
+            power_on=_flag(raw_data.get("AcPowerOn")),
+            target_temperature_c=_optional_float(raw_data.get("AcTargetTemp")),
         )
 
         return VehicleCondition(
@@ -437,7 +475,7 @@ class DeepalClient:
             "targetTemp": target_temp_c,
         }
         res = await self._request("POST", REMOTE_CLIMATE_CONTROL, json_data=payload)
-        return res.get("code") in (0, 200, "0", "200")
+        return isinstance(res, dict) and res.get("code") in (0, 200, "0", "200")
 
     async def set_door_lock(self, car_id: str, lock: bool) -> bool:
         """Send remote door lock/unlock command."""
@@ -446,4 +484,4 @@ class DeepalClient:
             "action": "lock" if lock else "unlock",
         }
         res = await self._request("POST", REMOTE_DOOR_LOCK, json_data=payload)
-        return res.get("code") in (0, 200, "0", "200")
+        return isinstance(res, dict) and res.get("code") in (0, 200, "0", "200")

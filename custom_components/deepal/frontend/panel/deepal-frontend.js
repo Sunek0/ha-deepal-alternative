@@ -1,5 +1,5 @@
 // GENERATED FILE - do not edit; run scripts/build_panel.py after changing src/ or texts/.
-const PANEL_VERSION = "1.9.2-b7";
+const PANEL_VERSION = "1.9.2-b8";
 
 // ---- 10_constants.js ----
 // Constants shared by the card modules. The build script prepends the
@@ -18,6 +18,7 @@ const PANEL_LANGUAGE_NAMES = {
   pt: "Português",
 };
 const PANEL_ASSETS_URL = "/deepal/frontend/assets";
+const PANEL_MODEL_BRAND = "Deepal";
 
 // Model profiles detected from the registry model plus the entities: the S05
 // family splits into EV and PHEV, the S07 has its own artwork, and anything
@@ -26,8 +27,13 @@ const PANEL_PROFILE_S05_EV = "s05_ev";
 const PANEL_PROFILE_S05_PHEV = "s05_phev";
 const PANEL_PROFILE_S07 = "s07";
 const PANEL_PROFILE_GENERIC = "generic";
+// The same rules as the integration's S05 and S07 classifiers (SDK
+// `is_s05_model` / `is_s07_model`): series names and series codes anywhere in
+// the text, model codes as a prefix (the E07 `SC6501` matches neither).
 const PANEL_S05_MODEL_TOKENS = ["S05", "C857"];
-const PANEL_S07_MODEL_TOKENS = ["S07"];
+const PANEL_S05_MODEL_PREFIXES = ["SC646"];
+const PANEL_S07_MODEL_TOKENS = ["S07", "C673"];
+const PANEL_S07_MODEL_PREFIXES = ["SC6471"];
 // The integration creates the fuel sensors only for fuel vehicles (PHEV /
 // range extender), so their presence is the EV/PHEV discriminator.
 const PANEL_FUEL_ENTITY_KEYS = ["fuel_level", "fuel_range"];
@@ -291,6 +297,20 @@ const PANEL_KEYS = {
   image: { vehicle_image: "vehicle_image" },
 };
 
+// Binary sensors that report something open: doors, windows, trunk and hood.
+const PANEL_OPENING_KEYS = [
+  "door_front_left",
+  "door_front_right",
+  "door_rear_left",
+  "door_rear_right",
+  "window_front_left",
+  "window_front_right",
+  "window_rear_left",
+  "window_rear_right",
+  "trunk",
+  "hood",
+];
+
 // Health warnings, in the order the card lists them, with their icons. The
 // warnings section only renders while at least one of them is active.
 const PANEL_WARNINGS = [
@@ -319,6 +339,7 @@ const PANEL_TEXTS = {
     "air_quality_level": "Luftqualität",
     "alarm": "Alarm",
     "alerts_only": "Nur aktive Warnungen",
+    "all_closed": "Alles geschlossen",
     "all_warnings": "Alle Warnungen",
     "ambience": "Ambiente",
     "appearance": "Darstellung",
@@ -346,6 +367,7 @@ const PANEL_TEXTS = {
     "charge_session_last": "Letzter Ladevorgang",
     "charge_status": "Ladestatus",
     "charging": "Lädt",
+    "charging_now": "Lädt gerade",
     "climate": "Klima",
     "climate_off": "Ausschalten",
     "climate_on": "Einschalten",
@@ -404,6 +426,7 @@ const PANEL_TEXTS = {
     "image_entity": "Fahrzeugbild",
     "image_scale": "Zoom",
     "image_style": "Fahrzeugbild",
+    "include_model_brand": "Marke neben dem Modell anzeigen",
     "info": "Informationen",
     "inside_pm25": "PM2,5",
     "inside_temperature": "Innentemperatur",
@@ -431,6 +454,7 @@ const PANEL_TEXTS = {
     "on": "Ein",
     "online": "Online",
     "open": "Offen",
+    "open_count": "{n} offen",
     "open_trunk": "Kofferraum öffnen",
     "open_windows": "Fenster öffnen",
     "outside_temperature": "Außentemperatur",
@@ -520,6 +544,7 @@ const PANEL_TEXTS = {
     "air_quality_level": "Air quality",
     "alarm": "Alarm",
     "alerts_only": "Active warnings only",
+    "all_closed": "All closed",
     "all_warnings": "All warnings",
     "ambience": "Ambience",
     "appearance": "Appearance",
@@ -547,6 +572,7 @@ const PANEL_TEXTS = {
     "charge_session_last": "Last session",
     "charge_status": "Charge status",
     "charging": "Charging",
+    "charging_now": "Charging now",
     "climate": "Climate",
     "climate_off": "Turn off",
     "climate_on": "Turn on",
@@ -605,6 +631,7 @@ const PANEL_TEXTS = {
     "image_entity": "Vehicle image",
     "image_scale": "Zoom",
     "image_style": "Vehicle image",
+    "include_model_brand": "Include brand next to model",
     "info": "Information",
     "inside_pm25": "PM2.5",
     "inside_temperature": "Inside temperature",
@@ -632,6 +659,7 @@ const PANEL_TEXTS = {
     "on": "On",
     "online": "Online",
     "open": "Open",
+    "open_count": "{n} open",
     "open_trunk": "Open trunk",
     "open_windows": "Open windows",
     "outside_temperature": "Outside temperature",
@@ -721,6 +749,7 @@ const PANEL_TEXTS = {
     "air_quality_level": "Calidad del aire",
     "alarm": "Alarma",
     "alerts_only": "Solo avisos activos",
+    "all_closed": "Todo cerrado",
     "all_warnings": "Todos los avisos",
     "ambience": "Ambiente",
     "appearance": "Apariencia",
@@ -748,6 +777,7 @@ const PANEL_TEXTS = {
     "charge_session_last": "Última carga",
     "charge_status": "Estado de carga",
     "charging": "Cargando",
+    "charging_now": "Cargando ahora",
     "climate": "Climatización",
     "climate_off": "Apagar",
     "climate_on": "Encender",
@@ -806,6 +836,7 @@ const PANEL_TEXTS = {
     "image_entity": "Imagen del vehículo",
     "image_scale": "Zoom",
     "image_style": "Imagen del coche",
+    "include_model_brand": "Incluir marca junto al modelo",
     "info": "Información",
     "inside_pm25": "PM2.5",
     "inside_temperature": "Temperatura interior",
@@ -832,7 +863,8 @@ const PANEL_TEXTS = {
     "offline": "Sin conexión",
     "on": "Encendido",
     "online": "En línea",
-    "open": "Abrir",
+    "open": "Abierto",
+    "open_count": "Abiertos: {n}",
     "open_trunk": "Abrir maletero",
     "open_windows": "Bajar ventanillas",
     "outside_temperature": "Temperatura exterior",
@@ -922,6 +954,7 @@ const PANEL_TEXTS = {
     "air_quality_level": "Qualité de l'air",
     "alarm": "Alarme",
     "alerts_only": "Alertes actives uniquement",
+    "all_closed": "Tout est fermé",
     "all_warnings": "Toutes les alertes",
     "ambience": "Ambiance",
     "appearance": "Apparence",
@@ -949,6 +982,7 @@ const PANEL_TEXTS = {
     "charge_session_last": "Dernière charge",
     "charge_status": "État de charge",
     "charging": "En charge",
+    "charging_now": "En charge maintenant",
     "climate": "Climatisation",
     "climate_off": "Éteindre",
     "climate_on": "Allumer",
@@ -1007,6 +1041,7 @@ const PANEL_TEXTS = {
     "image_entity": "Image du véhicule",
     "image_scale": "Zoom",
     "image_style": "Image du véhicule",
+    "include_model_brand": "Inclure la marque à côté du modèle",
     "info": "Informations",
     "inside_pm25": "PM2,5",
     "inside_temperature": "Température intérieure",
@@ -1034,6 +1069,7 @@ const PANEL_TEXTS = {
     "on": "Allumé",
     "online": "En ligne",
     "open": "Ouvert",
+    "open_count": "Ouverts : {n}",
     "open_trunk": "Ouvrir le coffre",
     "open_windows": "Ouvrir les vitres",
     "outside_temperature": "Température extérieure",
@@ -1123,6 +1159,7 @@ const PANEL_TEXTS = {
     "air_quality_level": "Qualità dell'aria",
     "alarm": "Allarme",
     "alerts_only": "Solo avvisi attivi",
+    "all_closed": "Tutto chiuso",
     "all_warnings": "Tutti gli avvisi",
     "ambience": "Ambiente",
     "appearance": "Aspetto",
@@ -1150,6 +1187,7 @@ const PANEL_TEXTS = {
     "charge_session_last": "Ultima ricarica",
     "charge_status": "Stato di ricarica",
     "charging": "In carica",
+    "charging_now": "In carica ora",
     "climate": "Clima",
     "climate_off": "Spegni",
     "climate_on": "Accendi",
@@ -1208,6 +1246,7 @@ const PANEL_TEXTS = {
     "image_entity": "Immagine del veicolo",
     "image_scale": "Zoom",
     "image_style": "Immagine del veicolo",
+    "include_model_brand": "Includi la marca accanto al modello",
     "info": "Informazioni",
     "inside_pm25": "PM2,5",
     "inside_temperature": "Temperatura interna",
@@ -1235,6 +1274,7 @@ const PANEL_TEXTS = {
     "on": "Acceso",
     "online": "In linea",
     "open": "Aperto",
+    "open_count": "Aperti: {n}",
     "open_trunk": "Apri bagagliaio",
     "open_windows": "Apri finestrini",
     "outside_temperature": "Temperatura esterna",
@@ -1324,6 +1364,7 @@ const PANEL_TEXTS = {
     "air_quality_level": "Qualidade do ar",
     "alarm": "Alarme",
     "alerts_only": "Apenas avisos ativos",
+    "all_closed": "Tudo fechado",
     "all_warnings": "Todos os avisos",
     "ambience": "Ambiente",
     "appearance": "Aspeto",
@@ -1351,6 +1392,7 @@ const PANEL_TEXTS = {
     "charge_session_last": "Último carregamento",
     "charge_status": "Estado de carga",
     "charging": "A carregar",
+    "charging_now": "A carregar agora",
     "climate": "Climatização",
     "climate_off": "Desligar",
     "climate_on": "Ligar",
@@ -1409,6 +1451,7 @@ const PANEL_TEXTS = {
     "image_entity": "Imagem do veículo",
     "image_scale": "Zoom",
     "image_style": "Imagem do veículo",
+    "include_model_brand": "Incluir a marca junto ao modelo",
     "info": "Informações",
     "inside_pm25": "PM2,5",
     "inside_temperature": "Temperatura interior",
@@ -1436,6 +1479,7 @@ const PANEL_TEXTS = {
     "on": "Ligado",
     "online": "Online",
     "open": "Aberto",
+    "open_count": "Abertos: {n}",
     "open_trunk": "Abrir bagageira",
     "open_windows": "Abrir janelas",
     "outside_temperature": "Temperatura exterior",
@@ -1528,7 +1572,7 @@ const PANEL_TEXTS = {
 //
 // Views only compose these components; they must not add their own styles:
 //   .hero      configurable vehicle image with its overlays
-//   .segmented segmented control used by the climate content
+//   .segmented segmented control used by the vehicle dialog tabs
 //   .section   titled card group
 //   .chip      state pill (neutral, on / warn for active or alert)
 //   .tile      touch target for controls and compact readouts
@@ -1557,6 +1601,31 @@ const PANEL_CSS = `
   --dp-on-text: var(--text-primary-color, white);
   --dp-touch: 44px;
 
+  /* Semantic colours as r, g, b triplets: a component sets --c to one of them
+     and derives its tint, border and glow with rgba(var(--c), alpha). */
+  --dp-c-ok: 52, 211, 153;
+  --dp-c-warn: 251, 191, 36;
+  --dp-c-bad: 248, 113, 113;
+  --dp-c-info: 56, 189, 248;
+  /* Seat and steering heating: a warm orange apart from the alert amber. */
+  --dp-c-heat: 251, 146, 60;
+  /* Neutral veil and hairline derived from the theme text colour: light on
+     dark themes, dark on light themes. */
+  --dp-fg-rgb: var(--rgb-primary-text-color, 255, 255, 255);
+  --dp-soft: rgba(var(--dp-fg-rgb), 0.06);
+  --dp-soft-2: rgba(var(--dp-fg-rgb), 0.1);
+  --dp-hair: rgba(var(--dp-fg-rgb), 0.12);
+  --dp-radius-md: 22px;
+  --dp-radius-lg: 28px;
+  --dp-radius-tile: 18px;
+  /* Icon colour on a filled semantic surface. */
+  --dp-on-tone: #06140e;
+  /* Shared surface of the card, the dialogs and the settings. */
+  --dp-panel-bg: var(--ha-card-background, var(--card-background-color, var(--dp-surface)));
+  --dp-scrim: rgba(0, 0, 0, 0.58);
+  --dp-shadow-panel: 0 18px 60px rgba(0, 0, 0, 0.45);
+
+  color-scheme: dark;
   display: block;
   height: auto;
   background: transparent;
@@ -1564,6 +1633,20 @@ const PANEL_CSS = `
   font-family: var(--ha-font-family-body, Roboto, sans-serif);
 }
 
+/* Light themes need deeper tones for the same meanings; the card sets the
+   attribute from the luminance of the theme card background. */
+:host([data-scheme="light"]) {
+  color-scheme: light;
+  --dp-fg-rgb: var(--rgb-primary-text-color, 33, 33, 33);
+  --dp-on-tone: #fff;
+  --dp-c-ok: 5, 150, 105;
+  --dp-c-warn: 180, 83, 9;
+  --dp-c-bad: 220, 38, 38;
+  --dp-c-info: 2, 132, 199;
+  --dp-c-heat: 194, 65, 12;
+  --dp-scrim: rgba(15, 23, 42, 0.42);
+  --dp-shadow-panel: 0 18px 50px rgba(15, 23, 42, 0.22);
+}
 
 :focus-visible {
   outline: 2px solid var(--dp-accent);
@@ -1576,7 +1659,8 @@ const PANEL_CSS = `
   display: flex;
   gap: var(--dp-space-xs);
   padding: var(--dp-space-xs);
-  background: var(--dp-surface);
+  background: var(--dp-soft);
+  border: 1px solid var(--dp-hair);
   border-radius: var(--dp-radius-pill);
 }
 
@@ -1601,8 +1685,10 @@ const PANEL_CSS = `
 
 .segment[aria-selected="true"],
 .segment[aria-pressed="true"] {
-  background: var(--dp-accent);
-  color: var(--dp-on-text);
+  background: var(--dp-soft-2);
+  box-shadow: inset 0 0 0 1px var(--dp-hair);
+  color: var(--dp-text);
+  font-weight: 600;
 }
 
 .segment ha-icon { --mdc-icon-size: 18px; }
@@ -1616,9 +1702,9 @@ const PANEL_CSS = `
   flex-direction: column;
   gap: var(--dp-space-md);
   padding: var(--dp-space-md) 14px;
-  background: var(--dp-surface);
-  border: 1px solid var(--dp-line);
-  border-radius: var(--dp-radius);
+  background: var(--dp-soft);
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-md);
 }
 
 .section-head {
@@ -1630,9 +1716,9 @@ const PANEL_CSS = `
 .section-head ha-icon { color: var(--dp-text-2); --mdc-icon-size: 18px; }
 
 .section-title {
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.06em;
   color: var(--dp-text-2);
   text-transform: uppercase;
 }
@@ -1646,20 +1732,22 @@ const PANEL_CSS = `
 }
 
 .chip {
+  --c: var(--dp-fg-rgb);
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
+  border: 1px solid rgba(var(--c), 0.18);
   border-radius: var(--dp-radius-pill);
-  background: var(--dp-surface-2);
+  background: rgba(var(--c), 0.08);
   color: var(--dp-text);
   font-size: 13px;
   white-space: nowrap;
 }
 
 .chip ha-icon { --mdc-icon-size: 16px; }
-.chip.on { background: var(--dp-accent); color: var(--dp-on-text); }
-.chip.warn { background: var(--dp-warn); color: var(--dp-on-text); }
+.chip.on { --c: var(--dp-c-ok); border-color: rgba(var(--c), 0.5); color: rgb(var(--c)); }
+.chip.warn { --c: var(--dp-c-bad); border-color: rgba(var(--c), 0.5); color: rgb(var(--c)); }
 
 /* --- Tiles ------------------------------------------------------------- */
 
@@ -1712,18 +1800,6 @@ const PANEL_CSS = `
   gap: var(--dp-space-sm);
 }
 
-.climate-metrics {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--dp-space-sm);
-}
-
-.climate-metrics .metric {
-  flex: none;
-  width: min(100%, 220px);
-}
-
 .metric {
   display: flex;
   flex-direction: column;
@@ -1738,6 +1814,26 @@ const PANEL_CSS = `
 .metric.warn .value { color: var(--dp-warn); }
 
 /* --- Steppers ---------------------------------------------------------- */
+
+/* Seat list fallback: the function tone colours the level and the active tile. */
+.modal-section .control {
+  --c: var(--dp-c-heat);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px var(--dp-space-md);
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-tile);
+  background: var(--dp-soft);
+}
+.modal-section .control.cool { --c: var(--dp-c-info); }
+.modal-section .control .label { font-size: 12px; color: var(--dp-text-2); }
+.modal-section .control.on { border-color: rgba(var(--c), 0.45); background: rgba(var(--c), 0.1); }
+.modal-section .control.on .stepper .value { color: rgb(var(--c)); }
+.modal-section .tile.heat { --c: var(--dp-c-heat); border: 1px solid var(--dp-hair); background: var(--dp-soft); }
+.modal-section .tile.heat.on { border-color: rgba(var(--c), 0.45); background: rgba(var(--c), 0.12); color: var(--dp-text); }
+.modal-section .tile.heat.on ha-icon { color: rgb(var(--c)); }
+.modal-section .tile.heat.on .tile-label { color: var(--dp-text-2); }
 
 .steppers {
   display: grid;
@@ -1754,16 +1850,18 @@ const PANEL_CSS = `
 .stepper button {
   width: 32px;
   height: 32px;
-  border: 1px solid var(--dp-line);
+  border: 1px solid var(--dp-hair);
   border-radius: 50%;
-  background: var(--dp-surface);
+  background: var(--dp-soft);
   color: var(--dp-text);
   font-size: 16px;
   cursor: pointer;
   touch-action: manipulation;
 }
 
-.stepper button:hover { background: var(--dp-surface-2); }
+.stepper button:hover { background: var(--dp-soft-2); }
+/* The seat list is a touch control: full-size steppers inside the dialog. */
+.modal-section .stepper button { width: 40px; height: 40px; }
 .stepper .value {
   min-width: 44px;
   text-align: center;
@@ -1896,7 +1994,13 @@ const PANEL_CSS = `
   50% { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .stage-climate .air { animation: none; }
+  .stage-climate .air,
+  .ring.charging .fill,
+  .hero-actions .icon-button.pending ha-icon { animation: none; }
+  .action-orb,
+  .dial-power,
+  .ring .fill,
+  .hero-actions .icon-button { transition: none; }
 }
 .stage-charging { aspect-ratio: 3 / 2; }
 /* Front-seat crop used by the vehicle dialog. The image is larger than the
@@ -1965,7 +2069,7 @@ const PANEL_CSS = `
   transform: translate(-50%, -50%);
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: 50%;
-  background: rgba(10, 11, 15, 0.68);
+  background: var(--seat-base);
   color: #fff;
   cursor: pointer;
   -webkit-backdrop-filter: blur(8px);
@@ -1973,17 +2077,25 @@ const PANEL_CSS = `
   transition: transform 0.12s ease, background 0.2s ease, border-color 0.2s ease;
 }
 
-.seat-spot.hot { --seat-color: #fb923c; }
-.seat-spot.cool { --seat-color: #38bdf8; }
-.seat-spot.steer { --seat-color: var(--dp-accent); }
-
-.seat-spot ha-icon { --mdc-icon-size: clamp(17px, 4.4cqw, 28px); color: rgba(255, 255, 255, 0.82); }
-.seat-spot.on {
-  border-color: color-mix(in srgb, var(--seat-color) 72%, transparent);
-  background: color-mix(in srgb, var(--seat-color) 22%, rgba(10, 11, 15, 0.78));
-  box-shadow: 0 0 16px color-mix(in srgb, var(--seat-color) 35%, transparent);
+/* The hotspots sit on the dark artwork in both themes, so they take the bright
+   tones of the dark scheme: heating and steering warm, ventilation cool. */
+.seat-spot {
+  --heat: 251, 146, 60;
+  --cool: 56, 189, 248;
+  --c: var(--heat);
+  --seat-fg: rgba(255, 255, 255, 0.82);
+  --seat-base: rgba(10, 11, 15, 0.68);
 }
-.seat-spot.on ha-icon { color: var(--seat-color); }
+.seat-spot.hot, .seat-spot.steer { --c: var(--heat); }
+.seat-spot.cool { --c: var(--cool); }
+
+.seat-spot ha-icon { --mdc-icon-size: clamp(17px, 4.4cqw, 28px); color: var(--seat-fg); }
+.seat-spot.on {
+  border-color: rgba(var(--c), 0.72);
+  background: linear-gradient(rgba(var(--c), 0.24), rgba(var(--c), 0.24)), var(--seat-base);
+  box-shadow: 0 0 16px rgba(var(--c), 0.35);
+}
+.seat-spot.on ha-icon { color: rgb(var(--c)); }
 .seat-spot:active { transform: translate(-50%, -50%) scale(0.94); }
 
 .seat-level { display: flex; gap: 3px; }
@@ -1993,7 +2105,7 @@ const PANEL_CSS = `
   border-radius: 2px;
   background: rgba(255, 255, 255, 0.28);
 }
-.seat-level i.on { background: var(--seat-color); }
+.seat-level i.on { background: rgb(var(--c)); }
 .seat-spot.steer .seat-level { display: none; }
 
 .vehicle-photo {
@@ -2027,13 +2139,17 @@ const PANEL_CSS = `
 /* --- Dashboard card ---------------------------------------------------- */
 
 .card-root {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--dp-space-md);
   overflow: hidden;
-  padding: var(--dp-space-md) var(--dp-space-lg) var(--dp-space-sm);
-  border-radius: var(--dp-radius);
-  background: var(--ha-card-background, var(--card-background-color, var(--dp-surface)));
+  padding: 14px 14px var(--dp-space-sm);
+  border-radius: var(--dp-radius-lg);
+  background:
+    radial-gradient(90% 55% at 0% 0%, rgba(var(--dp-c-ok), 0.09), transparent 62%),
+    radial-gradient(90% 55% at 100% 0%, rgba(var(--dp-c-info), 0.07), transparent 62%),
+    var(--dp-panel-bg);
   color: var(--dp-text);
 }
 
@@ -2056,19 +2172,24 @@ const PANEL_CSS = `
   cursor: pointer;
 }
 
-.card-footer:hover { background: var(--dp-surface-2); color: var(--dp-text); }
+.card-footer:hover { background: var(--dp-soft); color: var(--dp-text); }
 .card-footer ha-icon { --mdc-icon-size: 18px; }
 
 /* --- Hero -------------------------------------------------------------- */
 
 .hero {
+  /* The picture is always dark, so the hero keeps the dark-theme tones. */
+  --h-ok: 52, 211, 153;
+  --h-warn: 251, 191, 36;
+  --h-bad: 248, 113, 113;
   position: relative;
   overflow: hidden;
   isolation: isolate;
-  border-radius: var(--dp-radius);
-  background: #000;
+  border-radius: var(--dp-radius-md);
+  background: radial-gradient(ellipse 85% 75% at 58% 64%, #2c3440 0%, #161a21 58%, #0a0b0e 100%);
+  color: #fff;
   aspect-ratio: var(--hero-aspect, 3 / 2);
-  min-height: 180px;
+  min-height: 200px;
 }
 
 .hero-stage,
@@ -2121,8 +2242,9 @@ const PANEL_CSS = `
   inset: 0;
   pointer-events: none;
   background:
-    linear-gradient(180deg, rgba(0, 0, 0, 0.62), transparent 42%),
-    linear-gradient(0deg, rgba(0, 0, 0, 0.58), transparent 38%);
+    linear-gradient(180deg, rgba(0, 0, 0, 0.7), transparent 46%),
+    linear-gradient(90deg, rgba(0, 0, 0, 0.5), transparent 58%),
+    linear-gradient(0deg, rgba(0, 0, 0, 0.62), transparent 40%);
 }
 
 .hero-top,
@@ -2135,25 +2257,34 @@ const PANEL_CSS = `
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--dp-space-sm);
-  padding: 12px 14px;
+  padding: 14px 16px;
   color: #fff;
 }
 
 .hero-top { top: 0; }
 .hero-bottom { bottom: 0; align-items: flex-end; }
 
-.hero-title {
+.hero-main {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+}
+
+.hero-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
   min-width: 0;
   text-shadow: 0 1px 8px rgba(0, 0, 0, 0.55);
 }
 
 .hero-name {
   overflow: hidden;
-  font-size: 18px;
-  font-weight: 700;
-  line-height: 1.15;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2161,82 +2292,54 @@ const PANEL_CSS = `
 .hero-model,
 .hero-plate {
   font-size: 12px;
-  opacity: 0.82;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  opacity: 0.8;
 }
-
-.hero-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-
-.hero-actions .icon-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  box-sizing: border-box;
-  border: 0;
-  border-radius: 50%;
-  background: rgba(0, 0, 0, 0.38);
-  color: #fff;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-  transition: transform 0.14s ease, background 0.2s ease;
-}
-
-.hero-actions .icon-button ha-icon { --mdc-icon-size: 20px; }
-.hero-actions .icon-button:active { transform: scale(0.92); }
-
-.hero-actions .icon-button[disabled] { opacity: 0.75; cursor: default; }
-.hero-actions .icon-button.pending ha-icon { animation: dp-spin 1s linear infinite; }
-@keyframes dp-spin { to { transform: rotate(360deg); } }
-
-.hero-actions .hero-cloud {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  color: #fff;
-  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.5));
-}
-
-.hero-actions .hero-cloud.ok { color: #6ee7b7; }
-.hero-actions .hero-cloud.bad { color: #fca5a5; }
 
 .hero-range {
-  position: absolute;
-  left: 14px;
-  bottom: 48px;
-  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  margin-top: 10px;
+  padding-left: 12px;
+  border-left: 3px solid rgb(var(--h-ok));
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.55);
+}
+
+.hero-range .figure {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  color: #fff;
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.6);
+  gap: 4px;
 }
 
 .hero-range .big {
-  font-size: 36px;
-  font-weight: 300;
+  font-size: 44px;
+  font-weight: 700;
   letter-spacing: -0.03em;
-  line-height: 1;
+  line-height: 0.95;
 }
 
 .hero-range .unit {
-  font-size: 14px;
+  font-size: 17px;
+  font-weight: 300;
   opacity: 0.82;
+}
+
+.hero-range .caption {
+  margin-top: 5px;
+  font-size: 12px;
+  font-style: italic;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  opacity: 0.9;
 }
 
 .hero-range .split {
   display: flex;
   gap: 10px;
+  margin-top: 4px;
   font-size: 12px;
-  opacity: 0.88;
+  opacity: 0.9;
 }
 
 .hero-range .split span {
@@ -2247,29 +2350,115 @@ const PANEL_CSS = `
 
 .hero-range ha-icon { --mdc-icon-size: 15px; }
 
-.hero-chips {
+/* One translucent capsule holds the cloud, refresh and age controls. */
+.hero-actions {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: var(--dp-radius-pill);
+  background: rgba(10, 11, 15, 0.42);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
 }
 
-.hero-chip {
+.hero-actions:empty { display: none; }
+
+.hero-actions .icon-button {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 9px;
-  border-radius: var(--dp-radius-pill);
-  background: rgba(0, 0, 0, 0.46);
-  color: #fff;
-  font-size: 12px;
-  white-space: nowrap;
-  backdrop-filter: blur(4px);
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.86);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 0.14s ease, background 0.2s ease;
 }
 
-.hero-chip ha-icon { --mdc-icon-size: 15px; }
-.hero-chip.warn { background: rgba(185, 28, 28, 0.82); }
-.hero-chip.on { background: rgba(5, 150, 105, 0.82); }
+.hero-actions .icon-button ha-icon { --mdc-icon-size: 20px; }
+.hero-actions .icon-button:active { transform: scale(0.92); }
+.hero-actions .icon-button[disabled] { opacity: 0.75; cursor: default; }
+.hero-actions .icon-button.pending ha-icon { animation: dp-spin 1s linear infinite; }
+@keyframes dp-spin { to { transform: rotate(360deg); } }
+
+.hero-actions .age {
+  --c: var(--h-ok);
+  position: absolute;
+  top: -2px;
+  right: -4px;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  background: linear-gradient(rgba(var(--c), 0.26), rgba(var(--c), 0.26)), rgba(10, 11, 15, 0.88);
+  box-shadow: 0 0 0 1px rgba(var(--c), 0.5);
+  color: rgb(var(--c));
+  font-size: 10px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  font-weight: 800;
+  line-height: 16px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.hero-actions .age-text {
+  --c: var(--h-ok);
+  padding: 0 8px 0 6px;
+  color: rgb(var(--c));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.hero-actions .age-text.warn { --c: var(--h-warn); }
+.hero-actions .age-text.bad { --c: var(--h-bad); }
+.hero-actions .age.warn { --c: var(--h-warn); }
+.hero-actions .age.bad { --c: var(--h-bad); }
+
+.hero-actions .hero-cloud {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.hero-actions .hero-cloud ha-icon { --mdc-icon-size: 19px; }
+.hero-actions .hero-cloud.ok { color: rgb(var(--h-ok)); }
+.hero-actions .hero-cloud.bad { color: rgb(var(--h-bad)); }
+
+.hero-status {
+  --c: 255, 255, 255;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.6);
+}
+
+.hero-status.ok { --c: var(--h-ok); }
+.hero-status.warn { --c: var(--h-warn); }
+.hero-status.bad { --c: var(--h-bad); }
+.hero-status > ha-icon { --mdc-icon-size: 26px; flex: none; color: rgb(var(--c)); }
+.hero-status .st-text { display: flex; flex-direction: column; min-width: 0; }
+.hero-status .st-main { font-size: 15px; font-weight: 600; line-height: 1.2; }
+.hero-status .st-sub { --sc: var(--c); font-size: 12px; font-weight: 500; line-height: 1.3; color: rgb(var(--sc)); }
+.hero-status .st-sub[data-tone="ok"] { --sc: var(--h-ok); }
+.hero-status .st-sub[data-tone="warn"] { --sc: var(--h-warn); }
 
 .hero-updated {
   font-size: 11px;
@@ -2282,8 +2471,8 @@ const PANEL_CSS = `
 .actions-grid,
 .actions-fit {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(82px, 1fr));
-  gap: var(--dp-space-sm);
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+  gap: var(--dp-space-md) var(--dp-space-xs);
 }
 
 .actions-scroll {
@@ -2294,64 +2483,125 @@ const PANEL_CSS = `
   scrollbar-width: thin;
 }
 
-.actions-scroll .action { flex: 0 0 86px; }
+.actions-scroll .action { flex: 0 0 76px; }
 
 .actions-split .actions-main {
   display: grid;
-  grid-template-columns: repeat(var(--primary, 4), minmax(0, 1fr));
-  gap: var(--dp-space-sm);
+  grid-template-columns: repeat(var(--primary, 4), minmax(var(--dp-touch), 1fr));
+  gap: var(--dp-space-md) var(--dp-space-xs);
 }
 
 .actions-split .actions-more {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(82px, 1fr));
-  gap: var(--dp-space-sm);
-  margin-top: var(--dp-space-sm);
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+  gap: var(--dp-space-md) var(--dp-space-xs);
+  margin-top: var(--dp-space-md);
 }
 
 .action {
+  --c: var(--dp-fg-rgb);
+  --orb: 52px;
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 4px;
-  min-height: 76px;
-  padding: 8px 6px;
+  gap: 5px;
+  min-width: var(--dp-touch);
+  min-height: var(--dp-touch);
+  padding: 0;
   border: 0;
-  border-radius: var(--dp-radius-sm);
-  background: var(--dp-surface-2);
+  background: none;
   color: var(--dp-text);
   font-family: inherit;
   cursor: pointer;
   touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.action:hover { filter: brightness(1.07); }
-.action ha-icon { --mdc-icon-size: 24px; }
-.action .action-icon { width: 24px; height: 24px; flex: none; color: currentColor; }
-.action.on { background: var(--dp-accent); color: var(--dp-on-text); }
-.action.warn { background: var(--dp-warn); color: var(--dp-on-text); }
+.action.size-s { --orb: 44px; }
+.action.size-l { --orb: 62px; }
+.action.static { cursor: default; }
+
+.action-orb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: var(--orb);
+  height: var(--orb);
+  box-sizing: border-box;
+  border: 1px solid var(--dp-hair);
+  border-radius: 50%;
+  background: var(--dp-soft);
+  color: var(--dp-text);
+  transition: transform 0.14s ease, background 0.25s ease, box-shadow 0.25s ease, color 0.25s ease;
+}
+
+.action:not(.static):active .action-orb { transform: scale(0.94); }
+.action:not(.static):hover .action-orb { background: var(--dp-soft-2); }
+
+.action.ok { --c: var(--dp-c-ok); }
+.action.warn { --c: var(--dp-c-warn); }
+.action.on { --c: var(--dp-c-info); }
+
+.action.ok .action-orb,
+.action.warn .action-orb,
+.action.on .action-orb {
+  border-color: transparent;
+  background: rgb(var(--c));
+  color: var(--dp-on-tone);
+  box-shadow: 0 6px 18px rgba(var(--c), 0.35);
+}
+
+.action .dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 0 2px rgb(var(--c));
+}
+
+.action ha-icon { --mdc-icon-size: calc(var(--orb) * 0.46); }
+.action .action-icon { width: calc(var(--orb) * 0.46); height: calc(var(--orb) * 0.46); flex: none; color: currentColor; }
 .action:disabled { opacity: 0.45; cursor: default; }
-.action .action-label { font-size: 11px; font-weight: 600; text-align: center; }
-.action .action-value { font-size: 10px; color: var(--dp-text-2); text-align: center; }
-.action.on .action-value, .action.warn .action-value { color: var(--dp-on-text); }
-.action.size-s { min-height: 60px; }
-.action.size-s ha-icon { --mdc-icon-size: 20px; }
-.action.size-s .action-icon { width: 20px; height: 20px; }
-.action.size-l { min-height: 92px; }
-.action.size-l ha-icon { --mdc-icon-size: 30px; }
-.action.size-l .action-icon { width: 30px; height: 30px; }
+
+.action .action-value,
+.action .action-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.action .action-label {
+  display: -webkit-box;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.action .action-value { font-size: 12px; font-weight: 600; color: var(--dp-text); }
+.action.ok .action-value,
+.action.warn .action-value,
+.action.on .action-value { color: rgb(var(--c)); }
+.action .action-value + .action-label { font-size: 10px; font-weight: 500; color: var(--dp-text-2); }
 
 .actions-more-toggle {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  margin: var(--dp-space-sm) auto 0;
-  padding: 4px 12px;
-  border: 1px solid var(--dp-line);
+  margin: var(--dp-space-md) auto 0;
+  padding: 4px 14px;
+  min-height: var(--dp-touch);
+  border: 1px solid var(--dp-hair);
   border-radius: var(--dp-radius-pill);
-  background: var(--dp-surface);
+  background: var(--dp-soft);
   color: var(--dp-text-2);
   font-size: 12px;
   cursor: pointer;
@@ -2361,29 +2611,156 @@ const PANEL_CSS = `
 
 .info-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   gap: var(--dp-space-sm);
 }
 
 .info-tile {
+  /* Decorative accent of the tile icon, not a state: warn and bad override it. */
+  --c: var(--dp-c-ok);
   display: flex;
   align-items: center;
-  gap: var(--dp-space-sm);
+  gap: 10px;
   min-height: 58px;
-  padding: 8px 10px;
-  border: 0;
-  border-radius: var(--dp-radius-sm);
-  background: var(--dp-surface-2);
+  padding: 10px 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-tile);
+  background: var(--dp-soft);
   color: var(--dp-text);
   font-family: inherit;
   text-align: left;
   cursor: pointer;
 }
 
-.info-tile.static { cursor: default; }
-.info-tile ha-icon { --mdc-icon-size: 20px; color: var(--dp-text-2); }
-.info-tile .info-value { font-size: 15px; font-weight: 600; }
-.info-tile .info-label { font-size: 11px; color: var(--dp-text-2); }
+.info-tile:hover { background: var(--dp-soft-2); }
+.info-tile:active { transform: scale(0.98); }
+.info-tile.warn { --c: var(--dp-c-warn); }
+.info-tile.bad { --c: var(--dp-c-bad); }
+.info-tile ha-icon { --mdc-icon-size: 22px; flex: none; color: rgb(var(--c)); }
+.info-tile .info-value { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+.info-tile .info-label { font-size: 12px; color: var(--dp-text-2); }
+
+.ring {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  color: rgb(var(--c));
+  transform: rotate(-90deg);
+}
+
+.ring .track { stroke: var(--dp-hair); }
+.ring .fill { stroke: currentColor; transition: stroke-dasharray 0.5s ease; }
+.ring.charging .fill { animation: dp-ring 2.4s ease-in-out infinite; }
+@keyframes dp-ring { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+
+/* --- Energy gauge ------------------------------------------------------ */
+
+.energy {
+  --c: var(--dp-c-ok);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: var(--dp-space-md);
+}
+
+.energy.warn { --c: var(--dp-c-warn); }
+.energy.bad { --c: var(--dp-c-bad); }
+
+.energy-figures {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.energy-now { font-size: 13px; font-weight: 600; color: rgb(var(--dp-c-ok)); }
+
+.energy-figure {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.energy-figure small { font-size: 12px; font-weight: 500; color: var(--dp-text-2); }
+
+.gauge {
+  position: relative;
+  width: 116px;
+  height: 116px;
+}
+
+.gauge .ring { width: 100%; height: 100%; }
+.gauge .centre {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge .centre small { font-size: 14px; font-weight: 600; }
+
+/* --- Climate dial ------------------------------------------------------ */
+
+.dial {
+  --c: var(--dp-fg-rgb);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: var(--dp-space-md);
+  padding: 14px;
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-md);
+  background: var(--dp-soft);
+}
+
+.dial.on { --c: var(--dp-c-info); }
+
+.dial-read { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dial-label { font-size: 12px; color: var(--dp-text-2); }
+.dial-value { font-size: 34px; font-weight: 300; letter-spacing: -0.03em; line-height: 1.05; font-variant-numeric: tabular-nums; }
+.dial-target { font-size: 13px; color: var(--dp-text-2); }
+.dial.on .dial-target { color: rgb(var(--c)); font-weight: 600; }
+
+.dial-power {
+  display: grid;
+  place-items: center;
+  width: 76px;
+  height: 76px;
+  padding: 0;
+  border: 1px solid var(--dp-hair);
+  border-radius: 50%;
+  background: var(--dp-soft-2);
+  color: var(--dp-text-2);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 0.14s ease, background 0.25s ease, box-shadow 0.25s ease, color 0.25s ease;
+}
+
+.dial-power ha-icon { --mdc-icon-size: 34px; }
+.dial-power:active { transform: scale(0.94); }
+.dial.on .dial-power {
+  border-color: transparent;
+  background: rgb(var(--c));
+  color: var(--dp-on-tone);
+  box-shadow: 0 8px 22px rgba(var(--c), 0.4);
+}
+
+.section .temp-wheel-current { background: rgb(var(--dp-c-info)); color: var(--dp-on-tone); }
+.section .metric {
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-tile);
+  background: var(--dp-soft);
+}
+
+}
 
 /* --- Settings ---------------------------------------------------------- */
 
@@ -2397,7 +2774,7 @@ deepal-card-settings { display: block; width: 100%; }
   align-items: center;
   justify-content: center;
   padding: var(--dp-space-md);
-  background: rgba(0, 0, 0, 0.58);
+  background: var(--dp-scrim);
 }
 
 /* The host stretches over the sheet, so it must stay transparent to taps:
@@ -2414,11 +2791,11 @@ deepal-card-settings { display: block; width: 100%; }
   max-height: 88vh;
   overflow: hidden;
   box-sizing: border-box;
-  border: 1px solid var(--dp-line);
-  border-radius: var(--dp-radius);
-  background: var(--dp-surface);
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-lg);
+  background: var(--dp-panel-bg);
   color: var(--dp-text);
-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--dp-shadow-panel);
   pointer-events: auto;
 }
 
@@ -2426,21 +2803,29 @@ deepal-card-settings { display: block; width: 100%; }
   position: static;
   width: 100%;
   max-height: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
   box-shadow: none;
 }
+
+/* Embedded in the card editor the panel has no title or dialog chrome. */
+.settings-panel.embedded .settings-head { display: none; }
+.settings-panel.embedded .settings-tabs { padding-inline: 0; }
+.settings-panel.embedded .settings-body { padding-inline: 0; padding-bottom: var(--dp-space-md); overflow: visible; }
 
 .settings-head {
   display: flex;
   align-items: center;
   gap: var(--dp-space-sm);
-  padding: var(--dp-space-md) var(--dp-space-lg);
-  border-bottom: 1px solid var(--dp-line);
+  padding: var(--dp-space-md) var(--dp-space-lg) 0;
 }
 
 .settings-head h3 {
   flex: 1;
   margin: 0;
-  font-size: 17px;
+  font-size: 18px;
+  font-weight: 600;
 }
 
 .settings-close {
@@ -2451,7 +2836,7 @@ deepal-card-settings { display: block; width: 100%; }
   height: 36px;
   border: 0;
   border-radius: 50%;
-  background: var(--dp-surface-2);
+  background: var(--dp-soft-2);
   color: var(--dp-text);
   cursor: pointer;
 }
@@ -2461,87 +2846,126 @@ deepal-card-settings { display: block; width: 100%; }
 
 .settings-tabs {
   display: flex;
-  gap: 4px;
-  padding: 8px var(--dp-space-md);
-  overflow-x: auto;
-  border-bottom: 1px solid var(--dp-line);
-  scrollbar-width: thin;
+  flex-wrap: wrap;
+  gap: var(--dp-space-xs);
+  padding: var(--dp-space-md) var(--dp-space-md) var(--dp-space-sm);
 }
 
 .settings-tab {
   flex: none;
-  padding: 7px 11px;
+  min-height: var(--dp-touch);
+  padding: 7px 14px;
   border: 0;
   border-radius: var(--dp-radius-pill);
   background: transparent;
   color: var(--dp-text-2);
-  font-size: 12px;
+  font-family: inherit;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
 
-.settings-tab.on { background: var(--dp-accent); color: var(--dp-on-text); }
+.settings-tab:hover { color: var(--dp-text); }
+.settings-tab.on {
+  background: var(--dp-soft-2);
+  box-shadow: inset 0 0 0 1px var(--dp-hair);
+  color: var(--dp-text);
+}
 
 .settings-body {
   display: flex;
   flex-direction: column;
   gap: var(--dp-space-md);
-  padding: var(--dp-space-md) var(--dp-space-lg) var(--dp-space-xl);
+  padding: var(--dp-space-sm) var(--dp-space-lg) var(--dp-space-xl);
   overflow-y: auto;
 }
 
 .settings-group {
   display: flex;
   flex-direction: column;
-  gap: var(--dp-space-sm);
+  gap: var(--dp-space-xs);
   padding: var(--dp-space-md);
-  border: 1px solid var(--dp-line);
-  border-radius: var(--dp-radius-sm);
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-md);
+  background: var(--dp-soft);
 }
 
 .settings-group h4 {
-  margin: 0;
-  font-size: 13px;
+  margin: 0 0 var(--dp-space-xs);
+  font-size: 12px;
   color: var(--dp-text-2);
   text-transform: uppercase;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.06em;
 }
 
 .setting-row {
   display: flex;
   align-items: center;
   gap: var(--dp-space-sm);
-  min-height: 38px;
-  font-size: 13px;
+  min-height: var(--dp-touch);
+  font-size: 14px;
 }
 
 .setting-row > span { flex: 1; min-width: 0; }
+.setting-row.sub { padding-left: var(--dp-space-lg); }
 .setting-row small { display: block; color: var(--dp-text-2); font-size: 11px; }
+
+/* One field style for the settings and the editor. */
 .setting-row select,
 .setting-row input[type="text"],
-.setting-row input[type="number"] {
-  min-width: 120px;
-  max-width: 190px;
-  padding: 7px 8px;
-  border: 1px solid var(--dp-line);
+.setting-row input[type="number"],
+.card-editor select {
+  min-height: 40px;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border: 1px solid var(--dp-hair);
   border-radius: var(--dp-radius-sm);
-  background: var(--dp-surface-2);
+  background: var(--dp-soft-2);
   color: var(--dp-text);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 14px;
 }
-.setting-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--dp-accent); }
-.setting-row .move { display: inline-flex; gap: 4px; }
+.setting-row select,
+.setting-row input[type="text"],
+.setting-row input[type="number"] { min-width: 120px; max-width: 190px; }
+
+/* Booleans are drawn as switches; the input keeps its checkbox semantics. */
+.setting-row input[type="checkbox"] {
+  flex: none;
+  appearance: none;
+  -webkit-appearance: none;
+  width: 44px;
+  height: 26px;
+  margin: 0;
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-pill);
+  background-color: rgba(var(--dp-fg-rgb), 0.22);
+  background-image: radial-gradient(circle at 50% 50%, #fff 0 9px, transparent 9.5px);
+  background-size: 24px 24px;
+  background-repeat: no-repeat;
+  background-position: 0 50%;
+  cursor: pointer;
+  transition: background-color 0.2s ease, background-position 0.2s ease;
+}
+.setting-row input[type="checkbox"]:checked {
+  border-color: rgba(var(--dp-c-ok), 0.6);
+  background-color: rgb(var(--dp-c-ok));
+  background-position: 100% 50%;
+}
+
+.setting-row .move { display: inline-flex; align-items: center; gap: var(--dp-space-sm); }
 .setting-row .move button {
-  width: 30px;
-  height: 30px;
-  border: 1px solid var(--dp-line);
-  border-radius: 8px;
-  background: var(--dp-surface-2);
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--dp-hair);
+  border-radius: 50%;
+  background: var(--dp-soft);
   color: var(--dp-text);
   cursor: pointer;
 }
+.setting-row .move button:hover:not(:disabled) { background: var(--dp-soft-2); }
+.setting-row .move button:disabled { opacity: 0.35; cursor: default; }
 .setting-row.off > span { opacity: 0.55; }
 .settings-hint { margin: 0; color: var(--dp-text-2); font-size: 12px; }
 
@@ -2555,17 +2979,17 @@ deepal-card-settings { display: block; width: 100%; }
   align-items: center;
   justify-content: center;
   padding: var(--dp-space-md);
-  background: rgba(0, 0, 0, 0.58);
+  background: var(--dp-scrim);
 }
 
 .confirm-box {
   width: min(420px, 100%);
   padding: var(--dp-space-lg);
-  border: 1px solid var(--dp-line);
-  border-radius: var(--dp-radius);
-  background: var(--dp-surface);
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-lg);
+  background: var(--dp-panel-bg);
   color: var(--dp-text);
-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--dp-shadow-panel);
 }
 
 .confirm-box h3 { margin: 0 0 6px; font-size: 17px; }
@@ -2573,28 +2997,42 @@ deepal-card-settings { display: block; width: 100%; }
 .confirm-actions { display: flex; gap: var(--dp-space-sm); }
 .confirm-actions button {
   flex: 1;
-  min-height: 42px;
-  border: 1px solid var(--dp-line);
-  border-radius: var(--dp-radius-sm);
-  background: var(--dp-surface-2);
+  min-height: var(--dp-touch);
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-pill);
+  background: var(--dp-soft-2);
   color: var(--dp-text);
   font-family: inherit;
   font-weight: 600;
   cursor: pointer;
 }
-.confirm-actions .go { border-color: var(--dp-warn); background: var(--dp-warn); color: var(--dp-on-text); }
+.confirm-actions button:hover { filter: brightness(1.08); }
+/* The confirming button is the alert tone: the action cannot be undone by the card. */
+.confirm-actions .go {
+  --c: var(--dp-c-bad);
+  border-color: rgba(var(--c), 0.6);
+  background: rgba(var(--c), 0.9);
+  color: var(--dp-on-tone);
+}
+.confirm-actions .go:hover { filter: brightness(1.06); }
 
 .card-toast {
-  padding: 8px 12px;
-  border-radius: var(--dp-radius-sm);
-  background: var(--dp-surface-2);
+  --c: var(--dp-fg-rgb);
+  padding: 10px 14px;
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-tile);
+  background: var(--dp-soft);
   color: var(--dp-text);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .card-toast.pos-top { order: -1; }
-.card-toast.ok { background: rgba(5, 150, 105, 0.18); }
-.card-toast.warn { background: rgba(185, 28, 28, 0.18); }
+.card-toast.ok { --c: var(--dp-c-ok); }
+.card-toast.warn { --c: var(--dp-c-bad); }
+.card-toast.ok, .card-toast.warn {
+  border-color: rgba(var(--c), 0.4);
+  background: rgba(var(--c), 0.14);
+}
 
 .hero-empty {
   display: grid;
@@ -2617,7 +3055,7 @@ deepal-card-settings { display: block; width: 100%; }
   align-items: center;
   justify-content: center;
   padding: var(--dp-space-md);
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--dp-scrim);
 }
 
 .modal-panel {
@@ -2626,34 +3064,40 @@ deepal-card-settings { display: block; width: 100%; }
   width: min(820px, 100%);
   max-height: 88vh;
   overflow: hidden;
-  border: 1px solid var(--dp-line);
-  border-radius: var(--dp-radius);
-  background: var(--ha-card-background, var(--card-background-color, var(--dp-surface)));
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-lg);
+  background: var(--dp-panel-bg);
   color: var(--dp-text);
-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--dp-shadow-panel);
 }
 
 .modal-head {
   display: flex;
   align-items: center;
   gap: var(--dp-space-sm);
-  padding: var(--dp-space-md) var(--dp-space-lg);
-  border-bottom: 1px solid var(--dp-line);
+  padding: var(--dp-space-md) var(--dp-space-lg) 0;
 }
 
 .modal-head h3 {
   flex: 1;
   margin: 0;
-  font-size: 17px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+/* The dialog close control is touch-sized like the settings one. */
+.modal-head .settings-close {
+  width: var(--dp-touch);
+  height: var(--dp-touch);
+  background: var(--dp-soft-2);
 }
 
 .modal-tabs {
   flex: none;
   margin: var(--dp-space-md) var(--dp-space-lg) 0;
-  background: var(--dp-surface-2);
 }
 
-.modal-tabs .segment { min-width: 0; }
+.modal-tabs .segment { min-width: 0; min-height: var(--dp-touch); }
 .modal-tabs .segment span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2675,8 +3119,9 @@ deepal-card-settings { display: block; width: 100%; }
   flex-direction: column;
   gap: var(--dp-space-md);
   padding: var(--dp-space-md);
-  border: 1px solid var(--dp-line);
-  border-radius: var(--dp-radius-sm);
+  border: 1px solid var(--dp-hair);
+  border-radius: var(--dp-radius-md);
+  background: var(--dp-soft);
 }
 
 .modal-section h4 {
@@ -2704,6 +3149,10 @@ deepal-card-settings { display: block; width: 100%; }
 }
 
 .tire-annotation {
+  /* The readings sit over the artwork with a dark halo, so they use the
+     bright tones of the dark scheme in both themes. No box, no background. */
+  --tone-ok: 52, 211, 153;
+  --tone-bad: 248, 113, 113;
   position: absolute;
   transform: translate(-50%, -50%);
   text-align: center;
@@ -2728,6 +3177,7 @@ deepal-card-settings { display: block; width: 100%; }
   font-size: clamp(13px, 2.2vw, 18px);
   font-weight: 700;
   white-space: nowrap;
+  color: rgb(var(--tone-ok));
 }
 
 .tire-annotation .tire-value small {
@@ -2738,7 +3188,7 @@ deepal-card-settings { display: block; width: 100%; }
 
 .tire-annotation.warn .tire-label,
 .tire-annotation.warn .tire-value {
-  color: var(--dp-warn);
+  color: rgb(var(--tone-bad));
 }
 
 .tire-text-grid {
@@ -2764,6 +3214,7 @@ deepal-card-settings { display: block; width: 100%; }
   font-size: 18px;
   font-weight: 700;
   white-space: nowrap;
+  color: rgb(var(--dp-c-ok));
 }
 
 .tire-text .tire-value small {
@@ -2774,7 +3225,7 @@ deepal-card-settings { display: block; width: 100%; }
 
 .tire-text.warn .tire-label,
 .tire-text.warn .tire-value {
-  color: var(--dp-warn);
+  color: rgb(var(--dp-c-bad));
 }
 
 /* --- Editor ------------------------------------------------------------ */
@@ -2784,24 +3235,18 @@ deepal-card-settings { display: block; width: 100%; }
   flex-direction: column;
   gap: var(--dp-space-md);
   padding: var(--dp-space-sm);
+  color: var(--dp-text);
 }
 
 .card-editor .editor-field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   font-size: 13px;
+  color: var(--dp-text-2);
 }
 
-.card-editor select {
-  min-height: 40px;
-  padding: 8px 10px;
-  border: 1px solid var(--dp-line);
-  border-radius: var(--dp-radius-sm);
-  background: var(--dp-surface);
-  color: var(--dp-text);
-  font-family: inherit;
-}
+.card-editor select { color: var(--dp-text); }
 
 /* --- Narrow layouts ---------------------------------------------------- */
 
@@ -2812,7 +3257,7 @@ deepal-card-settings { display: block; width: 100%; }
   .card-root { padding: var(--dp-space-md); }
   .card-root[data-pad="none"] { padding: 0 0 var(--dp-space-sm); }
   .hero { aspect-ratio: var(--hero-aspect, 4 / 3); }
-  .hero-range .big { font-size: 30px; }
+  .hero-range .big { font-size: 38px; }
   deepal-card-settings { display: block; width: 100%; }
 
   .modal-sheet { align-items: flex-end; padding: 0; }
@@ -2892,6 +3337,8 @@ const PANEL_ICONS = {
   battery_level: "mdi:battery",
   lock_state: "mdi:lock-check",
   power: "mdi:power",
+  open_alert: "mdi:alert-circle-outline",
+  all_closed: "mdi:shield-check-outline",
 };
 
 // Custom line icons that the bundled MDI set does not provide.
@@ -2977,6 +3424,16 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+/** Model label shown by the card, optionally without the brand prefix. */
+function modelDisplayName(model, includeBrand = true) {
+  const text = String(model || "").trim();
+  if (!text || includeBrand) return text;
+  const prefix = `${PANEL_MODEL_BRAND} `;
+  return text.toUpperCase().startsWith(prefix.toUpperCase())
+    ? text.slice(prefix.length).trim()
+    : text;
+}
+
 /** Upper-case alphanumerics of the vehicle model, for containment checks. */
 function normalizeModelText(value) {
   return String(value || "")
@@ -3000,12 +3457,15 @@ function hasFuelEntities(vehicle) {
  */
 function detectProfile(vehicle) {
   const model = normalizeModelText(vehicle && vehicle.model);
-  if (PANEL_S05_MODEL_TOKENS.some((token) => model.includes(token))) {
+  const matches = (tokens, prefixes) =>
+    tokens.some((token) => model.includes(token)) ||
+    prefixes.some((prefix) => model.startsWith(prefix));
+  if (matches(PANEL_S05_MODEL_TOKENS, PANEL_S05_MODEL_PREFIXES)) {
     return hasFuelEntities(vehicle)
       ? PANEL_PROFILE_S05_PHEV
       : PANEL_PROFILE_S05_EV;
   }
-  if (PANEL_S07_MODEL_TOKENS.some((token) => model.includes(token))) {
+  if (matches(PANEL_S07_MODEL_TOKENS, PANEL_S07_MODEL_PREFIXES)) {
     return PANEL_PROFILE_S07;
   }
   return PANEL_PROFILE_GENERIC;
@@ -3046,7 +3506,7 @@ function buildVehicles(entities, devices) {
   for (const entry of Object.values(entities)) {
     if (entry.platform !== "deepal") continue;
     if (!entry.device_id || !entry.translation_key) continue;
-    if (entry.disabled_by || entry.hidden_by) continue;
+    if (entry.disabled_by || entry.hidden_by || entry.hidden) continue;
     const domain = String(entry.entity_id).split(".")[0];
     if (!PANEL_DOMAINS.includes(domain)) continue;
     let vehicle = vehicles.get(entry.device_id);
@@ -3216,9 +3676,106 @@ function formatTime(hass, entityId) {
   return /^\d{1,2}:\d{2}/.test(raw) ? raw.slice(0, 5).padStart(5, "0") : raw;
 }
 
+
+/** Whole-number state split into number and unit, "—" when not numeric, null when missing. */
+function integerParts(hass, entityId) {
+  const state = stateFor(hass, entityId);
+  if (!state) return null;
+  const value = Number.parseFloat(state.state);
+  if (!Number.isFinite(value)) return { value: "—", unit: "", raw: null };
+  return {
+    value: new Intl.NumberFormat(panelLanguage(hass), { maximumFractionDigits: 0 }).format(Math.round(value)),
+    unit: state.attributes.unit_of_measurement || "",
+    raw: value,
+  };
+}
+
+/** Level (0-100) of a percentage state, or null when it is not a usable number. */
+function percentLevel(hass, entityId) {
+  const state = stateFor(hass, entityId);
+  if (!state) return null;
+  const value = Number.parseFloat(state.state);
+  return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null;
+}
+
+/** Tone of a battery level: critical at 10 % or less, low at 20 % or less. */
+function batteryTone(level) {
+  if (level === null) return "";
+  if (level <= 10) return "bad";
+  if (level <= 20) return "warn";
+  return "";
+}
+
+/** Ring gauge; the circle has a circumference of 100 so the dash is the percentage. */
+function ringSvg(level, extraClass = "") {
+  const fill =
+    level === null || level <= 0
+      ? ""
+      : `<circle class="fill" cx="18" cy="18" r="15.9155" fill="none" stroke-width="3.4" stroke-linecap="round" stroke-dasharray="${level.toFixed(1)} 100"/>`;
+  return `<svg class="ring ${extraClass}" viewBox="0 0 36 36" aria-hidden="true"><circle class="track" cx="18" cy="18" r="15.9155" fill="none" stroke-width="3.4"/>${fill}</svg>`;
+}
+
+/** Short age of a timestamp (5m, 3h, 2d) and its tone, or null. */
+function compactAge(value, now = Date.now()) {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return null;
+  const minutes = Math.max(0, Math.round((now - time) / 60000));
+  const text =
+    minutes < 1 ? "<1m" : minutes < 60 ? `${minutes}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
+  return { text, tone: minutes <= 60 ? "" : minutes <= 1440 ? "warn" : "bad" };
+}
+
+/** Whether a CSS colour is light (true), dark (false) or unknown (null). */
+function colorIsLight(value) {
+  const text = String(value || "").trim();
+  let rgb = null;
+  let match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(text);
+  if (match) {
+    const hex = match[1].length === 3 ? match[1].split("").map((c) => c + c).join("") : match[1];
+    rgb = [0, 2, 4].map((i) => Number.parseInt(hex.slice(i, i + 2), 16));
+  } else {
+    match = /^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/i.exec(text);
+    if (match) rgb = [Number(match[1]), Number(match[2]), Number(match[3])];
+  }
+  if (!rgb) return null;
+  const [r, g, b] = rgb.map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.4;
+}
+
+/**
+ * Mark an element as light or dark from the theme card background so its own
+ * tokens follow the theme. Elements in their own shadow root (the settings and
+ * the card editor) cannot inherit the card attribute, so each one calls this.
+ */
+function applySchemeTo(element, hass) {
+  let light = null;
+  if (typeof getComputedStyle === "function") {
+    light = colorIsLight(getComputedStyle(element).getPropertyValue("--card-background-color"));
+  }
+  if (light === null && hass && hass.themes && hass.themes.darkMode === false) light = true;
+  element.setAttribute("data-scheme", light ? "light" : "dark");
+}
+
+
+/** Target temperature of a climate state as a number, or null when it reports none. */
+function climateTarget(state) {
+  const raw = state && state.attributes ? state.attributes.temperature : null;
+  if (raw === null || raw === undefined) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Temperature unit of the Home Assistant instance. */
+function temperatureUnit(hass) {
+  return (hass && hass.config && hass.config.unit_system && hass.config.unit_system.temperature) || "°C";
+}
+
 // ---- 45_vehicle.js ----
 // Shared vehicle rendering used by the dashboard card:
-// the layered status picture, the state chips and the pointer-freeze helper
+// the layered status picture and the pointer-freeze helper
 // that keeps clicks reliable while states update.
 
 /**
@@ -3236,7 +3793,9 @@ function installPointerFreeze(element) {
   element._releasePointer = () => {
     if (!element._pointerDown) return;
     element._pointerDown = false;
-    if (element._renderPending) {
+    if (element._flushPendingRender) {
+      element._flushPendingRender();
+    } else if (element._renderPending) {
       element._renderPending = false;
       element._render();
     }
@@ -3256,7 +3815,8 @@ function installPointerFreeze(element) {
     element._pointerDown = false;
     element._renderPending = false;
   };
-  element._attachPointerFreeze();
+  // The window handlers are attached by connectedCallback only, so an element
+  // that is created but never connected leaves nothing behind.
 }
 
 /** Language of a standalone element (no hass yet), for the card picker. */
@@ -3409,7 +3969,7 @@ function vehicleHeroHtml(vehicle) {
   return "";
 }
 
-/** Locked state used by the hero chip and the lock control. */
+/** Locked state used by the hero status line and the lock control. */
 function lockStateFor(hass, vehicle) {
   const lockId = entityFor(vehicle, "lock", "doors");
   const lockState = lockId ? stateFor(hass, lockId) : null;
@@ -3424,6 +3984,12 @@ function lockStateFor(hass, vehicle) {
 // Shared card base: vehicle discovery, service dispatch, state guards and
 // render-key handling. The single dashboard card (70_card.js) provides the
 // hero, the configurable sections and the settings panel.
+
+/** Whether an element is a text, time or selection field. */
+function isEditableField(element) {
+  const tag = element && element.tagName ? String(element.tagName).toUpperCase() : "";
+  return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
+}
 
 class DeepalCardBase extends HTMLElement {
   constructor() {
@@ -3442,6 +4008,11 @@ class DeepalCardBase extends HTMLElement {
     installPointerFreeze(this);
     this.shadowRoot.addEventListener("click", (event) => this._onClick(event));
     this.shadowRoot.addEventListener("change", (event) => this._onChange(event));
+    this.shadowRoot.addEventListener("focusout", (event) => {
+      // Focus moving to another field of the card keeps the update deferred.
+      if (isEditableField(event.relatedTarget)) return;
+      this._flushPendingRender(true);
+    });
   }
 
   connectedCallback() {
@@ -3463,10 +4034,25 @@ class DeepalCardBase extends HTMLElement {
     ) {
       return;
     }
-    if (this._pointerDown) {
+    // Replacing the DOM under a pressed pointer swallows the click, and under
+    // a focused input it drops the focus and the partial value.
+    if (this._pointerDown || this._editingField()) {
       this._renderPending = true;
       return;
     }
+    this._render();
+  }
+
+  /** True while one of the card's inputs or selectors has focus. */
+  _editingField() {
+    return isEditableField(this.shadowRoot.activeElement);
+  }
+
+  /** Apply a deferred update once no pointer is pressed and no field is edited. */
+  _flushPendingRender(focusLeft = false) {
+    if (!this._renderPending || this._pointerDown) return;
+    if (!focusLeft && this._editingField()) return;
+    this._renderPending = false;
     this._render();
   }
 
@@ -3484,10 +4070,9 @@ class DeepalCardBase extends HTMLElement {
   _syncVehicles() {
     this._vehicles = discoverVehicles(this._hass || {});
     const configured = this._config && this._config.device_id;
-    if (
-      configured &&
-      this._vehicles.some((vehicle) => vehicle.deviceId === configured)
-    ) {
+    if (configured) {
+      // A configured vehicle that is not discovered selects nothing: the card
+      // must never show or control another car in its place.
       this._deviceId = configured;
       return;
     }
@@ -3525,9 +4110,45 @@ class DeepalCardBase extends HTMLElement {
       return true;
     } catch (error) {
       const message = error && (error.message || error.error || String(error));
-      this._error = message || this._t("command_failed");
+      this._error =
+        (await this._translatedError(error)) ||
+        message ||
+        this._t("command_failed");
       this._render();
       return false;
+    }
+  }
+
+  /**
+   * Home Assistant translation of a service error, or "" when it has none.
+   *
+   * The backend sends the English message plus the translation domain, key
+   * and placeholders; the exceptions category may need loading first.
+   */
+  async _translatedError(error) {
+    const key = error && error.translation_key;
+    const hass = this._hass;
+    if (!key || !hass) return "";
+    const domain = error.translation_domain || "deepal";
+    let localize = hass.localize;
+    try {
+      if (typeof hass.loadBackendTranslation === "function") {
+        const loaded = await hass.loadBackendTranslation("exceptions", domain);
+        if (typeof loaded === "function") localize = loaded;
+      }
+    } catch (loadError) {
+      // Keep the current translations; the message is the fallback.
+    }
+    if (typeof localize !== "function") return "";
+    try {
+      return (
+        localize(
+          `component.${domain}.exceptions.${key}.message`,
+          error.translation_placeholders || {},
+        ) || ""
+      );
+    } catch (localizeError) {
+      return "";
     }
   }
 
@@ -3562,19 +4183,21 @@ class DeepalCardBase extends HTMLElement {
       case "lock-toggle": {
         const id = entity("lock", "doors");
         if (!id) return;
-        const locked = stateFor(hass, id)?.state === "locked";
-        this._callService("lock", locked ? "unlock" : "lock", {
-          entity_id: id,
-        });
+        // The action definition decides the direction when it is shown, so a
+        // confirmation dialog sends what it described.
+        const service =
+          target.dataset.service ||
+          (stateFor(hass, id)?.state === "locked" ? "unlock" : "lock");
+        this._callService("lock", service, { entity_id: id });
         return;
       }
       case "cover-toggle": {
         const id = entity("cover", target.dataset.key);
         if (!id) return;
-        const open = stateFor(hass, id)?.state === "open";
-        this._callService("cover", open ? "close_cover" : "open_cover", {
-          entity_id: id,
-        });
+        const service =
+          target.dataset.service ||
+          (stateFor(hass, id)?.state === "open" ? "close_cover" : "open_cover");
+        this._callService("cover", service, { entity_id: id });
         return;
       }
       case "climate-mode": {
@@ -3944,9 +4567,9 @@ DeepalCardBase.prototype._startAnimationProbe = function (source) {
 
 // ---- 61_climate.js ----
 // Climate view, built from the shared design system: cabin climate (target
-// temperature and on/off) and the cabin humidity when available. Seat and
-// steering-wheel controls live in the seats section. Every control hides
-// itself when the vehicle does not expose its entity.
+// temperature and on/off). Seat and steering-wheel controls live in the seats
+// section. Every control hides itself when the vehicle does not expose its
+// entity.
 
 DeepalCardBase.prototype._renderClimate = function (vehicle) {
   const hass = this._hass;
@@ -3961,7 +4584,6 @@ DeepalCardBase.prototype._renderClimate = function (vehicle) {
 
   let climateSection = "";
   if (climateId) {
-    const humidity = formatState(hass, entity("sensor", "cabin_humidity"));
     const layout = layoutFor(vehicle)?.climate;
     const stageHtml = layout
       ? `<div class="stage stage-climate">
@@ -3977,27 +4599,8 @@ DeepalCardBase.prototype._renderClimate = function (vehicle) {
           <span class="section-title">${escapeHtml(t("climate"))}</span>
         </div>
         ${stageHtml}
-        ${
-          humidity
-            ? `<div class="metrics climate-metrics">
-                <div class="metric">
-                  <span class="label">${escapeHtml(t("cabin_humidity"))}</span>
-                  <span class="value">${escapeHtml(humidity)}</span>
-                </div>
-              </div>`
-            : ""
-        }
+        ${climateDialHtml(this, vehicle, climateOn)}
         ${climateWheelHtml(this, vehicle)}
-        <div class="segmented">
-          <button class="segment" aria-pressed="${climateOn}" data-action="climate-mode" data-mode="heat_cool">
-            <ha-icon icon="${PANEL_ICONS.climate}"></ha-icon>
-            <span>${escapeHtml(t("climate_on"))}</span>
-          </button>
-          <button class="segment" aria-pressed="${!climateOn}" data-action="climate-mode" data-mode="off">
-            <ha-icon icon="${PANEL_ICONS.climate}"></ha-icon>
-            <span>${escapeHtml(t("climate_off"))}</span>
-          </button>
-        </div>
       </div>`;
   }
 
@@ -4009,8 +4612,13 @@ function climateWheelHtml(card, vehicle) {
   const state = stateFor(card._hass, climateId);
   if (!state) return "";
   const attributes = state.attributes || {};
+  // Number(null) is 0: an unknown target must hide the wheel, not show 0.0.
+  if (attributes.temperature === null || attributes.temperature === undefined) {
+    return "";
+  }
   const current = Number(attributes.temperature);
   if (!Number.isFinite(current)) return "";
+  const unit = temperatureUnit(card._hass);
   const step =
     Number(attributes.target_temp_step ?? attributes.step ?? 0.5) || 0.5;
   const min = Number(attributes.min_temp ?? 16);
@@ -4027,19 +4635,40 @@ function climateWheelHtml(card, vehicle) {
     if (index === 2) {
       return `<div class="temp-wheel-current" aria-live="polite"><span class="value">${rounded.toFixed(
         1,
-      )}<small>°C</small></span></div>`;
+      )}<small>${escapeHtml(unit)}</small></span></div>`;
     }
     if (value < min - 0.001 || value > max + 0.001) {
       return `<span class="temp-wheel-slot" aria-hidden="true"></span>`;
     }
     const distance = index === 1 || index === 3 ? "near" : "far";
     return `<button class="temp-wheel-step ${distance}" data-action="temp-set" data-temp="${rounded}" aria-label="${escapeHtml(
-      rounded.toFixed(1),
-    )} °C">${rounded.toFixed(1)}</button>`;
+      `${rounded.toFixed(1)} ${unit}`,
+    )}">${rounded.toFixed(1)}</button>`;
   });
   return `<div class="temp-wheel" role="group" aria-label="${escapeHtml(
     card._t("target_temperature"),
   )}">${cells.join("")}</div>`;
+}
+
+
+/** Inside and target temperature with the power knob, tinted by the climate state. */
+function climateDialHtml(card, vehicle, on) {
+  const hass = card._hass;
+  const state = stateFor(hass, entityFor(vehicle, "climate", "cabin"));
+  const inside = formatState(hass, entityFor(vehicle, "sensor", "inside_temperature"));
+  const target = climateTarget(state);
+  const unit = temperatureUnit(hass);
+  const label = card._t(on ? "climate_off" : "climate_on");
+  return `<div class="dial ${on ? "on" : ""}">
+    <div class="dial-read">
+      <span class="dial-label">${escapeHtml(card._t("inside_temperature"))}</span>
+      <span class="dial-value">${escapeHtml(inside ?? "—")}</span>
+      ${target === null ? "" : `<span class="dial-target">${escapeHtml(card._t("target_temperature"))} ${escapeHtml(String(target))}${escapeHtml(unit)}</span>`}
+    </div>
+    <button class="dial-power" data-action="climate-mode" data-mode="${on ? "off" : "heat_cool"}" aria-pressed="${on}" aria-label="${escapeHtml(card._t("climate"))}" title="${escapeHtml(label)}">
+      <ha-icon icon="${PANEL_ICONS.power}"></ha-icon>
+    </button>
+  </div>`;
 }
 
 // ---- 62_charging.js ----
@@ -4354,28 +4983,10 @@ function climateTabHtml(card, vehicle) {
   const climateId = entity("climate", "cabin");
   const climateState = stateFor(hass, climateId);
   const on = Boolean(climateState && climateState.state !== "off");
-  const humidity = formatState(hass, entity("sensor", "cabin_humidity"));
-  const metrics = [
-    humidity ? card._metric(card._t("cabin_humidity"), humidity) : "",
-  ].filter(Boolean);
   return `${climateStageHtml(card, vehicle)}
     <div class="modal-section">
-      ${
-        metrics.length
-          ? `<div class="metrics climate-metrics">${metrics.join("")}</div>`
-          : ""
-      }
+      ${climateDialHtml(card, vehicle, on)}
       ${climateWheelHtml(card, vehicle)}
-      <div class="segmented">
-        <button class="segment" aria-pressed="${on}" data-action="climate-mode" data-mode="heat_cool">
-          <ha-icon icon="${PANEL_ICONS.climate}"></ha-icon>
-          <span>${escapeHtml(card._t("climate_on"))}</span>
-        </button>
-        <button class="segment" aria-pressed="${!on}" data-action="climate-mode" data-mode="off">
-          <ha-icon icon="${PANEL_ICONS.climate}"></ha-icon>
-          <span>${escapeHtml(card._t("climate_off"))}</span>
-        </button>
-      </div>
     </div>`;
 }
 
@@ -4444,7 +5055,7 @@ function seatFallbackBodyHtml(card, vehicle) {
   const steeringId = entityFor(vehicle, "switch", "steering_wheel_heating");
   const steeringOn = isOn(card._hass, steeringId);
   const steering = steeringId
-    ? `<button class="tile ${steeringOn ? "on" : ""}" data-action="toggle-switch" data-key="steering_wheel_heating">
+    ? `<button class="tile heat ${steeringOn ? "on" : ""}" data-action="toggle-switch" data-key="steering_wheel_heating">
         <ha-icon icon="${PANEL_ICONS.steering}"></ha-icon>
         <span class="tile-body">
           <span class="tile-label">${escapeHtml(card._t("steering_wheel"))}</span>
@@ -4674,6 +5285,7 @@ const CARD_INFO_IDS = Object.keys(CARD_INFO_ITEMS);
 const CARD_DEFAULTS = {
   hero_style: "auto",
   hero_show: ["name", "model", "plate", "range", "lock", "cloud", "updated"],
+  hero_model_brand: true,
   order: ["actions", "charging", "info", "seats", "climate", "tires", "driving", "energy", "diagnostics"],
   hidden: ["climate", "tires", "driving", "energy"],
   buttons: CARD_BUTTONS.slice(),
@@ -4717,6 +5329,7 @@ function mergeCardConfig(yaml, local) {
   const c = { ...cardClone(CARD_DEFAULTS), ...raw };
   if (c.hero_style === "carview") c.hero_style = "iso";
   c.hero_show = cardUniq((Array.isArray(c.hero_show) ? c.hero_show : []).filter((value) => CARD_HERO_ITEMS.includes(value)));
+  c.hero_model_brand = c.hero_model_brand !== false;
   c.order = cardFixOrder(c.order, CARD_SECTIONS);
   c.hidden = cardUniq((Array.isArray(c.hidden) ? c.hidden : []).filter((value) => CARD_SECTIONS.includes(value)));
   c.buttons = cardFixOrder(c.buttons, CARD_BUTTONS);
@@ -4960,6 +5573,9 @@ class DeepalCard extends DeepalCardBase {
   async _persist() {
     try {
       await this._saveYaml();
+      // The YAML now holds the values: a copy left in the user data by an
+      // earlier fallback save would override it on the next load.
+      await this._clearRemote();
       this._toast = { type: "ok", text: this._t("settings_saved") };
     } catch (error) {
       await this._saveRemote();
@@ -4989,6 +5605,19 @@ class DeepalCard extends DeepalCardBase {
       });
     } catch (error) {
       // A read-only user still gets the in-memory configuration for this view.
+    }
+  }
+
+  async _clearRemote() {
+    if (!this._hass || typeof this._hass.callWS !== "function") return;
+    try {
+      await this._hass.callWS({
+        type: "frontend/set_user_data",
+        key: this._userDataKey(),
+        value: {},
+      });
+    } catch (error) {
+      // Best effort: the YAML save already succeeded.
     }
   }
 
@@ -5132,29 +5761,64 @@ class DeepalCard extends DeepalCardBase {
     return html || `<div class="hero-empty"><ha-icon icon="${PANEL_ICONS.car_electric}"></ha-icon></div>`;
   }
 
-  _heroChips(vehicle, show = null) {
+  /** Tone of the battery ring: ok while charging, otherwise by level. */
+  _batteryRingTone(level, charging) {
+    return charging ? "" : batteryTone(level);
+  }
+
+  /** Number of open doors, windows, trunk and hood, or null when none is reported. */
+  _openCount(vehicle) {
     const hass = this._hass;
-    const chips = [];
-    const locked = lockStateFor(hass, vehicle);
-    if (locked !== null && (!show || show.has("lock"))) {
-      chips.push(
-        `<span class="hero-chip ${locked ? "" : "warn"}">
-          <ha-icon icon="${locked ? PANEL_ICONS.lock : PANEL_ICONS.unlock}"></ha-icon>
-          ${escapeHtml(locked ? this._t("locked") : this._t("unlocked"))}
-        </span>`,
-      );
+    let known = false;
+    let open = 0;
+    for (const key of PANEL_OPENING_KEYS) {
+      const state = stateFor(hass, entityFor(vehicle, "binary_sensor", key));
+      if (!state) continue;
+      known = true;
+      if (state.state === "on") open += 1;
     }
+    return known ? open : null;
+  }
+
+  /**
+   * The single status line at the bottom of the hero. Priority: charging,
+   * plugged in, then the lock state. While the lock action is on the card it
+   * already reports the lock, so the hero only adds the openings summary.
+   */
+  _heroStatus(vehicle, show) {
+    const hass = this._hass;
     const charging = isOn(hass, entityFor(vehicle, "binary_sensor", "charging"));
     const plugged = isOn(hass, entityFor(vehicle, "binary_sensor", "charger_plugged"));
+    const locked = lockStateFor(hass, vehicle);
+    const actionsShown = !(this._config.hidden || []).includes("actions");
+    const lockAction = actionsShown && this._actionDefs(vehicle).some((def) => def.id === "lock");
+    let main = "";
+    let icon = "";
+    let tone = "";
     if (charging || plugged) {
-      chips.push(
-        `<span class="hero-chip on">
-          <ha-icon icon="${PANEL_ICONS.charging}"></ha-icon>
-          ${escapeHtml(charging ? this._t("charging") : this._t("plugged"))}
-        </span>`,
-      );
+      main = this._t(charging ? "charging" : "plugged");
+      icon = PANEL_ICONS.charging;
+      tone = "ok";
+    } else if (locked !== null && show.has("lock") && !lockAction) {
+      main = this._t(locked ? "locked" : "unlocked");
+      icon = locked ? PANEL_ICONS.lock : PANEL_ICONS.unlock;
+      tone = locked ? "ok" : "warn";
     }
-    return chips.join("");
+    const open = this._openCount(vehicle);
+    const sub = open === null ? "" : open > 0 ? this._t("open_count", { n: open }) : this._t("all_closed");
+    if (!main && !sub) return "";
+    if (!main) {
+      icon = open ? PANEL_ICONS.open_alert : PANEL_ICONS.all_closed;
+      tone = open ? "warn" : "ok";
+    }
+    const subTone = open ? "warn" : "ok";
+    return `<div class="hero-status ${tone}">
+      <ha-icon icon="${icon}"></ha-icon>
+      <div class="st-text">
+        <span class="st-main">${escapeHtml(main || sub)}</span>
+        ${main && sub ? `<span class="st-sub" data-tone="${subTone}">${escapeHtml(sub)}</span>` : ""}
+      </div>
+    </div>`;
   }
 
   _renderHero(vehicle) {
@@ -5162,9 +5826,12 @@ class DeepalCard extends DeepalCardBase {
     const show = new Set(this._config.hero_show || []);
     const style = this._heroStyle(vehicle);
     const name = vehicle.name || this._t("title");
-    const model = vehicle.model || "";
+    const model = modelDisplayName(
+      vehicle.model || "",
+      this._config.hero_model_brand !== false,
+    );
     const plate = formatState(hass, entityFor(vehicle, "sensor", "license_plate"));
-    const range = formatIntegerState(hass, entityFor(vehicle, "sensor", "range"));
+    const range = integerParts(hass, entityFor(vehicle, "sensor", "range"));
     const fuelRange = formatIntegerState(hass, entityFor(vehicle, "sensor", "fuel_range"));
     const connectedId = entityFor(vehicle, "binary_sensor", "connected");
     const connected = stateFor(hass, connectedId);
@@ -5180,28 +5847,35 @@ class DeepalCard extends DeepalCardBase {
         : "",
       show.has("plate") && plate ? `<span class="hero-plate">${escapeHtml(plate)}</span>` : "",
     ].join("");
-    const rangeParts = [
-      range ? `<span class="big">${escapeHtml(range)}</span>` : "",
-      range ? `<span class="unit">${escapeHtml(this._t("range"))}</span>` : "",
-    ].join("");
-    const split = [];
-    if (fuelRange) {
-      split.push(
-        `<span><ha-icon icon="${PANEL_ICONS.fuel}"></ha-icon>${escapeHtml(fuelRange)}</span>`,
-      );
-    }
+    const split = fuelRange
+      ? `<span class="split"><span><ha-icon icon="${PANEL_ICONS.fuel}"></ha-icon>${escapeHtml(fuelRange)}</span></span>`
+      : "";
+    const rangeHtml =
+      show.has("range") && range
+        ? `<div class="hero-range">
+            <div class="figure"><span class="big">${escapeHtml(range.value)}</span>${range.unit ? `<span class="unit">${escapeHtml(range.unit)}</span>` : ""}</div>
+            <span class="caption">${escapeHtml(this._t("range"))}</span>
+            ${split}
+          </div>`
+        : "";
     const refreshId = entityFor(vehicle, "button", "refresh");
-    const refresh =
-      this._config.refresh_button !== false && refreshId
-        ? `<button class="icon-button ${this._refreshPending ? "pending" : ""}"
+    const hasRefresh = this._config.refresh_button !== false && Boolean(refreshId);
+    const age = show.has("updated") && updatedState ? compactAge(updatedState.state) : null;
+    const refreshHint = [this._t("refresh_hint"), updated].filter(Boolean).join(" · ");
+    const refresh = hasRefresh
+      ? `<button class="icon-button ${this._refreshPending ? "pending" : ""}"
             data-action="refresh"
-            title="${escapeHtml(this._t("refresh_hint"))}"
-            aria-label="${escapeHtml(this._t("refresh_hint"))}"
+            title="${escapeHtml(refreshHint)}"
+            aria-label="${escapeHtml(refreshHint)}"
             ${this._refreshPending ? "disabled" : ""}>
             <ha-icon icon="${PANEL_ICONS.refresh}"></ha-icon>
+            ${age ? `<i class="age ${age.tone}">${escapeHtml(age.text)}</i>` : ""}
           </button>`
-        : "";
+      : "";
+    const ageText =
+      age && !hasRefresh ? `<span class="age-text ${age.tone}" title="${escapeHtml(updated || "")}">${escapeHtml(age.text)}</span>` : "";
     const meta = [
+      ageText,
       show.has("cloud") && connected
         ? `<span class="hero-cloud ${connected.state === "on" ? "ok" : "bad"}" title="${escapeHtml(connected.state === "on" ? this._t("online") : this._t("offline"))}">
             <ha-icon icon="${connected.state === "on" ? PANEL_ICONS.cloud : PANEL_ICONS.cloud_off}"></ha-icon>
@@ -5209,19 +5883,19 @@ class DeepalCard extends DeepalCardBase {
         : "",
       refresh,
     ].join("");
-    const chips = this._heroChips(vehicle, show);
     return `
       <div class="hero" style="--hero-aspect:${escapeHtml(this._heroAspect(style, vehicle))};--hero-scale:${this._config.image_scale || 1}">
         <div class="hero-stage" data-style="${escapeHtml(style)}">${this._heroStageHtml(vehicle, style)}</div>
         <div class="hero-shade"></div>
         <div class="hero-top">
-          <div class="hero-title">${title}</div>
+          <div class="hero-main">
+            <div class="hero-title">${title}</div>
+            ${rangeHtml}
+          </div>
           <div class="hero-actions">${meta}</div>
         </div>
-        ${show.has("range") && rangeParts ? `<div class="hero-range">${rangeParts}${split.length ? `<span class="split">${split.join("")}</span>` : ""}</div>` : ""}
         <div class="hero-bottom">
-          <div class="hero-chips">${chips}</div>
-          ${show.has("updated") && updated ? `<span class="hero-updated">${escapeHtml(updated)}</span>` : ""}
+          ${this._heroStatus(vehicle, show)}
         </div>
       </div>`;
   }
@@ -5252,16 +5926,19 @@ class DeepalCard extends DeepalCardBase {
     const hass = this._hass;
     const entity = (domain, key) => entityFor(vehicle, domain, key);
     const defs = [];
-    const locked = lockStateFor(hass, vehicle);
+    // The lock state binary sensor alone is not a control: without the lock
+    // entity (no control PIN) the action would do nothing.
+    const locked = entity("lock", "doors") ? lockStateFor(hass, vehicle) : null;
     if (locked !== null) {
+      const service = locked ? "unlock" : "lock";
       defs.push({
         id: "lock",
         icon: PANEL_ICONS.door_lock,
         label: locked ? this._t("unlock_doors") : this._t("lock_doors"),
         value: locked ? this._t("locked") : this._t("unlocked"),
-        tone: locked ? "" : "warn",
+        tone: locked ? "ok" : "warn",
         confirm: locked ? "unlock" : "lock",
-        execute: () => this._executeAction("lock-toggle"),
+        execute: () => this._executeAction("lock-toggle", { service }),
       });
     }
     const coverDef = (id, icon, openLabel, closedLabel, confirmKey) => {
@@ -5275,7 +5952,11 @@ class DeepalCard extends DeepalCardBase {
         value: open ? this._t("open") : this._t("closed"),
         tone: open ? "warn" : "",
         confirm: open ? null : confirmKey,
-        execute: () => this._executeAction("cover-toggle", { key: id }),
+        execute: () =>
+          this._executeAction("cover-toggle", {
+            key: id,
+            service: open ? "close_cover" : "open_cover",
+          }),
       });
     };
     coverDef("windows", PANEL_ICONS.doors, this._t("open_windows"), this._t("close_windows"), "windows");
@@ -5289,7 +5970,7 @@ class DeepalCard extends DeepalCardBase {
         id: "climate",
         icon: PANEL_ICONS.climate,
         label: this._t("climate"),
-        value: on ? this._t("on") : this._t("off"),
+        value: on ? this._climateOnText(climateState) : this._t("off"),
         tone: on ? "on" : "",
         modal: "vehicle",
         modalTab: "climate",
@@ -5366,7 +6047,9 @@ class DeepalCard extends DeepalCardBase {
   }
 
   _runAction(id) {
-    const def = this._actionDefs(this._vehicle).find((item) => item.id === id);
+    const vehicle = this._vehicle;
+    if (!vehicle) return;
+    const def = this._actionDefs(vehicle).find((item) => item.id === id);
     if (!def) return;
     if (def.modal) {
       this._openVehicleDialog(def.modalTab || "climate");
@@ -5426,6 +6109,13 @@ class DeepalCard extends DeepalCardBase {
     }
   }
 
+  /** "On" plus the target temperature when the climate reports one. */
+  _climateOnText(climateState) {
+    const value = climateTarget(climateState);
+    if (value === null) return this._t("on");
+    return `${this._t("on")} · ${Number.isInteger(value) ? value : value.toFixed(1)}°`;
+  }
+
   _actionHtml(def) {
     const labels = this._config.button_labels || "both";
     const showTitle = labels === "title" || labels === "both";
@@ -5434,18 +6124,22 @@ class DeepalCard extends DeepalCardBase {
     const size = ["s", "m", "l"].includes(this._config.button_size)
       ? this._config.button_size
       : "m";
+    const tone = def.tone || "";
     const attrs = def.static
-      ? `class="action static ${def.tone || ""} size-${size}"`
-      : `class="action ${def.tone || ""} size-${size}" data-action="card-action" data-id="${escapeHtml(def.id)}" title="${escapeHtml(def.label)}" aria-label="${escapeHtml(def.label)}"`;
+      ? `class="action static ${tone} size-${size}"`
+      : `class="action ${tone} size-${size}" data-action="card-action" data-id="${escapeHtml(def.id)}" title="${escapeHtml(def.label)}" aria-label="${escapeHtml(def.value ? `${def.label}: ${def.value}` : def.label)}"`;
     const customIcon = PANEL_ICON_SVGS[def.icon];
     return `<${tag} ${attrs}>
-      ${
-        customIcon
-          ? `<svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true">${customIcon}</svg>`
-          : `<ha-icon icon="${def.icon}"></ha-icon>`
-      }
-      ${showTitle ? `<span class="action-label">${escapeHtml(def.label)}</span>` : ""}
+      <span class="action-orb">
+        ${
+          customIcon
+            ? `<svg class="action-icon" viewBox="0 0 24 24" aria-hidden="true">${customIcon}</svg>`
+            : `<ha-icon icon="${def.icon}"></ha-icon>`
+        }
+        ${tone === "warn" ? `<i class="dot"></i>` : ""}
+      </span>
       ${showValue && def.value ? `<span class="action-value">${escapeHtml(def.value)}</span>` : ""}
+      ${showTitle ? `<span class="action-label">${escapeHtml(def.label)}</span>` : ""}
     </${tag}>`;
   }
 
@@ -5490,32 +6184,50 @@ class DeepalCard extends DeepalCardBase {
   }
 
   _sectionEnergy(vehicle) {
-    if (!hasFuelEntities(vehicle)) return "";
+    const hass = this._hass;
     const entity = (domain, key) => entityFor(vehicle, domain, key);
-    const values = [
-      ["battery", "battery"],
-      ["range", "range"],
-      ["fuel", "fuel_level"],
-      ["fuel_range", "fuel_range"],
-      ["fuel_tank_capacity", "fuel_tank_capacity"],
-    ]
-      .map(([labelKey, key]) => {
-        const id = entity("sensor", key);
-        return id
-          ? this._metric(
-              this._t(labelKey),
-              formatIntegerState(this._hass, id),
-            )
-          : "";
-      })
-      .filter(Boolean);
-    if (!values.length) return "";
+    const batteryId = entity("sensor", "battery");
+    const level = batteryId ? percentLevel(hass, batteryId) : null;
+    const range = integerParts(hass, entity("sensor", "range"));
+    const fuel = hasFuelEntities(vehicle);
+    const figures = [];
+    if (range) {
+      figures.push(
+        `<div class="energy-figure"><ha-icon icon="${PANEL_ICONS.charging}"></ha-icon><span>${escapeHtml(range.value)} ${escapeHtml(range.unit)}</span><small>${escapeHtml(this._t("range"))}</small></div>`,
+      );
+    }
+    for (const [key, labelKey, icon] of [
+      ["fuel_range", "fuel_range", PANEL_ICONS.fuel],
+      ["fuel_level", "fuel", PANEL_ICONS.fuel],
+      ["fuel_tank_capacity", "fuel_tank_capacity", PANEL_ICONS.fuel],
+    ]) {
+      const value = formatIntegerState(hass, entity("sensor", key));
+      if (value === null) continue;
+      figures.push(
+        `<div class="energy-figure"><ha-icon icon="${icon}"></ha-icon><span>${escapeHtml(value)}</span><small>${escapeHtml(this._t(labelKey))}</small></div>`,
+      );
+    }
+    if (!batteryId && !figures.length) return "";
+    const charging = isOn(hass, entity("binary_sensor", "charging"));
+    const tone = this._batteryRingTone(level, charging);
+    const gauge = batteryId
+      ? `<div class="gauge">
+          ${ringSvg(level, charging ? "charging" : "")}
+          <span class="centre">${level === null ? "—" : `<span>${escapeHtml(String(Math.round(level)))}<small>%</small></span>`}</span>
+        </div>`
+      : "";
     return `<div class="section">
       <div class="section-head">
-        <ha-icon icon="${PANEL_ICONS.fuel}"></ha-icon>
+        <ha-icon icon="${fuel ? PANEL_ICONS.fuel : PANEL_ICONS.charging}"></ha-icon>
         <span class="section-title">${escapeHtml(this._t("energy"))}</span>
       </div>
-      <div class="metrics">${values.join("")}</div>
+      <div class="energy ${tone}">
+        <div class="energy-figures">
+          ${charging ? `<span class="energy-now">${escapeHtml(this._t("charging_now"))}</span>` : ""}
+          ${figures.join("")}
+        </div>
+        ${gauge}
+      </div>
     </div>`;
   }
 
@@ -5575,10 +6287,13 @@ class DeepalCard extends DeepalCardBase {
         ? formatIntegerState(hass, entityId)
         : formatState(hass, entityId);
       if (value === null) continue;
-      tiles.push(`<div class="info-tile static">
-        <ha-icon icon="${PANEL_ICONS[iconKey] || PANEL_ICONS.info}"></ha-icon>
+      const level = id === "battery" ? percentLevel(hass, entityId) : null;
+      const ring = id === "battery";
+      const charging = ring && isOn(hass, entity("binary_sensor", "charging"));
+      tiles.push(`<button class="info-tile ${ring ? this._batteryRingTone(level, charging) : ""}" data-action="more-info" data-entity="${escapeHtml(entityId)}">
+        ${ring ? ringSvg(level, charging ? "charging" : "") : `<ha-icon icon="${PANEL_ICONS[iconKey] || PANEL_ICONS.info}"></ha-icon>`}
         <div><div class="info-value">${escapeHtml(value)}</div><div class="info-label">${escapeHtml(this._t(labelKey))}</div></div>
-      </div>`);
+      </button>`);
     }
     for (const item of this._config.info_custom || []) {
       const value = formatState(hass, item.entity);
@@ -5697,7 +6412,9 @@ class DeepalCard extends DeepalCardBase {
     const id = entityFor(vehicle, "number", key);
     if (!id) return "";
     const state = stateFor(this._hass, id);
-    return `<div class="control">
+    const level = state ? Number(state.state) : 0;
+    const tone = key.includes("ventilation") ? "cool" : "hot";
+    return `<div class="control ${tone} ${level > 0 ? "on" : ""}">
       <span class="label">${escapeHtml(label)}</span>
       <div class="stepper">
         <button data-action="number-step" data-key="${key}" data-delta="-1" aria-label="-">&minus;</button>
@@ -5762,6 +6479,7 @@ class DeepalCard extends DeepalCardBase {
       this._modalScroll = previousModalBody.scrollTop;
     }
     super._render();
+    this._applyScheme();
     if (this._modalScrollReset) {
       this._modalScroll = 0;
       this._modalScrollReset = false;
@@ -5796,14 +6514,28 @@ class DeepalCard extends DeepalCardBase {
     this._saveUiState();
   }
 
+  connectedCallback() {
+    super.connectedCallback();
+    // The theme variables only resolve once the card is in the document.
+    this._applyScheme();
+  }
+
+  /** Mark the host as light or dark from the theme card background. */
+  _applyScheme() {
+    applySchemeTo(this, this._hass);
+  }
+
   _renderKey() {
     return [
       super._renderKey(),
+      this._hass && this._hass.themes ? `theme:${this._hass.themes.theme || ""}:${this._hass.themes.darkMode}` : "",
       this._modal || "",
       this._modalTab || "",
       this._confirm ? this._confirm.id : "",
       this._moreOpen ? "more" : "",
       this._refreshPending ? "refresh" : "",
+      // The data age badge moves on with the clock, at most once a minute.
+      Math.floor(Date.now() / 60000),
       this._toast ? `${this._toast.type}:${this._toast.text}` : "",
     ].join("|");
   }
@@ -5883,12 +6615,21 @@ class DeepalCardSettings extends HTMLElement {
     this.shadowRoot.addEventListener("change", (event) => this._onChange(event));
   }
 
+  connectedCallback() {
+    // The theme variables only resolve once the element is in the document.
+    applySchemeTo(this, this._hass);
+  }
+
   set hass(value) {
+    // hass arrives on every state change: only a new theme object needs the scheme again.
+    const themeChanged = Boolean(value) && (!this._hass || this._hass.themes !== value.themes);
     this._hass = value;
+    if (themeChanged) applySchemeTo(this, value);
   }
 
   set config(value) {
     this._config = value;
+    applySchemeTo(this, this._hass);
     this._render();
   }
 
@@ -5941,12 +6682,12 @@ class DeepalCardSettings extends HTMLElement {
     ).join("")}</select>`;
   }
 
-  _check(key, value, label, hint = "") {
-    return `<label class="setting-row"><span>${escapeHtml(this._t(label))}${hint ? `<small>${escapeHtml(hint)}</small>` : ""}</span><input type="checkbox" data-setting="${key}" ${value ? "checked" : ""}></label>`;
+  _check(key, value, label, hint = "", className = "") {
+    return `<label class="setting-row${className ? ` ${className}` : ""}"><span>${escapeHtml(this._t(label))}${hint ? `<small>${escapeHtml(hint)}</small>` : ""}</span><input type="checkbox" role="switch" data-setting="${key}" ${value ? "checked" : ""}></label>`;
   }
 
   _arrayCheck(key, item, values, label) {
-    return `<label class="setting-row"><span>${escapeHtml(this._t(label))}</span><input type="checkbox" data-array="${key}" data-value="${item}" ${(values || []).includes(item) ? "checked" : ""}></label>`;
+    return `<label class="setting-row"><span>${escapeHtml(this._t(label))}</span><input type="checkbox" role="switch" data-array="${key}" data-value="${item}" ${(values || []).includes(item) ? "checked" : ""}></label>`;
   }
 
   _orderList(key, values, all, labelOf, hiddenKey, visibleKey = null) {
@@ -5964,9 +6705,9 @@ class DeepalCardSettings extends HTMLElement {
           <button data-order="${key}" data-id="${id}" data-dir="1" ${index === list.length - 1 ? "disabled" : ""} aria-label="${escapeHtml(this._t("move_down"))}"><ha-icon icon="${PANEL_ICONS.down}"></ha-icon></button>
           ${
             visibleKey
-              ? `<input type="checkbox" data-array="${visibleKey}" data-value="${id}" ${isVisible ? "checked" : ""} aria-label="${escapeHtml(this._t("show"))}">`
+              ? `<input type="checkbox" role="switch" data-array="${visibleKey}" data-value="${id}" ${isVisible ? "checked" : ""} aria-label="${escapeHtml(this._t("show"))}">`
               : hiddenKey
-                ? `<input type="checkbox" data-hide="${hiddenKey}" data-value="${id}" ${isVisible ? "checked" : ""} aria-label="${escapeHtml(this._t("show"))}">`
+                ? `<input type="checkbox" role="switch" data-hide="${hiddenKey}" data-value="${id}" ${isVisible ? "checked" : ""} aria-label="${escapeHtml(this._t("show"))}">`
                 : ""
           }
         </span>
@@ -6001,7 +6742,11 @@ class DeepalCardSettings extends HTMLElement {
     </div>
     <div class="settings-group">
       <h4>${escapeHtml(this._t("show_on_hero"))}</h4>
-      ${CARD_HERO_ITEMS.map((item) => this._arrayCheck("hero_show", item, c.hero_show, item === "model" ? "model" : item === "plate" ? "plate" : item)).join("")}
+      ${CARD_HERO_ITEMS.map((item) => {
+        const row = this._arrayCheck("hero_show", item, c.hero_show, item === "model" ? "model" : item === "plate" ? "plate" : item);
+        if (item !== "model" || !(c.hero_show || []).includes("model")) return row;
+        return row + this._check("hero_model_brand", c.hero_model_brand !== false, "include_model_brand", "", "sub");
+      }).join("")}
     </div>`;
   }
 
@@ -6152,14 +6897,27 @@ class DeepalCardEditor extends HTMLElement {
     this._settings = null;
   }
 
+  connectedCallback() {
+    applySchemeTo(this, this._hass);
+  }
+
   setConfig(config) {
+    const previous = this._config.device_id;
     this._config = { ...(config || {}) };
+    if (this._settings && this._config.device_id === previous) {
+      // Home Assistant passes every change back through setConfig: update
+      // the settings in place so the tab and the controls stay put.
+      this._settings.config = mergeCardConfig(this._config, null);
+      return;
+    }
     this._draw();
   }
 
   set hass(value) {
     const first = !this._hass;
+    const themeChanged = Boolean(value) && (first || this._hass.themes !== value.themes);
     this._hass = value;
+    if (themeChanged) applySchemeTo(this, value);
     if (this._settings) {
       this._settings.hass = value;
       if (first) this._draw();
@@ -6181,9 +6939,10 @@ class DeepalCardEditor extends HTMLElement {
         </label>
         <deepal-card-settings embedded></deepal-card-settings>
       </div>`;
+    const tab = (this._settings && this._settings._tab) || "hero";
     const settings = this.shadowRoot.querySelector("deepal-card-settings");
     settings.hass = this._hass;
-    settings.tab = "hero";
+    settings.tab = tab;
     settings.config = mergeCardConfig(this._config, null);
     settings.addEventListener("settings-change", (event) => {
       this._config = { ...this._config, ...event.detail };

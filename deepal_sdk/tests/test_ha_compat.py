@@ -72,6 +72,7 @@ from custom_components.deepal.deepal import (
 )
 from custom_components.deepal.deepal.mqtt import MqttExchangeResult, normalize_s07_params
 from custom_components.deepal.vehicle_model import (
+    display_model_name,
     is_bev,
     is_phev,
     is_s05,
@@ -378,7 +379,7 @@ def test_manifest_metadata_follows_ha_conventions() -> None:
     assert manifest["integration_type"] == "hub"
     assert manifest["loggers"] == ["deepal_sdk"]
     assert manifest["version"]
-    assert manifest["requirements"] == ["pydantic>=2.0.0"]
+    assert manifest["requirements"] == ["pydantic>=2.14.0"]
 
 
 def test_country_options_have_dial_codes() -> None:
@@ -507,6 +508,85 @@ async def test_unload_uses_the_platforms_recorded_at_setup() -> None:
     assert await deepal_integration.async_unload_entry(hass, entry) is True
     assert captured["platforms"] == platforms
     assert closed == [True]
+
+
+
+@pytest.mark.asyncio
+async def test_unload_flushes_the_stores() -> None:
+    from homeassistant.const import Platform
+
+    flushed: list[str] = []
+
+    async def unload_platforms(entry, platforms):
+        return True
+
+    async def close() -> None:
+        flushed.append("client closed")
+
+    async def flush() -> None:
+        flushed.append("stores flushed")
+
+    entry = SimpleNamespace(
+        entry_id="entry-1",
+        data={"platform": "intl"},
+        options={},
+        runtime_data=SimpleNamespace(
+            platforms=[Platform.SENSOR],
+            client=SimpleNamespace(close=close),
+            coordinator=SimpleNamespace(
+                model_assets=None, async_flush_stores=flush
+            ),
+            model_assets=None,
+        ),
+    )
+    hass = SimpleNamespace(
+        config_entries=SimpleNamespace(async_unload_platforms=unload_platforms)
+    )
+
+    assert await deepal_integration.async_unload_entry(hass, entry) is True
+    assert flushed == ["stores flushed", "client closed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loaded", [False, True], ids=["unloaded", "runtime data"])
+async def test_remove_entry_deletes_both_stores(monkeypatch, loaded) -> None:
+    removed: list[str] = []
+
+    class FakeStore:
+        def __init__(self, hass, version, key) -> None:
+            self.key = key
+
+        async def async_remove(self) -> None:
+            removed.append(self.key)
+
+    async def noop(*args, **kwargs) -> None:
+        return None
+
+    async def remove_runtime_stores() -> None:
+        removed.append("runtime")
+
+    monkeypatch.setattr(deepal_integration, "Store", FakeStore)
+    monkeypatch.setattr(deepal_integration, "async_remove_capture", noop)
+    monkeypatch.setattr(deepal_integration, "async_unregister_frontend", noop)
+    monkeypatch.setattr(
+        deepal_integration.ir, "async_delete_issue", lambda *args: None
+    )
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={})
+    if loaded:
+        entry.runtime_data = SimpleNamespace(
+            model_assets=None,
+            coordinator=SimpleNamespace(async_remove_stores=remove_runtime_stores),
+        )
+    hass = SimpleNamespace(
+        data={},
+        config_entries=SimpleNamespace(async_entries=lambda domain: []),
+    )
+
+    await deepal_integration.async_remove_entry(hass, entry)
+
+    expected = {"deepal.charging.entry-1", "deepal.entry-1.last_condition"}
+    assert expected <= set(removed)
+    assert ("runtime" in removed) is loaded
 
 
 def _patch_issue_registry(monkeypatch) -> tuple[list[dict], list[str]]:
@@ -1021,6 +1101,49 @@ def test_entities_only_expose_allowed_device_info_fields() -> None:
             assert info["identifiers"] == {("deepal", "car-1")}
 
 
+def test_device_name_prefers_the_nickname_and_maps_the_model_brand() -> None:
+    from custom_components.deepal.const import DEFAULT_MODEL
+    from custom_components.deepal.entity import vehicle_device_info
+
+    def info(**changes):
+        vehicle = _fake_vehicle()
+        for key, value in changes.items():
+            setattr(vehicle, key, value)
+        return vehicle_device_info(vehicle)
+
+    assert display_model_name("S05") == "Deepal S05"
+    assert display_model_name("S07") == "Deepal S07"
+    assert display_model_name("S05 PHEV") == "Deepal S05 PHEV"
+    assert display_model_name("Deepal S05 Max") == "Deepal S05 Max"
+    assert display_model_name(" deepal s07 ") == "deepal s07"
+    for missing in (None, "", "   ", "Deepal"):
+        assert display_model_name(missing) == DEFAULT_MODEL
+
+    nicknamed = info(car_name="  Casa ", series_name="S05")
+    assert (nicknamed["name"], nicknamed["model"]) == ("Casa", "Deepal S05")
+    for blank in (None, "", "   "):
+        fallback = info(car_name=blank, series_name="S05")
+        assert (fallback["name"], fallback["model"]) == ("Deepal S05", "Deepal S05")
+    branded = info(car_name="Casa", series_name="Deepal S05 Max")
+    assert (branded["name"], branded["model"]) == ("Casa", "Deepal S05 Max")
+    bare = info(car_name=None, series_name=None)
+    assert (bare["name"], bare["model"]) == (DEFAULT_MODEL, DEFAULT_MODEL)
+    assert nicknamed["identifiers"] == {("deepal", "car-1")}
+
+
+def test_every_platform_names_its_device_after_the_nickname() -> None:
+    nickname = "Casa"
+    seen = set()
+    for platform, entities in _entities_by_platform().items():
+        for ha_entity in entities:
+            ha_entity.vehicle.car_name = nickname
+            ha_entity.vehicle.series_name = "S05"
+            info = ha_entity.device_info
+            assert (info["name"], info["model"]) == (nickname, "Deepal S05"), platform
+            seen.add(platform)
+    assert {"sensor", "binary_sensor", "climate"} <= seen
+
+
 def test_entities_have_distinct_unique_ids_per_platform() -> None:
     for platform, entities in _entities_by_platform().items():
         unique_ids = [entity._attr_unique_id for entity in entities]
@@ -1110,6 +1233,33 @@ def test_vin_sensor_reports_the_account_vin() -> None:
     assert vin._attr_unique_id == "deepal_car-1_vin"
     assert vin.entity_category is EntityCategory.DIAGNOSTIC
     assert vin.native_value == "test-vin"
+
+
+def test_license_plate_sensor_is_a_diagnostic_entity() -> None:
+    from homeassistant.const import EntityCategory
+
+    description = next(item for item in sensor.SENSORS if item.key == "license_plate")
+    entity = sensor.DeepalSensor(FakeCoordinator(), _fake_vehicle(), description)
+
+    assert entity.entity_category is EntityCategory.DIAGNOSTIC
+    assert entity.unique_id == "deepal_car-1_license_plate"
+
+
+def test_license_plate_sensor_follows_the_coordinator_vehicle_list() -> None:
+    coordinator = FakeCoordinator()
+    vehicle = _fake_vehicle()
+    vehicle.license_plate = "OLD-0000"
+    coordinator.vehicles = [vehicle]
+    coordinator.data = {"car-1": SimpleNamespace()}
+    description = next(item for item in sensor.SENSORS if item.key == "license_plate")
+    entity = sensor.DeepalSensor(coordinator, vehicle, description)
+    assert entity.native_value == "OLD-0000"
+
+    refreshed = _fake_vehicle()
+    refreshed.license_plate = "NEW-1111"
+    coordinator.vehicles = [refreshed]
+
+    assert entity.native_value == "NEW-1111"
 
 
 def test_vin_sensor_falls_back_to_the_condition_vin() -> None:
@@ -2381,6 +2531,7 @@ async def test_climate_clamps_the_target_to_the_supported_range() -> None:
     assert coordinator.client.calls == [("air", "car-1", True, 18.0)]
     assert condition.climate.target_temperature_c == 18.0
 
+    # The climate is on now, so a temperature change is sent, clamped.
     await entity.async_set_temperature(temperature=16.0)
     assert coordinator.client.calls[-1] == ("air", "car-1", True, 18.0)
 
@@ -2389,6 +2540,181 @@ async def test_climate_clamps_the_target_to_the_supported_range() -> None:
 
     await entity.async_set_temperature(temperature=33.0)
     assert coordinator.client.calls[-1] == ("air", "car-1", True, 32.0)
+
+    # While off, the clamped value is only stored and shown.
+    await entity.async_turn_off()
+    sent = len(coordinator.client.calls)
+    await entity.async_set_temperature(temperature=40.0)
+    assert len(coordinator.client.calls) == sent
+    assert entity.target_temperature == 32.0
+
+
+def _climate(power_on: bool | None, target: float | None = 22.0):
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    condition.climate.power_on = power_on
+    condition.climate.target_temperature_c = target
+    coordinator = _FakeCommandCoordinator(condition)
+    entity = climate.DeepalCabinClimateEntity(coordinator, _fake_vehicle())
+    return entity, coordinator, condition
+
+
+@pytest.mark.parametrize("power_on", [False, None])
+@pytest.mark.asyncio
+async def test_climate_temperature_while_off_is_only_stored(power_on) -> None:
+    entity, coordinator, _ = _climate(power_on)
+
+    await entity.async_set_temperature(temperature=24.5)
+
+    assert coordinator.client.calls == []
+    assert entity.target_temperature == 24.5
+
+
+@pytest.mark.asyncio
+async def test_climate_temperature_while_on_is_sent() -> None:
+    entity, coordinator, _ = _climate(True)
+
+    await entity.async_set_temperature(temperature=24.5)
+
+    assert coordinator.client.calls == [("air", "car-1", True, 24.5)]
+    assert entity.target_temperature == 24.5
+
+
+@pytest.mark.parametrize("power_on", [False, True, None])
+@pytest.mark.asyncio
+async def test_climate_temperature_with_heat_cool_turns_on(power_on) -> None:
+    from homeassistant.components.climate import HVACMode
+
+    entity, coordinator, _ = _climate(power_on)
+
+    await entity.async_set_temperature(temperature=25.0, hvac_mode=HVACMode.HEAT_COOL)
+
+    assert coordinator.client.calls == [("air", "car-1", True, 25.0)]
+
+
+@pytest.mark.parametrize(
+    ("power_on", "calls"), [(False, []), (True, [("air", "car-1", False, 22.0)]),
+                            (None, [("air", "car-1", False, 22.0)])]
+)
+@pytest.mark.asyncio
+async def test_climate_temperature_with_off_never_turns_on(power_on, calls) -> None:
+    from homeassistant.components.climate import HVACMode
+
+    entity, coordinator, _ = _climate(power_on)
+
+    await entity.async_set_temperature(temperature=25.0, hvac_mode=HVACMode.OFF)
+
+    assert coordinator.client.calls == calls
+    assert entity.target_temperature == 25.0
+
+
+@pytest.mark.asyncio
+async def test_climate_scene_saved_as_off_does_not_start_the_ac() -> None:
+    from homeassistant.components.climate import HVACMode
+
+    entity, coordinator, _ = _climate(True)
+
+    # climate/reproduce_state.py: set_hvac_mode first, then set_temperature.
+    await entity.async_set_hvac_mode(HVACMode.OFF)
+    await entity.async_set_temperature(temperature=23.0)
+
+    assert coordinator.client.calls == [("air", "car-1", False, 22.0)]
+    assert entity.hvac_mode == HVACMode.OFF
+    assert entity.target_temperature == 23.0
+
+
+@pytest.mark.parametrize(
+    ("chosen", "car", "sent"), [(24.0, 22.0, 24.0), (None, 22.5, 22.5), (None, None, 21.0)]
+)
+@pytest.mark.parametrize("action", ["turn_on", "toggle", "hvac_mode"])
+@pytest.mark.asyncio
+async def test_climate_turn_on_uses_stored_then_car_then_default(
+    action, chosen, car, sent
+) -> None:
+    from homeassistant.components.climate import HVACMode
+
+    entity, coordinator, _ = _climate(False, car)
+    if chosen is not None:
+        await entity.async_set_temperature(temperature=chosen)
+
+    if action == "turn_on":
+        await entity.async_turn_on()
+    elif action == "toggle":
+        await entity.async_toggle()
+    else:
+        await entity.async_set_hvac_mode(HVACMode.HEAT_COOL)
+
+    assert coordinator.client.calls == [("air", "car-1", True, sent)]
+
+
+@pytest.mark.asyncio
+async def test_climate_stored_temperature_is_dropped_after_a_successful_turn_on() -> None:
+    entity, coordinator, condition = _climate(False, 22.0)
+    await entity.async_set_temperature(temperature=26.0)
+
+    await entity.async_turn_on()
+
+    assert entity._chosen_temperature is None
+    assert entity.target_temperature == condition.climate.target_temperature_c == 26.0
+
+
+@pytest.mark.asyncio
+async def test_climate_stored_temperature_is_kept_after_a_failed_turn_on() -> None:
+    class FailingCoordinator(_FakeCommandCoordinator):
+        async def async_execute_command(self, vehicle_id, send_command, **kwargs):
+            # The optimistic state is published before the car answers.
+            current = self.data[vehicle_id]
+            kwargs["optimistic_update"](current)
+            raise DeepalError("boom")
+
+    condition = VehicleCondition(car_id="car-1", vin="test-vin")
+    condition.climate.power_on = False
+    condition.climate.target_temperature_c = 22.0
+    entity = climate.DeepalCabinClimateEntity(
+        FailingCoordinator(condition), _fake_vehicle()
+    )
+    await entity.async_set_temperature(temperature=26.0)
+
+    with pytest.raises(HomeAssistantError):
+        await entity.async_turn_on()
+
+    assert entity._chosen_temperature == 26.0
+
+
+@pytest.mark.asyncio
+async def test_climate_report_with_the_ac_on_and_another_target_drops_the_stored_value() -> None:
+    entity, _, condition = _climate(False, 22.0)
+    entity.async_write_ha_state = lambda: None
+    await entity.async_set_temperature(temperature=26.0)
+
+    # A poll with the AC still off keeps the stored value.
+    condition.climate.target_temperature_c = 21.0
+    entity._handle_coordinator_update()
+    assert entity.target_temperature == 26.0
+
+    # Started from the app at another target: the car's value wins.
+    condition.climate.power_on = True
+    entity._handle_coordinator_update()
+    assert entity._chosen_temperature is None
+    assert entity.target_temperature == 21.0
+
+
+@pytest.mark.asyncio
+async def test_climate_stored_temperature_survives_a_restart() -> None:
+    from homeassistant.helpers.restore_state import RestoredExtraData
+
+    entity, _, _ = _climate(False, 22.0)
+    await entity.async_set_temperature(temperature=27.5)
+    saved = entity.extra_restore_state_data.as_dict()
+
+    restored, _, _ = _climate(False, 22.0)
+
+    async def _last_extra_data():
+        return RestoredExtraData(saved)
+
+    restored.async_get_last_extra_data = _last_extra_data
+    await restored._async_restore_chosen_temperature()
+
+    assert restored.target_temperature == 27.5
 
 
 @pytest.mark.asyncio
@@ -3010,8 +3336,8 @@ def test_flow_messages_are_translated() -> None:
         config_flow._login_error(err)
         for err in (
             DeepalRateLimitError("limit"),
-            DeepalAPIError("CAC_1_1_01_024"),
-            DeepalAPIError("APP_1_1_07_002"),
+            DeepalAPIError("CAC_1_1_01_024", code="CAC_1_1_01_024"),
+            DeepalAPIError("APP_1_1_07_002", code="APP_1_1_07_002"),
             DeepalAuthError("auth"),
             DeepalAPIError("other"),
         )
@@ -4693,3 +5019,228 @@ def test_s07_vehicle_status_is_named_and_other_models_keep_the_code() -> None:
     assert s07.native_value is None
 
     assert status_sensor().native_value == 9
+
+
+def _options_flow_with_pin(pin: str) -> config_flow.DeepalOptionsFlow:
+    """Return an international options flow whose entry stores a control PIN."""
+    from custom_components.deepal.const import CONF_PLATFORM, PLATFORM_INTL
+
+    entry = SimpleNamespace(
+        data={CONF_PLATFORM: PLATFORM_INTL},
+        options={CONF_CONTROL_PIN: pin, "scan_interval": 300},
+    )
+    flow = object.__new__(config_flow.DeepalOptionsFlow)
+    flow.handler = "entry-1"
+    flow.flow_id = "flow-1"
+    flow.hass = SimpleNamespace(
+        config_entries=SimpleNamespace(async_get_known_entry=lambda entry_id: entry)
+    )
+    return flow
+
+
+def test_options_schema_suggests_the_stored_pin_without_defaulting_to_it() -> None:
+    flow = _options_flow_with_pin("1234")
+    schema = flow._options_schema(flow.config_entry.options)
+    marker = next(key for key in schema.schema if key.schema == CONF_CONTROL_PIN)
+
+    assert (marker.description or {}).get("suggested_value") == "1234"
+    # A form submitted without the field must not get the stored PIN back.
+    assert CONF_CONTROL_PIN not in schema({})
+
+
+@pytest.mark.asyncio
+async def test_options_save_without_the_pin_field_clears_the_pin() -> None:
+    flow = _options_flow_with_pin("1234")
+    # The frontend omits an emptied optional text field; the flow manager then
+    # validates the submission with the form schema before the step runs.
+    user_input = flow._options_schema(flow.config_entry.options)(
+        {"scan_interval": 300}
+    )
+
+    result = await flow.async_step_init(user_input)
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_CONTROL_PIN] == ""
+
+
+@pytest.mark.asyncio
+async def test_reauth_without_a_stored_user_id_rejects_another_account() -> None:
+    from homeassistant.config_entries import SOURCE_REAUTH
+
+    flow = object.__new__(config_flow.DeepalConfigFlow)
+    flow.context = {"source": SOURCE_REAUTH}
+    entry = SimpleNamespace(data={CONF_VEHICLE_ID: "car-1"}, options={})
+    flow._get_reauth_entry = lambda: entry
+    updated: list[Any] = []
+    flow.async_update_reload_and_abort = lambda *args, **kwargs: updated.append(
+        kwargs
+    )
+
+    class _FlowClient:
+        private_key_pem = "test-private-key"
+        public_key = "test-public-key"
+        device_id = "test-device-id"
+        user_id = "test-user-other"
+
+        async def get_vehicles(self):
+            return [Vehicle(car_id="car-other", vin="VIN-PLACEHOLDER-9")]
+
+        async def close(self):
+            pass
+
+    token = SimpleNamespace(
+        access_token="test-access-token",
+        refresh_token="test-refresh-token",
+        cac_token="test-cac-token",
+        user_id="test-user-other",
+    )
+
+    result = await flow._async_finish_intl_login(_FlowClient(), token, {})
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "wrong_account"
+    assert updated == []
+
+
+@pytest.mark.asyncio
+async def test_control_pin_check_reports_connection_and_session_errors() -> None:
+    from custom_components.deepal.deepal import (
+        DeepalCommandAuthError,
+        DeepalConnectionError,
+        DeepalSessionInvalidated,
+    )
+
+    client = _PinClient()
+    cases = [
+        (DeepalConnectionError("timeout"), "cannot_connect"),
+        (DeepalAPIError("API Error: HTTP 503", status_code=503), "cannot_connect"),
+        (DeepalAuthError("Authentication failed: token expired"), "session_expired"),
+        (DeepalSessionInvalidated("invalided token"), "session_expired"),
+        # A PIN-side rejection keeps the invalid-PIN error.
+        (DeepalCommandAuthError("no rcToken"), "invalid_pin"),
+        (DeepalAPIError("API Error: wrong PIN", status_code=200), "invalid_pin"),
+    ]
+    for error, expected in cases:
+        client.error = error
+        assert await config_flow._control_pin_validation_error(
+            "1234", {CONF_CONTROL_PIN: "0000"}, client
+        ) == {"base": expected}, type(error).__name__
+
+
+def test_options_flow_errors_are_translated() -> None:
+    for path in TRANSLATION_FILES:
+        errors = json.loads(path.read_text(encoding="utf-8"))["options"]["error"]
+        for key in ("invalid_pin", "pin_rate_limited", "cannot_connect", "session_expired"):
+            assert errors.get(key), (path.name, key)
+
+
+def test_login_error_uses_the_typed_code() -> None:
+    assert (
+        config_flow._login_error(DeepalAPIError("rejected", code="CAC_1_1_01_024"))
+        == "account_not_registered"
+    )
+    assert (
+        config_flow._login_error(DeepalAPIError("rejected", code="APP_1_1_07_002"))
+        == "bad_code"
+    )
+    # The code in the message text alone is not a typed gateway code.
+    assert config_flow._login_error(DeepalAPIError("CAC_1_1_01_024")) == "cannot_connect"
+    assert config_flow._login_error(DeepalAuthError("APP_1_1_07_002")) == "invalid_auth"
+
+
+@pytest.mark.asyncio
+async def test_entry_removal_without_a_manager_deletes_the_model_cache(
+    tmp_path, monkeypatch
+) -> None:
+    """An entry that was not loaded in this run still loses its cached packs."""
+    from custom_components.deepal import model_assets
+
+    cache_root = tmp_path / ".storage" / "deepal_vehicle_model"
+    for car_id in ("car-1", "car-2", "other-car"):
+        (cache_root / car_id / "v1").mkdir(parents=True)
+    devices = [
+        SimpleNamespace(identifiers={("deepal", "car-1")}),
+        SimpleNamespace(identifiers={("deepal", "car-2"), ("other", "x")}),
+        SimpleNamespace(identifiers={("deepal", "../escape")}),
+    ]
+    monkeypatch.setattr(model_assets.dr, "async_get", lambda hass: "registry")
+    monkeypatch.setattr(
+        model_assets.dr,
+        "async_entries_for_config_entry",
+        lambda registry, entry_id: devices if entry_id == "entry-1" else [],
+    )
+
+    class FakeStore:
+        def __init__(self, *args) -> None:
+            pass
+
+        async def async_remove(self) -> None:
+            return None
+
+    async def no_unregister(hass) -> None:
+        return None
+
+    monkeypatch.setattr(deepal_integration, "_charging_store", lambda hass, entry: FakeStore())
+    monkeypatch.setattr(deepal_integration, "Store", FakeStore)
+    monkeypatch.setattr(deepal_integration.ir, "async_delete_issue", lambda *args: None)
+    monkeypatch.setattr(deepal_integration, "async_unregister_frontend", no_unregister)
+    hass = SimpleNamespace(
+        data={},
+        config=SimpleNamespace(path=lambda *parts: str(tmp_path.joinpath(*parts))),
+        config_entries=SimpleNamespace(async_entries=lambda domain: []),
+    )
+    entry = SimpleNamespace(entry_id="entry-1", data={}, options={})
+
+    await deepal_integration.async_remove_entry(hass, entry)
+
+    assert not (cache_root / "car-1").exists()
+    assert not (cache_root / "car-2").exists()
+    assert (cache_root / "other-car").exists()
+
+
+def _translation_files() -> dict[str, dict]:
+    base = REPO_ROOT / "custom_components" / "deepal"
+    files = {"strings.json": base / "strings.json"}
+    files.update(
+        {path.name: path for path in sorted((base / "translations").glob("*.json"))}
+    )
+    return {name: json.loads(path.read_text(encoding="utf-8")) for name, path in files.items()}
+
+
+def _texts(node: Any, prefix: str = ""):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from _texts(value, f"{prefix}/{key}")
+    elif isinstance(node, str):
+        yield prefix, node
+
+
+def test_translation_placeholders_are_plain_arguments() -> None:
+    """The frontend formats messages as ICU: no Python conversions or specs."""
+    bad = [
+        (name, path, text)
+        for name, data in _translation_files().items()
+        for path, text in _texts(data)
+        if re.search(r"\{[A-Za-z_][A-Za-z0-9_]*[!:][^{}]*\}", text)
+    ]
+    assert bad == []
+
+
+def test_invalid_charge_schedule_time_message_shows_the_plain_value() -> None:
+    from custom_components.deepal import services
+    from homeassistant.exceptions import ServiceValidationError
+
+    with pytest.raises(ServiceValidationError) as raised:
+        services._normalize_time("25:00")
+
+    placeholders = raised.value.translation_placeholders
+    assert placeholders == {"value": "25:00"}
+    for name, data in _translation_files().items():
+        message = data["exceptions"][raised.value.translation_key]["message"]
+        assert "25:00" in message.format(**placeholders), name
+        assert "'25:00'" not in message.format(**placeholders), name
+
+
+def test_english_translation_matches_strings_json() -> None:
+    files = _translation_files()
+    assert dict(_texts(files["en.json"])) == dict(_texts(files["strings.json"]))

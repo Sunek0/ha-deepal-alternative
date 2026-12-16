@@ -40,7 +40,7 @@
       "message": "Deepal command failed with result code {code}: {message} (the vehicle did not accept the command; it may be offline or busy, try again when it is awake)"
     },
     "invalid_charge_schedule_time": {
-      "message": "Invalid charge schedule time {value!r}; use HH:MM or HHMM."
+      "message": "Invalid charge schedule time {value}; use HH:MM or HHMM."
     },
     "charge_schedule_no_target": {
       "message": "No Deepal vehicle matches the service target."
@@ -59,6 +59,15 @@
     },
     "charge_schedule_set_outside_off": {
       "message": "Could not switch off the charge schedule: it was set in the Deepal app or on the car, and the car does not accept changing it from Home Assistant. Switch it off in the app or on the car."
+    },
+    "charge_schedule_off_failed": {
+      "message": "Could not switch off the charge schedule: {error}"
+    },
+    "charge_schedule_off_still_active": {
+      "message": "Could not switch off the charge schedule: the car still lists the plan(s) {plans} as active."
+    },
+    "charge_schedule_off_unconfirmed": {
+      "message": "The charge schedule switch-off was sent, but the car's plan list could not be read to confirm it. Check the schedule again in a few minutes."
     },
     "tlv_probe_unavailable": {
       "message": "The real-time connection test is only available for TLV vehicles with an account session."
@@ -218,11 +227,11 @@
         "description": "Tune polling. The control PIN enables signed remote commands.",
         "data_description": {
           "scan_interval": "How often Home Assistant polls the vehicle and reads the app condition, in seconds (30-3600). The live MQTT session still delivers reports in between.",
-          "control_pin": "Remote-control PIN from My Changan. Required to lock/unlock, move the windows or open the trunk.",
+          "control_pin": "Remote-control PIN from My Changan. Required to lock/unlock, move the windows or open the trunk; it is exchanged for a token that expires periodically and is asked for again when that happens.",
           "wake": "Wake a sleeping MQTT vehicle before refreshing or sending a PIN command. Enabled by default; disable it to protect the 12 V battery if you refresh very often.",
           "mqtt_live_session": "Keep one MQTT connection open for MQTT vehicles so their reports reach Home Assistant in seconds. Enabled by default; disable it to fall back to polling.",
           "enable_location": "Request and expose the vehicle position. Not every regional server reports it, currently the European gateway only supports it for the S07. The tracker stays unknown when the server does not report a position.",
-          "environment": "Regional gateway set used for the international API. Europe by default."
+          "environment": "Regional gateway set used for the international API. Europe by default; entries that stored the removed EU migration or preproduction environments fall back to Europe."
         },
         "sections": {
           "diagnostics": {
@@ -245,6 +254,8 @@
     "error": {
       "invalid_pin": "The control PIN is not valid for this account.",
       "pin_rate_limited": "No PIN attempts are left; wait before trying again.",
+      "cannot_connect": "Could not reach the Changan Deepal API to check the PIN. Try again later.",
+      "session_expired": "The account session has expired, so the PIN could not be checked. Wait for the integration to renew it or reauthenticate the entry, then try again.",
       "confirm_delete": "Check “Confirm deletion” to delete the capture files.",
       "no_diagnostics_file": "There is no capture file to download yet.",
       "diagnostics_action_failed": "The diagnostics action could not be completed. Check the Home Assistant log."
@@ -264,64 +275,64 @@
         "name": "Remaining range"
       },
       "total_odometer": {
-        "name": "Odometer total"
+        "name": "Total odometer"
       },
       "tire_pressure_front_left": {
-        "name": "Tire pressure front left"
+        "name": "Front left tire pressure"
       },
       "tire_pressure_front_right": {
-        "name": "Tire pressure front right"
+        "name": "Front right tire pressure"
       },
       "tire_pressure_rear_left": {
-        "name": "Tire pressure rear left"
+        "name": "Rear left tire pressure"
       },
       "tire_pressure_rear_right": {
-        "name": "Tire pressure rear right"
+        "name": "Rear right tire pressure"
       },
       "seat_heating_level_front_left": {
-        "name": "Seat heating level front left"
+        "name": "Front left seat heating level"
       },
       "seat_heating_level_front_right": {
-        "name": "Seat heating level front right"
+        "name": "Front right seat heating level"
       },
       "seat_heating_level_rear_left": {
-        "name": "Seat heating level rear left"
+        "name": "Rear left seat heating level"
       },
       "seat_heating_level_rear_right": {
-        "name": "Seat heating level rear right"
+        "name": "Rear right seat heating level"
       },
       "seat_ventilation_level_front_left": {
-        "name": "Seat ventilation level front left"
+        "name": "Front left seat ventilation level"
       },
       "seat_ventilation_level_front_right": {
-        "name": "Seat ventilation level front right"
+        "name": "Front right seat ventilation level"
       },
       "seat_ventilation_level_rear_left": {
-        "name": "Seat ventilation level rear left"
+        "name": "Rear left seat ventilation level"
       },
       "seat_ventilation_level_rear_right": {
-        "name": "Seat ventilation level rear right"
+        "name": "Rear right seat ventilation level"
       },
       "speed": {
         "name": "Speed"
       },
       "inside_temperature": {
-        "name": "Climate inside temperature"
+        "name": "Inside temperature"
       },
       "outside_temperature": {
-        "name": "Climate outside temperature"
+        "name": "Outside temperature"
       },
       "cabin_humidity": {
-        "name": "Climate cabin humidity"
+        "name": "Cabin humidity"
       },
       "absolute_humidity": {
-        "name": "Climate absolute humidity"
+        "name": "Absolute cabin humidity"
       },
       "inside_pm25": {
-        "name": "Climate inside PM2.5"
+        "name": "Inside PM2.5"
       },
       "air_quality_level": {
-        "name": "Climate air quality level"
+        "name": "Air quality level"
       },
       "charge_status": {
         "name": "Charge status",
@@ -336,23 +347,23 @@
         }
       },
       "charge_mode": {
-        "name": "Charge type",
+        "name": "Charging type",
         "state": {
           "ac": "AC",
           "dc": "DC"
         }
       },
       "charge_current": {
-        "name": "Charge current"
+        "name": "Charging current"
       },
       "ac_charge_current": {
-        "name": "Charge AC current"
+        "name": "AC charging current"
       },
       "dc_charge_current": {
-        "name": "Charge DC current"
+        "name": "DC charging current"
       },
       "remaining_charge_time": {
-        "name": "Charge remaining time"
+        "name": "Remaining charge time"
       },
       "charge_limit": {
         "name": "Charge limit"
@@ -399,13 +410,13 @@
         "name": "Last updated"
       },
       "remaining_charge_time_formatted": {
-        "name": "Charge remaining time (H:MM)"
+        "name": "Remaining charge time (H:MM)"
       },
       "climate_target_temperature": {
-        "name": "Climate target temperature"
+        "name": "Target temperature"
       },
       "fan_level": {
-        "name": "Climate fan level"
+        "name": "Fan level"
       },
       "license_plate": {
         "name": "License plate"
@@ -414,16 +425,16 @@
         "name": "VIN"
       },
       "window_opening_front_left": {
-        "name": "Window front left opening"
+        "name": "Front left window opening"
       },
       "window_opening_front_right": {
-        "name": "Window front right opening"
+        "name": "Front right window opening"
       },
       "window_opening_rear_left": {
-        "name": "Window rear left opening"
+        "name": "Rear left window opening"
       },
       "window_opening_rear_right": {
-        "name": "Window rear right opening"
+        "name": "Rear right window opening"
       },
       "battery_voltage": {
         "name": "Battery voltage"
@@ -443,34 +454,34 @@
     },
     "binary_sensor": {
       "charger_plugged": {
-        "name": "Charge plugged"
+        "name": "Charger plugged in"
       },
       "doors_lock_state": {
         "name": "Door lock state"
       },
       "tire_alarm_front_left": {
-        "name": "Tire alarm front left"
+        "name": "Front left tire alarm"
       },
       "tire_alarm_front_right": {
-        "name": "Tire alarm front right"
+        "name": "Front right tire alarm"
       },
       "tire_alarm_rear_left": {
-        "name": "Tire alarm rear left"
+        "name": "Rear left tire alarm"
       },
       "tire_alarm_rear_right": {
-        "name": "Tire alarm rear right"
+        "name": "Rear right tire alarm"
       },
       "window_open_front_left": {
-        "name": "Window front left open"
+        "name": "Front left window"
       },
       "window_open_front_right": {
-        "name": "Window front right open"
+        "name": "Front right window"
       },
       "window_open_rear_left": {
-        "name": "Window rear left open"
+        "name": "Rear left window"
       },
       "window_open_rear_right": {
-        "name": "Window rear right open"
+        "name": "Rear right window"
       },
       "steering_wheel_heater": {
         "name": "Steering wheel heater"
@@ -479,40 +490,40 @@
         "name": "Vehicle powered on"
       },
       "climate_on": {
-        "name": "Climate On"
+        "name": "Climate on"
       },
       "connected": {
         "name": "Cloud connection"
       },
       "high_beam": {
-        "name": "Light high beam"
+        "name": "High beam"
       },
       "low_beam": {
-        "name": "Light low beam"
+        "name": "Low beam"
       },
       "position_lamp": {
-        "name": "Light position"
+        "name": "Position lamp"
       },
       "left_turn_signal": {
-        "name": "Light left turn signal"
+        "name": "Left turn signal"
       },
       "right_turn_signal": {
-        "name": "Light right turn signal"
+        "name": "Right turn signal"
       },
       "any_door_open": {
-        "name": "Door any open"
+        "name": "Any door open"
       },
       "door_front_left": {
-        "name": "Door front left"
+        "name": "Front left door"
       },
       "door_front_right": {
-        "name": "Door front right"
+        "name": "Front right door"
       },
       "door_rear_left": {
-        "name": "Door rear left"
+        "name": "Rear left door"
       },
       "door_rear_right": {
-        "name": "Door rear right"
+        "name": "Rear right door"
       },
       "trunk": {
         "name": "Trunk"
@@ -521,79 +532,79 @@
         "name": "Hood"
       },
       "dc_gun_connected": {
-        "name": "Charge DC gun connected"
+        "name": "DC gun connected"
       },
       "ac_gun_connected": {
-        "name": "Charge AC gun connected"
+        "name": "AC gun connected"
       },
       "charging": {
-        "name": "Charge active"
+        "name": "Charging"
       },
       "charge_schedule_enabled": {
         "name": "Charge schedule enabled"
       },
       "front_left_seat_heating": {
-        "name": "Seat heating front left"
+        "name": "Front left seat heating"
       },
       "front_right_seat_heating": {
-        "name": "Seat heating front right"
+        "name": "Front right seat heating"
       },
       "rear_left_seat_heating": {
-        "name": "Seat heating rear left"
+        "name": "Rear left seat heating"
       },
       "rear_right_seat_heating": {
-        "name": "Seat heating rear right"
+        "name": "Rear right seat heating"
       },
       "front_left_seat_ventilation": {
-        "name": "Seat ventilation front left"
+        "name": "Front left seat ventilation"
       },
       "front_right_seat_ventilation": {
-        "name": "Seat ventilation front right"
+        "name": "Front right seat ventilation"
       },
       "key_battery_low": {
         "name": "Key fob battery low"
       },
       "air_recirculation": {
-        "name": "Climate air recirculation"
+        "name": "Air recirculation"
       },
       "rear_fog_lamp": {
-        "name": "Light rear fog"
+        "name": "Rear fog lamp"
       },
       "warning_12v_battery": {
-        "name": "Warning 12 V battery"
+        "name": "12 V battery warning"
       },
       "warning_tpms": {
-        "name": "Warning tire pressure"
+        "name": "Tire pressure warning"
       },
       "warning_abs": {
-        "name": "Warning ABS"
+        "name": "ABS warning"
       },
       "warning_airbag": {
-        "name": "Warning airbag"
+        "name": "Airbag warning"
       },
       "warning_brake_fluid": {
-        "name": "Warning brake fluid"
+        "name": "Brake fluid warning"
       },
       "warning_brake": {
-        "name": "Warning brake"
+        "name": "Brake warning"
       },
       "warning_eps": {
-        "name": "Warning power steering"
+        "name": "Power steering warning"
       },
       "warning_power_limit": {
-        "name": "Warning power limit"
+        "name": "Power limit warning"
       },
       "warning_power_system": {
-        "name": "Warning power system"
+        "name": "Power system warning"
       },
       "warning_traction_battery_low": {
-        "name": "Warning traction battery low"
+        "name": "Traction battery low warning"
       },
       "warning_coolant_temperature": {
-        "name": "Warning coolant temperature"
+        "name": "Coolant temperature warning"
       },
       "front_trunk": {
-        "name": "Front boot"
+        "name": "Front trunk"
       },
       "front_fog_lamp": {
         "name": "Front fog lamp"
@@ -639,28 +650,28 @@
         "name": "Charge limit"
       },
       "seat_heating_level_front_left": {
-        "name": "Seat heating level front left"
+        "name": "Front left seat heating level"
       },
       "seat_heating_level_front_right": {
-        "name": "Seat heating level front right"
+        "name": "Front right seat heating level"
       },
       "seat_heating_level_rear_left": {
-        "name": "Seat heating level rear left"
+        "name": "Rear left seat heating level"
       },
       "seat_heating_level_rear_right": {
-        "name": "Seat heating level rear right"
+        "name": "Rear right seat heating level"
       },
       "seat_ventilation_level_front_left": {
-        "name": "Seat ventilation level front left"
+        "name": "Front left seat ventilation level"
       },
       "seat_ventilation_level_front_right": {
-        "name": "Seat ventilation level front right"
+        "name": "Front right seat ventilation level"
       },
       "seat_ventilation_level_rear_left": {
-        "name": "Seat ventilation level rear left"
+        "name": "Rear left seat ventilation level"
       },
       "seat_ventilation_level_rear_right": {
-        "name": "Seat ventilation level rear right"
+        "name": "Rear right seat ventilation level"
       }
     },
     "switch": {

@@ -1,5 +1,7 @@
 """Tests for the charging-session tracker."""
 
+import asyncio
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -207,6 +209,8 @@ class _FakeStore:
     def __init__(self, raw=None) -> None:
         self.raw = raw
         self.saved: list[dict] = []
+        self.deadlines: list[float] = []
+        self.written: list[dict] = []
         self.removed = 0
 
     async def async_load(self):
@@ -214,6 +218,10 @@ class _FakeStore:
 
     def async_delay_save(self, data, delay):
         self.saved.append(data())
+        self.deadlines.append(time.monotonic() + delay)
+
+    async def async_save(self, data):
+        self.written.append(data)
 
     async def async_remove(self):
         self.removed += 1
@@ -284,3 +292,55 @@ async def test_manager_removes_the_store():
 
     assert store.removed == 1
     assert manager.attributes("car-1") == {}
+
+
+@pytest.mark.asyncio
+async def test_manager_saves_on_a_fixed_deadline_while_changes_arrive():
+    store = _FakeStore()
+    manager = ChargingSessionManager(store)
+    await manager.async_load()
+
+    for car_id in ("car-1", "car-2", "car-3"):
+        manager.apply(car_id, True, 40, 200, START)
+        await asyncio.sleep(0.02)
+
+    assert len(store.deadlines) == 3
+    # Later changes do not push the pending write further away.
+    assert max(store.deadlines) - min(store.deadlines) < 0.01
+
+
+@pytest.mark.asyncio
+async def test_manager_flush_writes_the_pending_save_and_closes():
+    store = _FakeStore()
+    manager = ChargingSessionManager(store)
+    await manager.async_load()
+    manager.apply("car-1", True, 40, 200, START)
+
+    await manager.async_flush()
+
+    assert store.written[-1]["car-1"]["current"]["start_level"] == 40
+    manager.apply("car-1", True, 45, 190, START + timedelta(minutes=5))
+    assert len(store.saved) == 1
+
+
+@pytest.mark.asyncio
+async def test_manager_flush_without_changes_writes_nothing():
+    store = _FakeStore({"car-1": {"current": {"start": START_STAMP}}})
+    manager = ChargingSessionManager(store)
+    await manager.async_load()
+
+    await manager.async_flush()
+
+    assert store.written == []
+
+
+@pytest.mark.asyncio
+async def test_manager_does_not_save_after_removal():
+    store = _FakeStore()
+    manager = ChargingSessionManager(store)
+    await manager.async_load()
+
+    await manager.async_remove()
+    manager.apply("car-1", True, 40, 200, START)
+
+    assert store.saved == []

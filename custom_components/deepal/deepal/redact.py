@@ -9,6 +9,10 @@ _REDACTED = "[redacted]"
 _MAX_STRING_LENGTH = 500
 _VDP_TOPIC_PREFIX = "$vdp/"
 _JWT = re.compile(r"^eyJ[\w-]+\.[\w-]+\.[\w-]+$")
+#: A ``<device>_<timestamp>_<n>`` command id inside free text. The observed
+#: device prefixes are 32 hex characters; 16 is the conservative floor.
+_COMMAND_ID_IN_TEXT = re.compile(r"(?<![0-9A-Za-z_])[0-9A-Fa-f]{16,}(?=_\d+_\d+(?![0-9A-Za-z_]))")
+_MASK_SUFFIX_LENGTH = 4
 _SAFE_HEADER_KEYS = (
     "selectcountry",
     "appversion",
@@ -34,6 +38,10 @@ _SENSITIVE_EXACT_KEYS = {
     "car_id",
     "carid",
     "carname",
+    "carnum",
+    "carpic",
+    "causerid",
+    "cacuserid",
     "cid",
     "clientid",
     "control_pin",
@@ -41,18 +49,25 @@ _SENSITIVE_EXACT_KEYS = {
     "device_id",
     "devicedid",
     "deviceid",
+    "detailaddress",
     "did",
     "email",
+    "engineno",
+    "frameno",
     "gps",
     "gpstime",
     "heading",
+    "hwid",
+    "iccid",
     "imageurl",
+    "imei",
     "imgurl",
     "lat",
     "latitude",
     "licenseplate",
     "lng",
     "location_timestamp",
+    "logindid",
     "lon",
     "longitude",
     "mobile",
@@ -70,6 +85,7 @@ _SENSITIVE_EXACT_KEYS = {
     "public_key",
     "publickey",
     "rctoken",
+    "realname",
     "refresh_token",
     "ruid",
     "safecode",
@@ -80,6 +96,7 @@ _SENSITIVE_EXACT_KEYS = {
     "smscode",
     "thumbnailurl",
     "token",
+    "tspuserid",
     "uid",
     "user_id",
     "userid",
@@ -132,13 +149,39 @@ def is_sensitive_key(key: Any) -> bool:
 
 
 def redact_command_id(value: Any) -> Any:
-    """Mask the device prefix of a ``<device>_<timestamp>_<n>`` command id."""
+    """Mask the device prefix of a ``<device>_<timestamp>_<n>`` command id.
+
+    Everything before the last two fields is masked, so a prefix that itself
+    contains ``_`` does not leak its tail. A two-field ``<device>_<timestamp>``
+    id keeps only the timestamp.
+    """
     if not isinstance(value, str):
         return value
-    prefix, separator, rest = value.partition("_")
-    if separator and prefix:
-        return f"{_REDACTED}_{rest}"
+    parts = value.rsplit("_", 2)
+    if len(parts) == 3 and parts[0]:
+        return f"{_REDACTED}_{parts[1]}_{parts[2]}"
+    if len(parts) == 2 and parts[0]:
+        return f"{_REDACTED}_{parts[1]}"
     return value
+
+
+def redact_command_ids_in_text(value: Any) -> Any:
+    """Mask the device prefix of command ids quoted inside a text."""
+    if not isinstance(value, str) or "_" not in value:
+        return value
+    return _COMMAND_ID_IN_TEXT.sub(_REDACTED, value)
+
+
+def mask_identifier(value: Any) -> str:
+    """Return a log-safe form of an opaque identifier such as a vehicle id.
+
+    Only the last four characters of a long value stay readable, enough to
+    tell two vehicles apart in a log without exposing the id.
+    """
+    text = "" if value is None else str(value)
+    if len(text) > 2 * _MASK_SUFFIX_LENGTH:
+        return f"{_REDACTED}{text[-_MASK_SUFFIX_LENGTH:]}"
+    return _REDACTED
 
 
 def redact_basic_block(value: Any) -> Any:
@@ -153,13 +196,18 @@ def redact_basic_block(value: Any) -> Any:
 
 
 def redact_identifier_field(key: Any, value: Any) -> Any:
-    """Mask the identifiers that only their key or block name gives away."""
-    name = str(key).lower()
-    if name == "commandid":
+    """Mask the identifiers that only their key, block name or shape gives away.
+
+    ``commandId`` and ``command_id`` lose their device prefix, the MQTT ``b``
+    block its unit id, and a command id quoted in any text value loses its
+    device prefix too.
+    """
+    name = str(key).lower().replace("-", "_")
+    if name.replace("_", "") == "commandid":
         return redact_command_id(value)
     if name == "b":
         return redact_basic_block(value)
-    return value
+    return redact_command_ids_in_text(value)
 
 
 def redact_for_log(value: Any, max_string_length: int = _MAX_STRING_LENGTH) -> Any:
@@ -184,6 +232,7 @@ def redact_for_log(value: Any, max_string_length: int = _MAX_STRING_LENGTH) -> A
     if isinstance(value, str):
         if _JWT.match(value):
             return _REDACTED
+        value = redact_command_ids_in_text(value)
         if len(value) > max_string_length:
             return (
                 f"{value[:max_string_length]}"

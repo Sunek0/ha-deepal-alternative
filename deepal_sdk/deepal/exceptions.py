@@ -1,5 +1,6 @@
 """Custom exceptions for Changan Deepal SDK."""
 
+import math
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
@@ -81,8 +82,8 @@ def parse_retry_after(value: str | None) -> float | None:
     """Parse an HTTP ``Retry-After`` header, delta-seconds or HTTP-date.
 
     An HTTP-date resolves to the positive seconds remaining until it. Returns
-    ``None`` when the header is missing, not parseable, negative or already in
-    the past.
+    ``None`` when the header is missing, not parseable, not finite, negative or
+    already in the past.
     """
     if value is None:
         return None
@@ -91,7 +92,9 @@ def parse_retry_after(value: str | None) -> float | None:
         seconds = float(text)
     except (AttributeError, TypeError, ValueError):
         seconds = _seconds_until_http_date(text)
-    return seconds if seconds is not None and seconds > 0 else None
+    if seconds is None or not math.isfinite(seconds):
+        return None
+    return seconds if seconds > 0 else None
 
 
 def _seconds_until_http_date(value: str) -> float | None:

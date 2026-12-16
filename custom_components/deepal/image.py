@@ -7,6 +7,7 @@ be served before the proxy gives up.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
 from datetime import UTC, datetime
@@ -182,6 +183,9 @@ class DeepalVehicleImage(DeepalEntity, ImageEntity):
         if self._model_assets is not None:
             self._model_assets.add_listener(self._model_assets_updated)
         self._api_fetch_done = not bool(vehicle.thumbnail_url)
+        # Concurrent image requests share one fetch: a waiter finds it done.
+        self._api_fetch_lock = asyncio.Lock()
+        self._api_fetch_url = vehicle.thumbnail_url
         # The state must never be None: the bundled asset (or a successful API
         # fetch) always has a known "last updated" time.
         self._attr_image_last_updated = datetime.now(UTC)
@@ -221,7 +225,7 @@ class DeepalVehicleImage(DeepalEntity, ImageEntity):
     @property
     def image_url(self) -> str | None:
         """Return the API image URL, when the vehicle list provides one."""
-        return self.vehicle.thumbnail_url
+        return self.current_vehicle.thumbnail_url
 
     @property
     def image_last_updated(self) -> datetime | None:
@@ -235,13 +239,14 @@ class DeepalVehicleImage(DeepalEntity, ImageEntity):
 
     def _asset_path(self) -> Path:
         """Return the bundled asset for this vehicle."""
+        vehicle = self.current_vehicle
         return vehicle_image_asset(
-            self.vehicle.series_name,
-            self.vehicle.car_name,
-            model_name=self.vehicle.model_name,
+            vehicle.series_name,
+            vehicle.car_name,
+            model_name=vehicle.model_name,
         )
 
-    async def _async_fetch_api_image(self) -> None:
+    async def _async_fetch_api_image(self, url: str | None) -> None:
         """Fetch the API image once, with a shorter timeout than the proxy's.
 
         Only `https` URLs are fetched and redirects are not followed, so the
@@ -251,7 +256,6 @@ class DeepalVehicleImage(DeepalEntity, ImageEntity):
         slow or dead URL never costs every image request the whole timeout.
         """
         self._api_fetch_done = True
-        url = self.vehicle.thumbnail_url
         if not url:
             return
         parsed = urlsplit(url)
@@ -344,8 +348,15 @@ class DeepalVehicleImage(DeepalEntity, ImageEntity):
         the entity without a picture, because the Home Assistant image proxy
         cancels the request when the entity takes too long.
         """
-        if not self._api_fetch_done:
-            await self._async_fetch_api_image()
+        async with self._api_fetch_lock:
+            url = self.image_url
+            if url != self._api_fetch_url:
+                # The account reported a new picture: fetch it again.
+                self._api_fetch_url = url
+                self._api_image = None
+                self._api_fetch_done = not bool(url)
+            if not self._api_fetch_done:
+                await self._async_fetch_api_image(url)
 
         if self._api_image is not None:
             return self._api_image

@@ -8,21 +8,34 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   pytest:
-    name: Unit tests
+    name: Unit tests (${{ matrix.homeassistant }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest release hacs.json accepts, and the newest one on PyPI.
+        homeassistant:
+          - "homeassistant==2026.11.0"
+          - "homeassistant"
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
 
       - name: Install the SDK with its test and Home Assistant dependencies
-        run: pip install -e "deepal_sdk[dev,ha]"
+        run: pip install -e "deepal_sdk[dev,ha]" "${{ matrix.homeassistant }}"
+
+      - name: Lint
+        run: ruff check .
 
       - name: Compile every Python file
         run: python -m compileall -q custom_components deepal_sdk

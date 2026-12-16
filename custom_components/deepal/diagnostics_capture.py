@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiohttp import web
-from homeassistant.components.http import HomeAssistantView
+from homeassistant.components.http import HomeAssistantView, require_admin
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant, callback
@@ -513,10 +513,25 @@ class DiagnosticsCapture:
 
     async def async_status(self) -> dict[str, Any]:
         """Return the capture state for the options form and diagnostics."""
-        files = await asyncio.to_thread(self._files)
+        listing, total = await asyncio.to_thread(self._file_listing)
+        return {
+            "enabled": self.enabled,
+            "started": self._started,
+            "directory": str(self._directory),
+            "active_file": self._active_path.name if self._active_path else None,
+            "files": listing,
+            "total_bytes": total,
+            "dropped_events": self._dropped,
+            "last_error": self._last_error,
+            "recent_bytes": self._recent_bytes,
+            "recent_events": [event for _size, event in self._recent],
+        }
+
+    def _file_listing(self) -> tuple[list[dict[str, Any]], int]:
+        """Return the segment listing and total size; run in a worker thread."""
         listing = []
         total = 0
-        for path in files:
+        for path in self._files():
             try:
                 stat = path.stat()
             except OSError:
@@ -531,18 +546,7 @@ class DiagnosticsCapture:
                     ).isoformat(),
                 }
             )
-        return {
-            "enabled": self.enabled,
-            "started": self._started,
-            "directory": str(self._directory),
-            "active_file": self._active_path.name if self._active_path else None,
-            "files": listing,
-            "total_bytes": total,
-            "dropped_events": self._dropped,
-            "last_error": self._last_error,
-            "recent_bytes": self._recent_bytes,
-            "recent_events": [event for _size, event in self._recent],
-        }
+        return listing, total
 
     async def async_remove(self) -> None:
         """Stop the writer and delete every diagnostics file for the entry."""
@@ -619,6 +623,14 @@ async def async_remove_capture(hass: HomeAssistant, entry: Any) -> None:
         capture = getattr(getattr(entry, "runtime_data", None), "capture", None)
     if isinstance(capture, DiagnosticsCapture):
         await capture.async_remove()
+    # An entry removed without being loaded in this run has no manager, but
+    # its files are still on disk.
+    try:
+        await asyncio.to_thread(
+            shutil.rmtree, capture_directory(hass, entry.entry_id), ignore_errors=True
+        )
+    except Exception as err:  # noqa: BLE001 - removal must not fail
+        _LOGGER.warning("Deepal diagnostics directory removal failed: %s", err)
 
 
 def async_download_url(
@@ -667,6 +679,34 @@ def _archive_name() -> str:
     return f"deepal_diagnostics_{stamp}"
 
 
+def _build_bundle(entry_id: str, files: list[Path]) -> bytes:
+    """Return the ZIP bundle of the diagnostics files; run in a worker thread."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        manifest = {
+            "entry_id": entry_id,
+            "created_at": datetime.now(UTC).isoformat(),
+            "files": [path.name for path in files],
+            "capture_segments": [
+                path.name
+                for path in files
+                if not path.name.startswith(TLV_PROBE_PREFIX)
+            ],
+            "probe_reports": [
+                path.name
+                for path in files
+                if path.name.startswith(TLV_PROBE_PREFIX)
+            ],
+        }
+        archive.writestr(
+            "manifest.json",
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+        )
+        for path in files:
+            archive.write(path, arcname=path.name)
+    return buffer.getvalue()
+
+
 class DiagnosticsDownloadView(HomeAssistantView):
     """Authenticated download endpoint for one entry's capture files."""
 
@@ -676,8 +716,13 @@ class DiagnosticsDownloadView(HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
 
+    @require_admin
     async def get(self, request: web.Request, entry_id: str) -> web.StreamResponse:
-        """Serve the active JSONL segment or a ZIP of every diagnostics file."""
+        """Serve the active JSONL segment or a ZIP of every diagnostics file.
+
+        Administrators only, like Home Assistant's own diagnostics. The link the
+        options form signs names the administrator who opened the form.
+        """
         entry = self.hass.config_entries.async_get_entry(entry_id)
         if entry is None:
             raise web.HTTPNotFound()
@@ -701,32 +746,10 @@ class DiagnosticsDownloadView(HomeAssistantView):
                     "Content-Type": "application/x-ndjson; charset=utf-8",
                 },
             )
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            manifest = {
-                "entry_id": entry_id,
-                "created_at": datetime.now(UTC).isoformat(),
-                "files": [path.name for path in files],
-                "capture_segments": [
-                    path.name
-                    for path in files
-                    if not path.name.startswith(TLV_PROBE_PREFIX)
-                ],
-                "probe_reports": [
-                    path.name
-                    for path in files
-                    if path.name.startswith(TLV_PROBE_PREFIX)
-                ],
-            }
-            archive.writestr(
-                "manifest.json",
-                json.dumps(manifest, ensure_ascii=False, indent=2),
-            )
-            for path in files:
-                archive.write(path, arcname=path.name)
+        body = await asyncio.to_thread(_build_bundle, entry_id, files)
         name = f"{_archive_name()}.zip"
         return web.Response(
-            body=buffer.getvalue(),
+            body=body,
             content_type="application/zip",
             headers={
                 **headers,

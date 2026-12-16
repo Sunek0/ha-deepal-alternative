@@ -21,6 +21,7 @@ from typing import Callable, Iterable
 from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 
 from .const import DOMAIN
 from .deepal import DeepalError, DeepalIntlClient, Vehicle
@@ -92,6 +93,28 @@ def _cache_root(hass: HomeAssistant, override: Path | None) -> Path:
     if override is not None:
         return Path(override)
     return Path(hass.config.path(CACHE_DIR))
+
+
+async def async_remove_entry_caches(
+    hass: HomeAssistant, entry_id: str, cache_root: Path | None = None
+) -> None:
+    """Delete the cached packs of an entry's vehicles without a manager.
+
+    An entry removed without being loaded in this run has no manager, so the
+    car ids come from its devices, which the registry still holds while
+    ``async_remove_entry`` runs.
+    """
+    root = _cache_root(hass, cache_root)
+    registry = dr.async_get(hass)
+    car_ids = {
+        identifier[1]
+        for device in dr.async_entries_for_config_entry(registry, entry_id)
+        for identifier in device.identifiers
+        if identifier[0] == DOMAIN
+        and re.fullmatch(r"[A-Za-z0-9_-]+", str(identifier[1])) is not None
+    }
+    for car_id in car_ids:
+        await asyncio.to_thread(shutil.rmtree, root / car_id, ignore_errors=True)
 
 
 class VehicleModelAssetManager:
@@ -495,7 +518,9 @@ class VehicleModelAssetView(HomeAssistantView):
             .get(DATA_MODEL_MANAGERS, {})
             .get(car_id)
         )
-        if manager is None or not hmac.compare_digest(manager.token, token):
+        if manager is None or not hmac.compare_digest(
+            manager.token.encode(), token.encode()
+        ):
             raise web.HTTPNotFound()
         result = await manager.async_read_file(car_id, path)
         if result is None:

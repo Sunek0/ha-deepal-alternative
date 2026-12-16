@@ -24,10 +24,7 @@ from typing import Any, Optional
 from deepal.exceptions import CA_TOKEN_ERROR_CODES, DeepalError
 from deepal.mqtt import (
     MQTT_CONNACK_REASONS,
-    build_puback_packet,
     is_condition_service_code,
-    parse_publish_raw,
-    read_packet_with_keepalive,
     resolve_mqtt_topics,
 )
 from deepal.redact import (
@@ -40,6 +37,10 @@ from deepal.redact import (
 #: Default listen window. Long enough for a sleeping car to wake and report
 #: once, short enough for a non-technical owner to supervise the test.
 DEFAULT_PROBE_SECONDS = 120.0
+
+#: How long the probe waits for the MQTT transport lock. A one-shot exchange
+#: or a connecting live session holds it for well under this.
+PROBE_TRANSPORT_WAIT = 30.0
 
 #: Keep the report small even if a chatty car publishes hundreds of deltas.
 MAX_PROBE_MESSAGES = 200
@@ -431,6 +432,29 @@ def _result_for(report: dict[str, Any]) -> str:
     return "broker_data" if report.get("telemetry_count") else "broker_no_data"
 
 
+def _live_session_active(client: Any, *, connecting: bool) -> bool:
+    """Return whether the client's live session holds or is taking the broker."""
+    session = getattr(client, "mqtt_session", None)
+    if session is None:
+        return False
+    if getattr(session, "is_connected", False):
+        return True
+    return connecting and bool(getattr(session, "is_connecting", False))
+
+
+def _refuse_live_session(report: dict[str, Any]) -> dict[str, Any]:
+    """Return the probe report for a live session that owns the broker."""
+    report["fatal"] = True
+    report["errors"].append(
+        {
+            "stage": "live_session",
+            "error": "A live MQTT session is active for this account.",
+        }
+    )
+    report["result"] = "error"
+    return report
+
+
 async def probe_mqtt_vehicle(
     client: Any,
     vehicle_id: str,
@@ -462,27 +486,36 @@ async def probe_mqtt_vehicle(
     settings: Any = None
     resolved: Any = None
     writer: Any = None
+    packets: Any = None
     logout = None
-    lock = getattr(client, "_mqtt_lock", None)
+    # The probe holds the transport lock the live session connects under, so
+    # a live session in backoff or conflict cannot reconnect with the same
+    # client id while the probe listens.
+    lock = getattr(client, "_live_mqtt_lock", None)
     lock_acquired = False
     try:
-        live_session = getattr(client, "mqtt_session", None)
-        if live_session is not None and (
-            getattr(live_session, "is_connected", False)
-            or getattr(live_session, "is_connecting", False)
-        ):
-            report["fatal"] = True
-            report["errors"].append(
-                {
-                    "stage": "live_session",
-                    "error": "A live MQTT session is active for this account.",
-                }
-            )
-            report["result"] = "error"
-            return report
+        if _live_session_active(client, connecting=True):
+            return _refuse_live_session(report)
         if lock is not None:
-            await lock.acquire()
+            try:
+                await asyncio.wait_for(
+                    lock.acquire(), timeout=PROBE_TRANSPORT_WAIT
+                )
+            except asyncio.TimeoutError:
+                report["fatal"] = True
+                report["errors"].append(
+                    {
+                        "stage": "live_session",
+                        "error": "The MQTT transport stayed busy; try again later.",
+                    }
+                )
+                report["result"] = "error"
+                return report
             lock_acquired = True
+            # The live session connects under this lock and releases it once
+            # connected, so it may have connected while we waited.
+            if _live_session_active(client, connecting=False):
+                return _refuse_live_session(report)
         try:
             config = await client.get_mqtt_config(vehicle_id)
         except DeepalError as err:
@@ -530,7 +563,7 @@ async def probe_mqtt_vehicle(
 
         try:
             (
-                reader,
+                packets,
                 writer,
                 resolved,
                 basic_info,
@@ -565,31 +598,17 @@ async def probe_mqtt_vehicle(
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
             try:
-                first, body = await read_packet_with_keepalive(
-                    reader,
-                    writer,
-                    max(0.05, min(1.0, remaining)),
-                    settings.effective_keepalive,
-                )
+                raw = await packets.read_publish(max(0.05, min(1.0, remaining)))
             except asyncio.TimeoutError:
                 continue
             except (asyncio.IncompleteReadError, ConnectionError) as err:
                 close_error = err
                 break
-            if first >> 4 != 3:
-                continue
-            try:
-                raw = parse_publish_raw(first, body)
             except ValueError as err:
                 report["errors"].append({"stage": "publish", "error": str(err)})
                 continue
-            if raw.packet_id is not None:
-                try:
-                    writer.write(build_puback_packet(raw.packet_id))
-                    await writer.drain()
-                except ConnectionError as err:
-                    close_error = err
-                    break
+            if raw is None:
+                continue
             summary = _payload_summary(client, raw, secret_key)
             report["message_count"] += 1
             if _is_telemetry(summary["topic_kind"]):
@@ -626,6 +645,7 @@ async def probe_mqtt_vehicle(
                         vehicle_id=vehicle_id,
                         logout=logout,
                         timeout=getattr(settings, "connect_timeout", 15.0),
+                        packets=packets,
                     )
                     report.setdefault("connection", {})["logout_sent"] = (
                         close.logout_sent

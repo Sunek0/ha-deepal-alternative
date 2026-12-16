@@ -302,11 +302,17 @@ Runnable examples:
 ## Development
 
 ```bash
+.venv/bin/pip install -e "deepal_sdk[dev,ha]"
 .venv/bin/python -m pytest deepal_sdk/tests -q
 ```
 
-The test suite uses `httpx.MockTransport` and fake clients; it never contacts the real API. When
-changing the SDK, update the reference document for the affected platform in the same change.
+The `dev` extra installs the official `pytest-homeassistant` harness pinned to the same Home
+Assistant core as the `ha` extra (Python `>=3.14.2`). The suite uses `httpx.MockTransport` and fake
+MQTT transports; it never contacts the real API, a real broker or another host, and a network
+guard fails tests that try. The shared fixtures in `deepal_sdk/tests/conftest.py` provide a
+`MockConfigEntry` (`config_entry`), a mocked SDK client (`mock_api`) and a loaded entry
+(`init_integration`) reused by the Home Assistant integration tests. When changing the SDK, update
+the reference document for the affected platform in the same change.
 
 ## Home Assistant integration
 
@@ -459,7 +465,9 @@ it derives it from the private key.
 ```python
 if client.access_token_expires_soon():          # JWT exp within five minutes
     await client.refresh_tokens()
-await client.refresh_tokens(force=True)         # after an authentication rejection
+rejected = client.access_token                  # captured before the call
+...
+await client.refresh_tokens(force=True, rejected_token=rejected)  # after it was rejected
 ```
 
 - `access_token_expires_soon(margin_seconds=300)` parses the JWT exp claim lazily, so it works on
@@ -468,7 +476,9 @@ await client.refresh_tokens(force=True)         # after an authentication reject
   call returns the current session without sending a request or raising.
 - A refresh is single-flight (concurrent callers share one outcome) and runs proactively when the
   access token is about to expire.
-- `force=True` bypasses the window after a `DeepalAuthError`.
+- `force=True` bypasses the window after a `DeepalAuthError`. With `rejected_token`, a late
+  rejection of a token that another caller already replaced returns the current session without a
+  second refresh.
 - Omitted fields in the refresh response keep their previous values; when the response carries no
   new CAC token the SDK logs a warning and the CA/MQTT path keeps the old one.
 
@@ -918,9 +928,10 @@ them short (hand work off to a queue if it blocks). Always `stop()` the session 
 client; the `finally` block above is required, not optional.
 
 - The session keeps one connection per broker identity, subscribes to the configured topics, logs
-  in once and reconnects with exponential backoff. If the broker accepts and closes three
-  connections in a row within 60 seconds, as when another client uses the same identity, the session enters a long `conflict` backoff instead of
-  retrying in a tight loop; `on_state` reports it.
+  in once and reconnects with exponential backoff. If the broker accepts three connections and
+  closes each within 60 seconds, all within 10 minutes, as when another client uses the same
+  identity, the session enters a long `conflict` backoff instead of retrying in a tight loop;
+  `on_state` reports it.
 - It accumulates full snapshots and partial deltas per vehicle before parsing, so a two-field
   window report does not reset the rest of the condition.
 - `request_condition()`, `wake()` and `wait_for_report()` use the open session. The one-shot methods
@@ -1056,7 +1067,7 @@ async def read_condition(client, car_id):
         raise  # let the caller decide how to back off
 ```
 
-- `retry_after` carries the gateway's `Retry-After` value when it sent a positive one, and is
+- `retry_after` carries the gateway's `Retry-After` value when it sent a positive, finite one, and is
   `None` for business rate limits without a wait.
 - A forced refresh is single-flight, so concurrent failures do not storm the gateway.
 - Avoid unbounded retry loops: a second `DeepalAuthError` after a refresh means the session is
@@ -1192,7 +1203,8 @@ Response envelope:
 { "success": true, "code": "0", "msg": "", "data": {} }
 ```
 
-`DeepalIntlClient` returns the `data` field. A `success: false` response raises a typed exception
+`DeepalIntlClient` returns the `data` field. A `success: false` response, a non-2xx body with a
+code, or a body without `success` whose code is an authentication failure raises a typed exception
 (see [Errors](#11-errors)).
 
 ## 2. Environments
@@ -1204,9 +1216,11 @@ Response envelope:
 | --- | --- | --- | --- | --- | --- |
 | `release_eu` (default) | Europe | `https://m.iov.changanauto.com.de` | `https://ca-m.iov.changanauto.com.de` | `https://sda-m.iov.changanauto.com.de` | `ca` |
 | `release_znm` | Latin America | `https://m.mx.changanauto.link` | `https://m.mx.changanauto.link` | `https://sda-m.mx.changanauto.link` | `ca` |
+| `release_ase` | ASEAN | `https://m.iov.changanauto.sg` (path prefix `/appgw`) | `https://ca-m.iov.changanauto.sg` | `https://prod-m.sda.changanauto.sg` | `ca` |
+| `release_ase_connect` | ASEAN CONNECT | `https://m.iov.changanauto.sg` (path prefix `/ca-appgw`) | `https://ca-m.iov.changanauto.sg` | `https://prod-m.sda.changanauto.sg` | `changan` |
 
-Retired identifiers (`release_eu_mix`, `preprod_eu`, `release_ase`, `release_ase_connect`,
-`release_dlt`, `release_st`, `release_alq`) resolve to `release_eu` so stored configurations do not
+Retired identifiers (`release_eu_mix`, `preprod_eu`, `release_dlt`, `release_st`, `release_alq`)
+resolve to `release_eu` so stored configurations do not
 break; an account from those regions must select the correct environment explicitly. Unknown
 values raise `ValueError`. `base_url`, `ca_base_url` and `sda_base_url` override the hosts
 individually (diagnostics or tests).
@@ -1238,7 +1252,6 @@ DeepalIntlClient(
     base_url=None,
     ca_base_url=None,
     sda_base_url=None,
-    timeout=30.0,
     enable_api_logging=False,
     signing_policy="app",
     httpx_client=None,
@@ -1263,7 +1276,6 @@ DeepalIntlClient(
 | `mqtt_token_ttl` | Reuse window of the account MQTT auth token before it is fetched again (default 60.0 seconds). |
 | `device_id` | Persistent client fingerprint; generated as 32 lowercase hex characters when omitted. Reuse the same value across restarts. |
 | `private_key_pem`, `public_key` | Command-signing keypair to reuse; see [Login keypair](#52-login-keypair). |
-| `timeout` | HTTP timeout in seconds (default 30). |
 | `enable_api_logging` | Log redacted requests and responses at `WARNING` level. |
 | `signing_policy` | `app` (default) or `legacy`; see [Signature](#103-signature). |
 | `httpx_client` | Inject an `httpx.AsyncClient`; the SDK uses it as-is and never closes it. |
@@ -1271,7 +1283,9 @@ DeepalIntlClient(
 
 `base_url`, `ca_base_url` and `sda_base_url` default to the selected environment. The managed HTTP
 client is created lazily on the first request (TLS setup off the event loop); `close()` tolerates a
-client that was never created. The client is an async context manager.
+client that was never created. Every HTTP request is bounded to the fixed 30-second timeout
+(`client.timeout`, read-only); a `timeout` argument raises `TypeError`. The MQTT waits keep their
+own values. The client is an async context manager.
 
 ## 4. Request headers
 
@@ -1374,11 +1388,14 @@ A successful login stores, and returns as `AuthToken`:
 | `client.cac_user_id` | `cac_user_id` | CAC user id |
 
 `access_token_expires_soon(margin_seconds=300)` reports whether the JWT `exp` claim is within the
-margin, parsing the token lazily when the session was restored without parsing it.
+margin, parsing the token lazily when the session was restored without parsing it. Numeric ids are
+stored as strings. A login also clears the cached `rc_token` and MQTT credentials, so switching
+accounts on one client never reuses the previous account's command token. `repr(AuthToken)` does
+not show the token values.
 
 ### 5.7 Token refresh
 
-`await client.refresh_tokens(force=False)`:
+`await client.refresh_tokens(force=False, rejected_token=None)`:
 
 - **Throttled** with a monotonic 30-minute window (`INTL_REFRESH_THROTTLE_SECONDS = 1800.0`),
   matching the app's `tokenExpireTime = 1800000`. A throttled call returns the current session
@@ -1386,6 +1403,10 @@ margin, parsing the token lazily when the session was restored without parsing i
 - **Single-flight**: an internal lock serializes attempts; concurrent callers share the outcome.
 - **Proactive**: a refresh bypasses the window when the access token expires within five minutes.
 - **Forced**: `force=True` bypasses the window after an authentication rejection.
+- **Late rejections**: pass the access token the rejected call was sent with as `rejected_token`.
+  When the session already holds another token, because a concurrent caller refreshed it, the
+  current session is returned without a request. Treat a returned token that differs from
+  `rejected_token` as refreshed.
 - The response may omit fields: omitted `refreshToken`, `cacToken`, `userId`, `caUserId` and
   `cacUserId` keep their previous values.
 
@@ -1397,7 +1418,8 @@ one, the SDK logs a warning and the CA/MQTT bootstrap keeps the previous token. 
 
 `await client.logout()` posts to the logout route with the session headers and clears
 `access_token`, `refresh_token`, `cac_token`, `rc_token` and `access_token_expires_at` even when
-the remote call fails. Without an access token it does nothing. The body was not verified against
+the remote call fails. Without an access token it does nothing. It waits for a refresh in flight,
+so that refresh cannot restore the tokens afterwards. The body was not verified against
 live traffic.
 
 ## 6. Vehicles
@@ -1408,7 +1430,7 @@ live traffic.
 | --- | --- |
 | `carId` | `car_id` |
 | `vin` | `vin` |
-| `seriesName` | `series_name` |
+| `seriesName` | `series_name` (`None` when missing) |
 | `seriesCode` | `series_code` |
 | `modelName` / `modelCode` | `model_name` / `model_code` |
 | `nickName` | `car_name` |
@@ -1596,11 +1618,18 @@ command-result endpoint.
 - `private_key_pem`: signs the payload (`DeepalCommandNotReady` otherwise).
 - `rc_token`: required by PIN-gated commands (doors, windows, trunk). Obtained once with the
   remote-control PIN and cached; the server rejects it only when a command reuses it, at which
-  point the SDK re-exchanges the PIN and retries once.
+  point the SDK re-exchanges the PIN and retries once. Only a coded rejection is retried: an HTTP
+  5xx, an invalid body or an error without a gateway code may have reached the car, so it is
+  raised without a PIN exchange or a second send. Concurrent commands share one exchange, and a
+  command never goes out without the token it read.
 - `control_pin`: the account PIN, used to obtain `rc_token` automatically when the first
   PIN-gated command runs.
 - Serial number: fetched per command family (`type: "1"` or `"2"`) and decrypted with the private
-  key.
+  key. A malformed ciphertext or a result that is empty or not printable raises
+  `DeepalCommandAuthError` before anything is signed.
+
+Log lines that name a vehicle show only the last four characters of its id, and unexpected
+responses are logged redacted.
 
 ### 10.2 Control code exchange
 
@@ -1702,14 +1731,14 @@ result = await client.control_result_status(vehicle_id, command_id)  # CommandRe
 | Situation | Exception |
 | --- | --- |
 | HTTP 401/403 | `DeepalAuthError` |
-| `success: false` with `AUTH*`, `401*` or an app kick-out code (`APP_1_1_02_003/004/005/006`, `CAC_1_1_01_045`, `46000`) | `DeepalAuthError` |
+| `success: false`, a non-2xx body or a body without `success` carrying `AUTH*`, `401*` or an app kick-out code (`APP_1_1_02_003/004/005/006`, `CAC_1_1_01_045`, `46000`) | `DeepalAuthError` |
 | Rate limit (`CAC_1_1_01_033`) or exhausted PIN attempts (`HW_1_1_01_047`) | `DeepalRateLimitError` |
 | PIN expired (`HW_1_1_01_073`) or not set (`HW_1_1_01_074`) | `DeepalCommandAuthError` |
 | `COMMON_1_1_01_001` on `serial-no/get`, serial decryption failure or rejected `rcToken` | `DeepalCommandAuthError` |
 | MQTT CONNECT rejected with `0x86`, `0x87` or `0x8C` after the single retry | `DeepalMqttAuthRejected` (with `reason_code`) |
 | Signed command without a private key or required PIN | `DeepalCommandNotReady` |
 | Any other `success: false` code | `DeepalAPIError` (with `code`) |
-| Non-2xx HTTP status | `DeepalAPIError` (with `status_code`) |
+| Non-2xx HTTP status | Classified like `success: false` when the body carries a code; otherwise `DeepalAPIError` (with `status_code`) |
 | Invalid JSON or unexpected payload type | `DeepalAPIError` |
 | Transport failure or timeout (`httpx.RequestError`) | `DeepalConnectionError` |
 
@@ -1720,7 +1749,9 @@ keep working. Error messages include the gateway code when one is available.
 
 `enable_api_logging=True` logs each request path, safe headers and redacted payload at `WARNING`
 level, and each response status and redacted body. Redaction masks tokens, keys, VINs, emails,
-phones, PINs, serial numbers, user ids and nicknames, and truncates strings longer than 500
+phones, PINs, serial numbers, user and account ids (`caUserId`, `cacUserId`, `tspUserId`), licence
+plates (`licensePlate`, `car_num`), hardware ids (`hwId`, `loginDid`, `iccid`, `imei`), nicknames and
+the device prefix of command ids, also inside texts, and truncates strings longer than 500
 characters (`deepal/redact.py`). Only the non-sensitive headers are logged as-is: `selectcountry`,
 `appversion`, `language`, `x-os-version`, `x-tsp-timestamp`, `x-vcs-timestamp`.
 
@@ -1737,7 +1768,9 @@ client = DeepalIntlClient(country="ES", on_exchange=events.append)
 ```
 
 - REST events use `kind="rest"` and carry the method, path, query/body, headers, status, response
-  body or error, duration and a `client` marker.
+  body or error, duration, a `client` marker and a random `exchange_id` that correlates the event.
+  A JSON error body (HTTP 401, 403, 429) is kept as an object so key redaction applies to it;
+  other error bodies are kept as text of at most 2000 characters.
 - MQTT events use `kind="mqtt"` and report `session_open`, `session_close`, `publish`, `receive`,
   `result`, `timeout` and `error`. They carry the vehicle, topic, payload, decoded parameters or
   service result and the request id.
@@ -1762,7 +1795,7 @@ Authentication and session:
 | `request_sms_code(phone, country_code)` | Send an SMS code |
 | `login_with_sms_code(phone, code, country_code, sales_country=None, pub_key=None)` | SMS-code login |
 | `login_with_password(phone, password, country_code, sales_country=None, pub_key=None)` | Mobile/password login (unverified) |
-| `refresh_tokens(force=False)` | Refresh the session tokens |
+| `refresh_tokens(force=False, rejected_token=None)` | Refresh the session tokens |
 | `access_token_expires_soon(margin_seconds=300)` | JWT expiry check |
 | `logout()` | Clear the session (unverified remote call) |
 | `generate_login_keypair()` | Static: generate the signing keypair |
@@ -1850,7 +1883,7 @@ Requests are GET or POST depending on the method. Authenticated calls carry:
 | `Timestamp` | Current Unix time in **seconds** |
 | `Version` | `1.12.0` |
 | `User-Agent` | `MyChangan/1.12.0 (Android; Deepal S05)` |
-| `X-VCS-User-Token` | `<access_token>` (only with a session) |
+| `X-VCS-User-Token` | `<access_token>` (only on authenticated calls with a session; never on the SMS code request or the token bind) |
 
 `Authorization` and `token` are not sent: the gateway ignores them and uses the VCS header.
 
@@ -1860,7 +1893,6 @@ Requests are GET or POST depending on the method. Authenticated calls carry:
 DeepalClient(
     access_token=None,
     base_url="https://m.sda.changan.com.cn",
-    timeout=15.0,
     httpx_client=None,
     on_exchange=None,
 )
@@ -1869,7 +1901,10 @@ DeepalClient(
 - `access_token` may be provided at construction or assigned later; authenticated calls without
   one raise `DeepalAuthError` before any request.
 - `httpx_client` injects an `httpx.AsyncClient`; the SDK uses it as-is and never closes it.
-  Otherwise the client is created in the constructor and `close()` releases it.
+  Otherwise the client is created on the first request in a worker thread and `close()` releases
+  it; closing a client that never made a request is a no-op.
+- Every HTTP request is bounded to the fixed 30-second timeout; the value is not configurable and a
+  `timeout` argument raises `TypeError`. `client.timeout` is read-only.
 - `on_exchange` is an optional synchronous callback that receives one structured event per REST
   exchange, with the same envelope as the international client. It is never called for MQTT
   because this client is REST-only. Redact the event before persisting it.
@@ -1914,7 +1949,7 @@ international field spellings:
 | --- | --- |
 | `car_id`, `carId`, `id` | `car_id` |
 | `vin` | `vin` |
-| `series_name`, `carModelName` (default `Deepal S05`) | `series_name` |
+| `series_name`, `carModelName` (`None` when both are missing) | `series_name` |
 | `car_name`, `nickName` | `car_name` |
 | `car_num`, `licensePlate` | `license_plate` |
 | `car_pic`, `thumbnailUrl` | `thumbnail_url` |
@@ -1940,7 +1975,12 @@ addresses vehicles by car id:
 | `DoorFLOpen`, `DoorFROpen`, `DoorRLOpen`, `DoorRROpen` | Open doors | `doors.driver_door_open`, `passenger_door_open`, `rear_left_door_open`, `rear_right_door_open` |
 | `TrunkOpen` / `HoodOpen` | Boot / hood | `doors.trunk_open` / `doors.hood_open` |
 | `AcPowerOn` | Climate on | `climate.power_on` |
-| `AcTargetTemp` | Target temperature (raw) | `climate.target_temperature_c` |
+| `AcTargetTemp` | Target temperature (°C; non-numeric values are `None`) | `climate.target_temperature_c` |
+
+The first key that is present wins, so a `0` reading is kept instead of falling back to the alias.
+Flags accept booleans and numbers, including numeric strings (`"0"` is off); a missing flag is off,
+except `DoorsLocked`, which keeps the model default `True` because the model has no unknown lock
+state. A `data` value that is not an object reads as an empty condition.
 
 `last_updated_timestamp` is set to the local time of the response because the payload does not
 report a reliable timestamp. The untouched payload is available in `raw_data`; only the fields in
@@ -2114,10 +2154,13 @@ MQTT 5.0 (protocol level 5) with an empty CONNECT properties block, like the app
    over `base64 + gzip + JSON`.
 7. Decrypt the `rs`/`sers` fields of the responses and accumulate the parameters of the
    `car_condition`, `BDC_Service`, `BMS_Service`, `OBC_Service` and `THU_Service` services.
-8. Send `PINGREQ` when the effective keepalive expires while waiting. Before closing, publish the
+8. Send `PINGREQ` when the effective keepalive expires while waiting; one `MqttPacketReader` per
+   connection keeps the ping deadline and a partially read packet across reads, and acknowledges a
+   QoS 1 message before its payload is decoded. Before closing, publish the
    `logout` service on the login topic at the effective QoS (only when the login completed) and
    then send `DISCONNECT` (reason code `0`). A logout failure is recorded and never prevents the
-   socket from closing.
+   socket from closing. The wait for the peer's close is bounded by the connect timeout; a silent
+peer is aborted.
 
 The exchange returns as soon as a `/properties/get/res` message carries more than 10 parameters, or
 once the accumulated partial set exceeds 30 parameters after the request, or at the timeout
@@ -2268,11 +2311,16 @@ call with `condition_source = "legacy-mqtt"` and is not re-emitted as a push.
 The connection uses the identity resolved from `getConnConf` (explicit `clientId`/`userName` or the
 login DID), clean start and the cluster/CONNACK limits. A keepalive task sends `PINGREQ` and closes
 the socket when `PINGRESP` is missing. Reconnects use exponential backoff with jitter; a rejected
-authentication triggers one session refresh and retry; three connections in a row closed within
-60 seconds (`conflict_window`) enter a conflict backoff instead of a tight loop. The transport lock is held only while connecting; once
-connected, a one-shot call acquires the lock, sees the live session and delegates to it. While a
-connection attempt is in flight the one-shot waits briefly, then either delegates or proceeds when
-the session is in backoff.
+authentication triggers one session refresh and retry. A connected session shorter than
+`conflict_window` (60 seconds) counts as short; three short sessions that end within
+`conflict_period` (10 minutes), with no session of at least 60 seconds between them, enter a
+conflict backoff instead of a tight loop. Failed attempts that never connect do not count. The
+transport lock is held only while connecting; once connected, a one-shot call acquires the lock,
+sees the live session and delegates to it. While a connection attempt is in flight the one-shot
+waits briefly (5 seconds), then either delegates or proceeds when the session is in backoff. A
+one-shot call queues behind another one-shot exchange for up to 60 seconds. The TLV probe holds the
+same lock for its whole listen window, so the live session waits to reconnect and one-shot calls
+fail fast while it runs. A missing `PINGRESP` aborts the socket at once.
 
 Limitations:
 
@@ -2305,10 +2353,12 @@ CA host:
 `open_sda_session(vehicle_id, device_ids=None, topics=None, seconds=10.0, login=False)` connects
 read-only with the app's confirmed `authType 2` identity (`clientId` and `username` are a device
 DID, the password is the `vot-auth` token; the DID candidates found in the CA configuration and the
-function tree are tried in order), subscribes to the configured or derived topics and never
-publishes a control command. `login=True` opts into the app's `client/loginout` exchange. It
-returns an `SdaSessionResult`; a CONNACK rejection raises `DeepalAuthError` and an unreachable
-broker `DeepalConnectionError`.
+function tree are tried in order; a DID whose connection closes or is rejected leaves the next one
+to try), subscribes to the configured topics or to the topics derived for the DID the broker
+accepted, and never publishes a control command. `login=True` opts into the app's
+`client/loginout` exchange. It returns an `SdaSessionResult`; an authentication rejection (`0x86`,
+`0x87`, `0x8C`) raises `DeepalAuthError`, any other rejection and every transport failure raise
+`DeepalConnectionError`. The socket is closed on every exit path.
 
 Condition reads have two paths:
 
@@ -2394,7 +2444,7 @@ Result of a successful login or refresh.
 | --- | --- | --- | --- |
 | `car_id` | `str` | required | Unique vehicle id used by every call |
 | `vin` | `str` | required | Vehicle identification number |
-| `series_name` | `str?` | `"Deepal S05"` | Series/model name |
+| `series_name` | `str?` | `None` | Series/model name; stays `None` when the gateway omits it |
 | `series_code` | `str?` | `None` | Series code (for example `CD701`) |
 | `model_name` | `str?` | `None` | Model name |
 | `model_code` | `str?` | `None` | Model code |

@@ -9,14 +9,40 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import (
-    DEFAULT_MODEL,
-    DOMAIN,
-    MANUFACTURER,
-)
+from .const import DOMAIN, MANUFACTURER
 from .coordinator import DeepalDataUpdateCoordinator
 from .deepal import DeepalError, DeepalIntlClient
 from .runtime_data import DeepalConfigEntry
+from .vehicle_model import display_model_name
+
+
+def vehicle_device_info(vehicle: Any) -> DeviceInfo:
+    """Return the device information of a vehicle, named after its nickname.
+
+    The account nickname names the device; the branded series name (or the
+    default model) is the fallback and always the device model.
+    """
+    model = display_model_name(getattr(vehicle, "series_name", None))
+    nickname = (getattr(vehicle, "car_name", None) or "").strip()
+    return DeviceInfo(
+        identifiers={(DOMAIN, vehicle.car_id)},
+        name=nickname or model,
+        manufacturer=MANUFACTURER,
+        model=model,
+    )
+
+
+def current_vehicle(coordinator: Any, car_id: str, fallback: Any) -> Any:
+    """Return the vehicle with ``car_id`` from the coordinator's current list.
+
+    The coordinator replaces its vehicle list on each account refresh, so
+    account data such as the plate or the picture URL is read from there. The
+    vehicle the entity was created with is the fallback.
+    """
+    for vehicle in getattr(coordinator, "vehicles", None) or ():
+        if getattr(vehicle, "car_id", None) == car_id:
+            return vehicle
+    return fallback
 
 
 class DeepalEntity(CoordinatorEntity[DeepalDataUpdateCoordinator]):
@@ -35,12 +61,12 @@ class DeepalEntity(CoordinatorEntity[DeepalDataUpdateCoordinator]):
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.vehicle.car_id)},
-            name=self.vehicle.series_name or DEFAULT_MODEL,
-            manufacturer=MANUFACTURER,
-            model=self.vehicle.series_name or DEFAULT_MODEL,
-        )
+        return vehicle_device_info(self.vehicle)
+
+    @property
+    def current_vehicle(self) -> Any:
+        """Return the entity's vehicle from the coordinator's current list."""
+        return current_vehicle(self.coordinator, self._car_id, self.vehicle)
 
     @property
     def condition(self):

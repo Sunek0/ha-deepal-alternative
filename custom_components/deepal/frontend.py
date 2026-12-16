@@ -32,6 +32,9 @@ FRONTEND_JS_PATH = INTEGRATION_DIR / "frontend" / "panel" / FRONTEND_JS_FILE
 PANEL_ASSETS_DIR = INTEGRATION_DIR / "frontend" / "assets"
 
 DATA_FRONTEND_REGISTERED = "frontend_registered"
+#: The dashboard resource has its own flag: removing the last entry deletes
+#: the resource, and an entry added later in the same run must register it again.
+DATA_RESOURCE_REGISTERED = "frontend_resource_registered"
 
 
 def _resource_collection(hass: HomeAssistant):
@@ -83,6 +86,7 @@ async def _async_register_resource(hass: HomeAssistant) -> None:
 
 async def async_unregister_frontend(hass: HomeAssistant) -> None:
     """Remove the dashboard resource registered for the card."""
+    hass.data.get(DOMAIN, {}).pop(DATA_RESOURCE_REGISTERED, None)
     try:
         resources = _resource_collection(hass)
         if resources is None:
@@ -106,6 +110,9 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
     """
     domain_data = hass.data.setdefault(DOMAIN, {})
     if domain_data.get(DATA_FRONTEND_REGISTERED):
+        if not domain_data.get(DATA_RESOURCE_REGISTERED):
+            await _async_register_resource(hass)
+            domain_data[DATA_RESOURCE_REGISTERED] = True
         return
 
     try:
@@ -130,3 +137,4 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
     await _async_register_resource(hass)
 
     domain_data[DATA_FRONTEND_REGISTERED] = True
+    domain_data[DATA_RESOURCE_REGISTERED] = True

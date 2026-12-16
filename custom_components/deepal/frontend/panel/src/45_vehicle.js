@@ -1,5 +1,5 @@
 // Shared vehicle rendering used by the dashboard card:
-// the layered status picture, the state chips and the pointer-freeze helper
+// the layered status picture and the pointer-freeze helper
 // that keeps clicks reliable while states update.
 
 /**
@@ -17,7 +17,9 @@ function installPointerFreeze(element) {
   element._releasePointer = () => {
     if (!element._pointerDown) return;
     element._pointerDown = false;
-    if (element._renderPending) {
+    if (element._flushPendingRender) {
+      element._flushPendingRender();
+    } else if (element._renderPending) {
       element._renderPending = false;
       element._render();
     }
@@ -37,7 +39,8 @@ function installPointerFreeze(element) {
     element._pointerDown = false;
     element._renderPending = false;
   };
-  element._attachPointerFreeze();
+  // The window handlers are attached by connectedCallback only, so an element
+  // that is created but never connected leaves nothing behind.
 }
 
 /** Language of a standalone element (no hass yet), for the card picker. */
@@ -190,7 +193,7 @@ function vehicleHeroHtml(vehicle) {
   return "";
 }
 
-/** Locked state used by the hero chip and the lock control. */
+/** Locked state used by the hero status line and the lock control. */
 function lockStateFor(hass, vehicle) {
   const lockId = entityFor(vehicle, "lock", "doors");
   const lockState = lockId ? stateFor(hass, lockId) : null;

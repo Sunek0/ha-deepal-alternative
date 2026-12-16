@@ -211,6 +211,20 @@ async def test_unregister_removes_only_our_resource() -> None:
 
 
 @pytest.mark.asyncio
+async def test_resource_is_registered_again_after_the_last_entry_is_removed() -> None:
+    hass = _fake_hass()
+    resources = hass.data[LOVELACE_DATA].resources
+
+    await frontend_module.async_register_frontend(hass)
+    await frontend_module.async_unregister_frontend(hass)
+    assert resources.items == []
+    await frontend_module.async_register_frontend(hass)
+
+    assert [item["url"] for item in resources.items] == [f"{FRONTEND_JS_URL}?v={VERSION}"]
+    assert hass.http.attempts == 1
+
+
+@pytest.mark.asyncio
 async def test_already_registered_path_is_not_an_error() -> None:
     hass = _fake_hass(http_error=RuntimeError("already registered"))
 
@@ -306,6 +320,7 @@ def test_bundle_has_the_configurable_hero_and_sections() -> None:
         "_sectionDiagnostics",
         "hero_style",
         "hero_show",
+        "hero_model_brand",
         "CARD_SECTIONS",
         "settings-change",
     ]:
@@ -381,8 +396,8 @@ def test_main_screen_consolidates_status_and_seats() -> None:
     assert 'this._t("status")' in card
 
 
-def test_tires_use_text_over_the_wheels_and_climate_drops_inside_temperature() -> None:
-    """Tyres are text annotations over the wheels; climate keeps humidity only."""
+def test_tires_use_text_over_the_wheels_and_the_dial_shows_inside_temperature() -> None:
+    """Tyres are text annotations over the wheels; the climate dial shows the inside temperature."""
     dialog = (SRC / "65_modal.js").read_text(encoding="utf-8")
     card = (SRC / "70_card.js").read_text(encoding="utf-8")
     climate = (SRC / "61_climate.js").read_text(encoding="utf-8")
@@ -395,10 +410,14 @@ def test_tires_use_text_over_the_wheels_and_climate_drops_inside_temperature() -
     assert "tire-text-grid" in dialog
     assert "tyresTabHtml(this, vehicle)" in card
     assert ".tire-annotation" in styles
-    assert "inside_temperature" not in dialog
-    assert "inside_temperature" not in climate
-    assert "cabin_humidity" in dialog
-    assert "cabin_humidity" in climate
+    # The inline section and the dialog share one dial, which reads the inside temperature.
+    assert "climateDialHtml" in climate
+    assert "climateDialHtml(card, vehicle, on)" in dialog
+    assert 'class="segmented">' not in dialog
+    assert 'entityFor(vehicle, "sensor", "inside_temperature")' in climate
+    # Neither climate surface shows the humidity box.
+    assert "cabin_humidity" not in dialog
+    assert "cabin_humidity" not in climate
 
 
 def test_sensor_settings_filter_and_labels() -> None:
@@ -749,6 +768,16 @@ def _mobile_styles() -> str:
     return styles.split(MOBILE_QUERY, 1)[1].split(":host([narrow])", 1)[0]
 
 
+def test_settings_tabs_wrap_without_horizontal_scroll() -> None:
+    """The settings modal wraps its tab pills instead of showing a scrollbar."""
+    styles = (SRC / "30_styles.js").read_text(encoding="utf-8")
+
+    rule = styles.split("\n.settings-tabs {", 1)[1].split("}", 1)[0]
+    assert "flex-wrap: wrap;" in rule
+    assert "overflow-x" not in rule
+    assert "scrollbar-width" not in rule
+
+
 def test_settings_sheet_keeps_clear_of_the_safe_areas() -> None:
     """The full-screen sheet pads its header and body by the device insets."""
     mobile = _mobile_styles()
@@ -828,3 +857,45 @@ def test_generated_bundle_is_up_to_date() -> None:
     )
 
     assert result.returncode == 0, (result.stdout + result.stderr).strip()
+
+
+def _rule(styles: str, selector: str) -> str:
+    """Return the declarations of the first top-level rule whose selector list is ``selector``."""
+    match = re.search(r"(?m)^" + re.escape(selector) + r"\s*\{([^}]*)\}", styles)
+    assert match, f"no rule for {selector}"
+    return match.group(1)
+
+
+def test_surfaces_share_the_panel_tokens_and_keep_the_pinned_settings_strings() -> None:
+    styles = (SRC / "30_styles.js").read_text(encoding="utf-8")
+
+    for token in ("--dp-panel-bg:", "--dp-scrim:", "--dp-shadow-panel:", "--dp-c-heat:"):
+        assert styles.count(token) >= 1
+    light = styles[styles.index(':host([data-scheme="light"]) {') :]
+    light = light[: light.index("}")]
+    assert {"--dp-scrim", "--dp-shadow-panel", "--dp-c-heat"} <= set(re.findall(r"--dp-[\w-]+(?=:)", light))
+    for selector in (".modal-panel", ".settings-panel", ".confirm-box"):
+        rule = _rule(styles, selector)
+        assert "var(--dp-panel-bg)" in rule and "var(--dp-shadow-panel)" in rule, selector
+    for selector in (".modal-sheet", ".settings-sheet", ".confirm-sheet"):
+        assert "var(--dp-scrim)" in _rule(styles, selector), selector
+    assert "var(--dp-panel-bg)" in _rule(styles, ".card-root")
+    # Pinned by older tests: the dismissal and touch-size contract of the settings.
+    assert "width: 36px;" in _rule(styles, ".settings-close")
+    assert "width: 44px;" in styles and "height: 44px;" in styles
+    assert "pointer-events: auto;" in _rule(styles, ".settings-panel")
+    # No expensive blur on the large surfaces (only the small hero capsule may blur).
+    for selector in (".card-root", ".modal-panel", ".settings-panel", ".confirm-box", ".modal-sheet"):
+        assert "backdrop-filter" not in _rule(styles, selector), selector
+
+
+def test_confirm_and_toast_use_the_tones_and_keep_their_hooks() -> None:
+    styles = (SRC / "30_styles.js").read_text(encoding="utf-8")
+    card = (SRC / "70_card.js").read_text(encoding="utf-8")
+
+    assert "--c: var(--dp-c-bad)" in _rule(styles, ".confirm-actions .go")
+    assert "--c: var(--dp-c-ok)" in _rule(styles, ".card-toast.ok")
+    assert "--c: var(--dp-c-bad)" in _rule(styles, ".card-toast.warn")
+    assert "rgba(185, 28, 28" not in styles and "rgba(5, 150, 105" not in styles
+    assert "card-toast" in card
+    assert 'data-action="confirm-yes"' in card and 'data-action="confirm-no"' in card

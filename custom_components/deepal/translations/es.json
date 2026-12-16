@@ -40,7 +40,7 @@
       "message": "El comando de Deepal falló con el código de resultado {code}: {message} (el vehículo no aceptó el comando; puede estar desconectado u ocupado, inténtalo de nuevo cuando esté despierto)"
     },
     "invalid_charge_schedule_time": {
-      "message": "Hora de carga no válida {value!r}; usa HH:MM o HHMM."
+      "message": "Hora de carga no válida {value}; usa HH:MM o HHMM."
     },
     "charge_schedule_no_target": {
       "message": "Ningún vehículo Deepal coincide con el destino del servicio."
@@ -59,6 +59,15 @@
     },
     "charge_schedule_set_outside_off": {
       "message": "No se pudo desactivar el programa de carga: se configuró en la app Deepal o en el coche, y el coche no acepta cambiarlo desde Home Assistant. Desactívalo en la app o en el coche."
+    },
+    "charge_schedule_off_failed": {
+      "message": "No se pudo desactivar el programa de carga: {error}"
+    },
+    "charge_schedule_off_still_active": {
+      "message": "No se pudo desactivar el programa de carga: el coche sigue mostrando activo el plan o los planes {plans}."
+    },
+    "charge_schedule_off_unconfirmed": {
+      "message": "Se envió la desactivación del programa de carga, pero no se pudo leer la lista de planes del coche para confirmarla. Vuelve a comprobar el programa dentro de unos minutos."
     },
     "tlv_probe_unavailable": {
       "message": "La prueba de conexión en tiempo real solo está disponible para vehículos TLV con una sesión de cuenta."
@@ -245,6 +254,8 @@
     "error": {
       "invalid_pin": "El PIN de control no es válido para esta cuenta.",
       "pin_rate_limited": "No quedan intentos de PIN; espera antes de volver a intentarlo.",
+      "cannot_connect": "No se pudo contactar con la API de Changan Deepal para comprobar el PIN. Inténtalo de nuevo más tarde.",
+      "session_expired": "La sesión de la cuenta ha caducado y no se pudo comprobar el PIN. Espera a que la integración la renueve o vuelve a autenticar la entrada e inténtalo de nuevo.",
       "confirm_delete": "Marca «Confirmar borrado» para borrar los archivos de diagnóstico.",
       "no_diagnostics_file": "Todavía no hay ningún archivo que descargar.",
       "diagnostics_action_failed": "No se pudo completar la acción de diagnóstico. Revisa el log de Home Assistant."

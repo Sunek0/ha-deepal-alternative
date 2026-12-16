@@ -40,6 +40,93 @@ async def test_sda_client_timeout_defaults_to_30_seconds():
     await client.close()
 
 
+def test_sda_client_rejects_a_timeout_override():
+    with pytest.raises(TypeError):
+        DeepalClient(access_token="test_token_123", timeout=5.0)
+
+
+def test_sda_client_timeout_is_read_only():
+    client = DeepalClient(access_token="test_token_123")
+    with pytest.raises(AttributeError):
+        client.timeout = 5.0
+    assert client.timeout == 30.0
+
+
+@pytest.mark.asyncio
+async def test_sda_managed_http_client_is_created_lazily():
+    client = DeepalClient(access_token="test_token_123")
+    assert client._client is None
+
+    http_client = await client._http_client()
+    assert isinstance(http_client, httpx.AsyncClient)
+    assert await client._http_client() is http_client
+
+    await client.close()
+    assert http_client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_sda_managed_http_client_is_created_in_a_worker_thread(monkeypatch):
+    import asyncio
+    import threading
+
+    import deepal.client as client_module
+
+    loop_thread = threading.get_ident()
+    created_in = {}
+    real_client = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        created_in["thread"] = threading.get_ident()
+        created_in["timeout"] = kwargs.get("timeout")
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", factory)
+    client = DeepalClient(access_token="test_token_123")
+    assert "thread" not in created_in
+    await client._http_client()
+    await client.close()
+
+    assert created_in["thread"] != loop_thread
+    assert created_in["timeout"] == 30.0
+    assert asyncio.get_running_loop() is not None
+
+
+@pytest.mark.asyncio
+async def test_sda_first_request_creates_the_managed_client(monkeypatch):
+    import deepal.client as client_module
+
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        return httpx.Response(200, json={"success": True, "code": "0", "data": []})
+
+    real_client = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        created = real_client(*args, **kwargs)
+        captured["client"] = created
+        return created
+
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", factory)
+    client = DeepalClient(access_token="test_token_123")
+    assert client._client is None
+    try:
+        await client.get_vehicles()
+        assert client._client is captured["client"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_sda_close_without_requests_is_a_noop():
+    client = DeepalClient(access_token="test_token_123")
+    await client.close()
+    assert client._client is None
+
+
 @pytest.mark.asyncio
 async def test_sda_get_vehicles_skips_entries_without_an_id():
     def handler(request: httpx.Request) -> httpx.Response:
@@ -65,6 +152,7 @@ async def test_sda_get_vehicles_skips_entries_without_an_id():
         await http_client.aclose()
 
     assert [vehicle.car_id for vehicle in vehicles] == ["car-1"]
+    assert vehicles[0].series_name is None
 
 
 @pytest.mark.asyncio
@@ -136,6 +224,7 @@ def test_vehicle_model():
     assert v.car_id == "12345"
     assert v.vin == "LS5AXXXXX123456"
     assert v.series_name == "Deepal S05 Max"
+    assert Vehicle(car_id="12345", vin="LS5AXXXXX123456").series_name is None
 
 
 def test_vehicle_condition_parsing():
@@ -613,3 +702,216 @@ async def test_sda_unauthenticated_business_errors_stay_api_errors():
         await http_client.aclose()
 
     assert err.value.code == 40005
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 429])
+async def test_sda_json_error_bodies_are_captured_as_objects(status):
+    from deepal.redact import redact_for_log
+
+    events: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"car_num": "TEST-PLATE-1", "code": 1})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = DeepalClient(
+        access_token="test_token_123", httpx_client=http_client, on_exchange=events.append
+    )
+    try:
+        with pytest.raises((DeepalAuthError, DeepalRateLimitError)):
+            await client.get_vehicles()
+    finally:
+        await client.close()
+        await http_client.aclose()
+
+    assert events[-1]["response"] == {"car_num": "TEST-PLATE-1", "code": 1}
+    assert "TEST-PLATE-1" not in json.dumps(redact_for_log(events[-1]))
+
+
+@pytest.mark.asyncio
+async def test_sda_rest_events_carry_a_correlation_id():
+    events: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": 200, "data": []})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = DeepalClient(
+        access_token="test_token_123", httpx_client=http_client, on_exchange=events.append
+    )
+    try:
+        await client.get_vehicles()
+        await client.get_vehicles()
+    finally:
+        await client.close()
+        await http_client.aclose()
+
+    ids = [event["exchange_id"] for event in events]
+    assert all(isinstance(value, str) and value for value in ids)
+    assert len(set(ids)) == 2
+
+
+# --- harden-sdk-requests-and-redaction: SDA payload hardening -------------
+
+
+async def _sda_call(handler, call, **client_kwargs):
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = DeepalClient(httpx_client=http_client, **client_kwargs)
+    try:
+        return await call(client)
+    finally:
+        await client.close()
+        await http_client.aclose()
+
+
+def _condition_handler(data):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=json.dumps(data).encode())
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [{"code": 200, "data": None}, {"code": 200, "data": [1, 2]}, {"code": 200}, []],
+    ids=["null-data", "list-data", "no-data", "list-body"],
+)
+async def test_sda_condition_tolerates_an_unusable_payload(body):
+    condition = await _sda_call(
+        _condition_handler(body),
+        lambda client: client.get_vehicle_condition("car-1"),
+        access_token="test_token_123",
+    )
+
+    assert condition.car_id == "car-1"
+    assert condition.battery.soc_percentage is None
+
+
+@pytest.mark.asyncio
+async def test_sda_error_status_with_a_list_body_is_an_api_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json=["bad"])
+
+    with pytest.raises(DeepalAPIError) as err:
+        await _sda_call(
+            handler,
+            lambda client: client.get_vehicle_condition("car-1"),
+            access_token="test_token_123",
+        )
+    assert err.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("raw", "expected"), [("--", None), ("22.5", 22.5), (21, 21.0)])
+async def test_sda_condition_parses_the_target_temperature(raw, expected):
+    condition = await _sda_call(
+        _condition_handler({"code": 200, "data": {"AcTargetTemp": raw}}),
+        lambda client: client.get_vehicle_condition("car-1"),
+        access_token="test_token_123",
+    )
+
+    assert condition.climate.target_temperature_c == expected
+
+
+@pytest.mark.asyncio
+async def test_sda_condition_keeps_zero_readings():
+    condition = await _sda_call(
+        _condition_handler(
+            {
+                "code": 200,
+                "data": {
+                    "BatterySoc": 0,
+                    "battery_level": 55,
+                    "RemainingRange": 0,
+                    "battery_range": 300,
+                    "CdcTotMilg": 0,
+                    "total_odometer": 1000,
+                },
+            }
+        ),
+        lambda client: client.get_vehicle_condition("car-1"),
+        access_token="test_token_123",
+    )
+
+    assert condition.battery.soc_percentage == 0
+    assert condition.battery.remaining_range_km == 0
+    assert condition.total_odometer_km == 0.0
+
+
+@pytest.mark.asyncio
+async def test_sda_condition_reads_string_flags():
+    condition = await _sda_call(
+        _condition_handler(
+            {
+                "code": 200,
+                "data": {
+                    "ChargerPlugged": "0",
+                    "DoorsLocked": "0",
+                    "DoorFLOpen": "1",
+                    "DoorFROpen": "0",
+                    "TrunkOpen": True,
+                    "HoodOpen": False,
+                    "AcPowerOn": "0",
+                },
+            }
+        ),
+        lambda client: client.get_vehicle_condition("car-1"),
+        access_token="test_token_123",
+    )
+
+    assert condition.battery.charger_connected is False
+    assert condition.doors.locked is False
+    assert condition.doors.driver_door_open is True
+    assert condition.doors.passenger_door_open is False
+    assert condition.doors.trunk_open is True
+    assert condition.doors.hood_open is False
+    assert condition.climate.power_on is False
+
+
+@pytest.mark.asyncio
+async def test_sda_login_without_data_raises_an_auth_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": 200, "data": None})
+
+    with pytest.raises(DeepalAuthError):
+        await _sda_call(handler, lambda client: client.login_with_code("+34000000000", "1234"))
+
+
+@pytest.mark.asyncio
+async def test_sda_login_accepts_numeric_ids():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"code": 200, "data": {"token": "test_token_123", "user_id": 42, "expires_in": "3600"}},
+        )
+
+    token = await _sda_call(handler, lambda client: client.login_with_code("+34000000000", "1234"))
+
+    assert token.user_id == "42"
+    assert token.expires_in == 3600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["request_sms_code", "login_with_code"])
+async def test_sda_login_calls_omit_the_session_header(method):
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["header"] = request.headers.get("X-VCS-User-Token")
+        return httpx.Response(200, json={"code": 200, "data": {"token": "test_token_new"}})
+
+    async def call(client):
+        if method == "request_sms_code":
+            return await client.request_sms_code("+34000000000")
+        return await client.login_with_code("+34000000000", "1234")
+
+    await _sda_call(handler, call, access_token="test_token_old")
+
+    assert seen["header"] is None
+
+
+@pytest.mark.parametrize("value", ["inf", "Infinity", "nan", "1e999"])
+def test_parse_retry_after_rejects_non_finite_values(value):
+    assert parse_retry_after(value) is None

@@ -10,6 +10,7 @@ import pytest
 
 pytest.importorskip("homeassistant")
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.deepal import charge_schedule, services
@@ -148,6 +149,9 @@ class FakeCoordinator:
     def async_set_updated_data(self, data) -> None:
         self.data = data
 
+    def _publish(self, data) -> None:
+        self.data = data
+
     async def async_execute_command(self, car_id, send_command, **kwargs):
         self.commands.append(await send_command())
         self.execute_kwargs.append({"car_id": car_id, **kwargs})
@@ -231,7 +235,9 @@ def _hass(vehicle, condition, client):
     coordinator.client = client
     client.fresh_condition = condition
     runtime = DeepalRuntimeData(client=client, coordinator=coordinator)
-    entry = SimpleNamespace(entry_id="entry-1", runtime_data=runtime)
+    entry = SimpleNamespace(
+        entry_id="entry-1", runtime_data=runtime, state=ConfigEntryState.LOADED
+    )
     hass = SimpleNamespace(
         config=SimpleNamespace(time_zone="Europe/Madrid"),
         config_entries=SimpleNamespace(async_entries=lambda domain: [entry]),
@@ -1123,3 +1129,119 @@ async def test_s05_plan_needs_the_app_minimum_of_30_minutes(model, start, end, o
         assert excinfo.value.translation_key == "charge_schedule_too_short"
         assert excinfo.value.translation_placeholders["start"] == f"{start[:2]}:{start[2:]}"
         assert client.added == []
+
+
+@pytest.mark.asyncio
+async def test_unquoted_yaml_time_is_rejected_and_nothing_is_sent() -> None:
+    # Home Assistant's YAML loader reads an unquoted 22:00 as the integer 1320
+    # (sexagesimal), which used to be accepted as 13:20.
+    client = FakeClient()
+    hass, coordinator = _hass(_vehicle(PHEV), _condition([PLACEHOLDER]), client)
+    data = services.SET_CHARGE_SCHEDULE_SCHEMA(
+        {"start_time": 1320, "end_time": "23:00"}
+    )
+
+    with pytest.raises(ServiceValidationError) as excinfo:
+        await services._async_handle_set_charge_schedule(_call(hass, **data))
+
+    assert excinfo.value.translation_key == "invalid_charge_schedule_time"
+    assert excinfo.value.translation_placeholders == {"value": "1320"}
+    assert coordinator.commands == []
+    assert client.added == client.deleted == []
+
+
+@pytest.mark.parametrize("value", [1320, 13.5, ["22:00"], None])
+def test_non_string_times_are_rejected(value) -> None:
+    with pytest.raises(ServiceValidationError) as excinfo:
+        services._normalize_time(value)
+
+    assert excinfo.value.translation_key == "invalid_charge_schedule_time"
+
+
+def test_quoted_times_are_still_accepted() -> None:
+    assert services._normalize_time("22:00") == "2200"
+    assert services._normalize_time("0130") == "0130"
+    assert services._normalize_time(" 01:30 ") == "0130"
+
+
+@pytest.mark.asyncio
+async def test_service_ignores_an_entry_that_is_not_loaded() -> None:
+    client = FakeClient()
+    hass, coordinator = _hass(_vehicle(PHEV), _condition([PLACEHOLDER]), client)
+    # Home Assistant keeps runtime_data after a failed setup (SETUP_RETRY).
+    hass.config_entries.async_entries("deepal")[0].state = ConfigEntryState.SETUP_RETRY
+
+    with pytest.raises(ServiceValidationError) as excinfo:
+        await services._async_handle_set_charge_schedule(
+            _call(hass, start_time="0100", end_time="0200", enabled=True)
+        )
+
+    assert excinfo.value.translation_key == "charge_schedule_no_target"
+    assert coordinator.commands == []
+
+
+@pytest.mark.asyncio
+async def test_phev_off_is_not_confirmed_when_the_plans_cannot_be_reread() -> None:
+    client = FakeClient()
+    condition = _condition([_real_plan(), PLACEHOLDER])
+    hass, coordinator = _hass(_vehicle(PHEV), condition, client)
+    # The first read finds the plan; every read after the delete fails.
+    client.fresh_sequence = [condition, None]
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await services._async_handle_set_charge_schedule(
+            _call(hass, start_time="0100", end_time="0200", enabled=False)
+        )
+
+    assert excinfo.value.translation_domain == "deepal"
+    assert excinfo.value.translation_key == "charge_schedule_off_unconfirmed"
+    assert client.deleted == [("car-1", OLD_PLAN)]
+    assert client.added == []
+
+
+@pytest.mark.asyncio
+async def test_phev_off_errors_are_translated() -> None:
+    client = FakeClient()
+    condition = _condition([_real_plan(), PLACEHOLDER])
+    hass, _ = _hass(_vehicle(PHEV), condition, client)
+    client.fresh_sequence = [condition]  # the car keeps listing the plan
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await services._async_handle_set_charge_schedule(
+            _call(hass, start_time="0100", end_time="0200", enabled=False)
+        )
+
+    assert excinfo.value.translation_key == "charge_schedule_off_still_active"
+    assert excinfo.value.translation_placeholders == {"plans": OLD_PLAN}
+
+    client = FakeClient()
+    hass, _ = _hass(_vehicle(PHEV), _condition([_real_plan(), PLACEHOLDER]), client)
+    client.delete_error = DeepalAPIError(
+        "API Error: HW_1_1_01_001 Operation failed", code="HW_1_1_01_001"
+    )
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await services._async_handle_set_charge_schedule(
+            _call(hass, start_time="0100", end_time="0200", enabled=False)
+        )
+
+    assert excinfo.value.translation_key == "charge_schedule_off_failed"
+    assert "HW_1_1_01_001" in excinfo.value.translation_placeholders["error"]
+
+
+@pytest.mark.asyncio
+async def test_other_model_off_failure_is_translated() -> None:
+    client = FakeClient()
+    plans = [{"planId": 7, "isValid": 1, "startTime": "0000", "endTime": "0100"}]
+    _, coordinator = _hass(S07, _condition(plans, plan_id="7"), client)
+    client.validity_error = DeepalAPIError("API Error: validity", code="HW_1_1_01_001")
+    client.delete_error = DeepalAPIError("API Error: delete", code="HW_1_1_01_001")
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await charge_schedule.async_set_charge_schedule(
+            coordinator, S07, "0000", "0100", False, "GMT+02:00"
+        )
+
+    assert excinfo.value.translation_key == "charge_schedule_off_failed"
+    assert "delete" in excinfo.value.translation_placeholders["error"]
+    assert client.added == []

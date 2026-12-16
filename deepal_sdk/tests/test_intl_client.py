@@ -1128,6 +1128,10 @@ async def test_get_vehicles_maps_international_fields():
             "seriesName": "Deepal S05",
             "vehicleImageUrl": "https://img.example/s05.png",
         },
+        {
+            "carId": "test-car-3",
+            "vin": "LS5AXXXXX000000",
+        },
     ]
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1139,7 +1143,7 @@ async def test_get_vehicles_maps_international_fields():
     vehicles = await client.get_vehicles()
     await client.close()
 
-    assert len(vehicles) == 2
+    assert len(vehicles) == 3
     vehicle = vehicles[0]
     assert vehicle.car_id == "test-car-1"
     assert vehicle.vin == "LS5AXXXXX123456"
@@ -1154,6 +1158,7 @@ async def test_get_vehicles_maps_international_fields():
     assert vehicle.protocol_type == "MQTT"
     assert vehicles[1].thumbnail_url == "https://img.example/s05.png"
     assert vehicles[1].car_platform is None
+    assert vehicles[2].series_name is None
 
 
 @pytest.mark.asyncio
@@ -1484,6 +1489,78 @@ async def test_download_vehicle_model_archive_rejects_http_error():
     with pytest.raises(DeepalAPIError, match="HTTP 500"):
         await client.download_vehicle_model_archive("test-car-1", 2)
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_download_vehicle_model_archive_maps_rate_limits():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": {"modelUrl": "https://cdn.example/model.zip"},
+                },
+            )
+        return httpx.Response(
+            429, headers={"Retry-After": "120"}, content=b"slow down"
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalRateLimitError) as err:
+        await client.download_vehicle_model_archive("test-car-1", 2)
+    await client.close()
+
+    assert err.value.retry_after == 120.0
+    assert err.value.status_code == 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_download_vehicle_model_archive_maps_auth_rejections(status):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": {"modelUrl": "https://cdn.example/model.zip"},
+                },
+            )
+        return httpx.Response(status, content=b"no")
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalAuthError):
+        await client.download_vehicle_model_archive("test-car-1", 2)
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_download_vehicle_model_archive_keeps_the_status_on_other_errors():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": {"modelUrl": "https://cdn.example/model.zip"},
+                },
+            )
+        return httpx.Response(404, content=b"missing")
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalAPIError) as err:
+        await client.download_vehicle_model_archive("test-car-1", 2)
+    await client.close()
+
+    assert not isinstance(err.value, (DeepalAuthError, DeepalRateLimitError))
+    assert err.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -2064,6 +2141,18 @@ async def test_http_timeout_defaults_to_30_seconds():
 
     assert client.timeout == 30.0
     await client.close()
+
+
+def test_http_timeout_cannot_be_overridden():
+    with pytest.raises(TypeError):
+        DeepalIntlClient(country="GB", timeout=5.0)
+
+
+def test_http_timeout_is_read_only():
+    client = DeepalIntlClient(country="GB")
+    with pytest.raises(AttributeError):
+        client.timeout = 5.0
+    assert client.timeout == 30.0
 
 
 def test_mqtt_waits_are_independent_of_the_http_timeout():
@@ -7883,7 +7972,7 @@ async def test_open_sda_session_wires_bootstrap_identity_and_topics(monkeypatch)
             port=port,
             device_ids=tuple(device_ids),
             password=password,
-            topics=tuple(topics),
+            topics=tuple(topics("did-tree") if callable(topics) else topics),
             seconds=seconds,
             timeout=timeout,
             keepalive=keepalive,
@@ -7907,8 +7996,10 @@ async def test_open_sda_session_wires_bootstrap_identity_and_topics(monkeypatch)
     assert captured["port"] == 8883
     assert captured["device_ids"] == ("did-ca", "did-tree")
     assert captured["password"] == "sda-token-123"
-    assert "$vdp/did-ca/car-1/server/event" in captured["topics"]
-    assert "$vdp/did-ca/client/loginout" in captured["topics"]
+    # The topics follow the DID the broker accepted, not the first candidate.
+    assert "$vdp/did-tree/car-1/server/event" in captured["topics"]
+    assert "$vdp/did-tree/client/loginout" in captured["topics"]
+    assert not any("did-ca" in topic for topic in captured["topics"])
     assert captured["seconds"] == 0.25
     assert captured["login"] is False
     assert captured["ssl_context"] is not None
@@ -9213,6 +9304,7 @@ async def test_live_session_condition_request_resolves_with_an_async_report(monk
         car_id="car-1",
         request_id="async-report",
         params={
+            **S05_BROKER_PARAMS,
             "latestDate": "2026-11-19T22:00:00Z",
             "soc": 66,
         },
@@ -9703,3 +9795,1027 @@ async def test_live_session_detects_a_competing_client_with_a_doubling_delay(
     assert conflicts[0] == 3
     await session.stop()
     await client.close()
+
+
+# --- harden-mqtt-sessions -------------------------------------------------
+
+
+def _feed_plain_live_report(
+    broker: Any, params: dict[str, Any], *, request_id: str = "push"
+) -> None:
+    broker.reader.feed_data(
+        build_publish_packet(
+            "$vdp/device-did/properties/report",
+            {
+                "r": request_id,
+                "e": 0,
+                "b": {"cid": "car-1"},
+                "sers": [{"service_code": "car_condition", "params": params}],
+            },
+        )
+    )
+
+
+def _install_reconnecting_broker(monkeypatch, broker: _FakeMqttBroker) -> None:
+    """Give every connection a fresh stream on the same fake broker."""
+
+    async def fake_open_connection(host, port, *, ssl=None, server_hostname=None):
+        broker.reader = asyncio.StreamReader()
+        return broker.reader, broker
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+
+
+@pytest.mark.asyncio
+async def test_get_car_function_config_keeps_a_list_tree():
+    calls: list[str] = []
+    nodes = [
+        {
+            "id": "1",
+            "parentId": "0",
+            "applicationFuncCode": "#carCondition",
+            "deviceId": "did-x",
+        }
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"success": True, "code": "0", "data": nodes})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    tree = await client.get_car_function_config("car-1")
+    await client.close()
+
+    assert tree == {"functionList": nodes}
+    assert len(calls) == 1
+    assert sda_condition_plan({"functionConfig": tree}).device_did == "did-x"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get_car_function_config", "get_sda_vehicle_condition"])
+async def test_sda_fallback_loops_stop_on_a_rate_limit(method):
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={"success": False, "code": "CAC_1_1_01_033", "msg": "slow down"},
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalRateLimitError):
+        await getattr(client, method)("car-1")
+    await client.close()
+
+    assert len(paths) == 1
+
+
+@pytest.mark.asyncio
+async def test_open_sda_session_maps_other_rejections_to_a_connection_error(monkeypatch):
+    async def fake_session(host, port, **kwargs):
+        return SdaSessionResult(connected=False, connack_reason=0x88)
+
+    monkeypatch.setattr("deepal.intl.sda_broker_session", fake_session)
+    client = _client(_sda_bootstrap_handler({}))
+    client.access_token = "test_token_123"
+    try:
+        with pytest.raises(DeepalConnectionError) as error:
+            await client.open_sda_session("car-1", seconds=0.1)
+    finally:
+        await client.close()
+
+    assert not isinstance(error.value, DeepalAuthError)
+
+
+@pytest.mark.asyncio
+async def test_open_sda_session_maps_a_broker_close_to_a_connection_error(monkeypatch):
+    async def fake_session(host, port, **kwargs):
+        raise asyncio.IncompleteReadError(b"", 2)
+
+    monkeypatch.setattr("deepal.intl.sda_broker_session", fake_session)
+    client = _client(_sda_bootstrap_handler({}))
+    client.access_token = "test_token_123"
+    try:
+        with pytest.raises(DeepalConnectionError):
+            await client.open_sda_session("car-1", seconds=0.1)
+    finally:
+        await client.close()
+
+
+def test_s05_rest_waiting_for_schedule_reads_as_connected():
+    client = DeepalIntlClient.__new__(DeepalIntlClient)
+    for model_code in ("SC6464AAKBEV", "SC6460AAAA7HEV"):
+        condition = client.parse_condition(
+            {"charge": {"chargeStatus": 8, "chargeConStatus": 3}},
+            "car-1",
+            model_code=model_code,
+        )
+        assert condition.battery.charger_connected is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_params",
+    [
+        {"lastUpdatedTime": float("nan"), "soc": 40},
+        {"lfTyrePressure": 10**400, "soc": 40},
+    ],
+)
+async def test_live_session_survives_an_unparseable_report(monkeypatch, bad_params):
+    broker = _FakeMqttBroker(S05_BROKER_PARAMS)
+    _install_reconnecting_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    pushed: list[Optional[int]] = []
+    session = client.create_mqtt_session(
+        [_live_vehicle()],
+        on_condition=lambda _car, condition: pushed.append(
+            condition.battery.soc_percentage
+        ),
+    )
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    _feed_plain_live_report(broker, bad_params)
+    await asyncio.sleep(0.1)
+    _feed_plain_live_report(broker, {"soc": 41})
+    await _wait_until(lambda: 41 in pushed)
+
+    assert session.stats().connects == 1
+    assert session.is_connected
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_session_survives_a_corrupt_gzip_report(monkeypatch):
+    import gzip
+
+    broker = _FakeMqttBroker(S05_BROKER_PARAMS)
+    _install_reconnecting_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    session = client.create_mqtt_session([_live_vehicle()])
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    from cryptography.hazmat.primitives import padding as sym_padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    compressed = gzip.compress(
+        json.dumps([{"service_code": "car_condition", "params": {"soc": 50}}]).encode()
+    )
+    padder = sym_padding.PKCS7(128).padder()
+    data = padder.update(base64.b64encode(compressed[:-12])) + padder.finalize()
+    encryptor = Cipher(
+        algorithms.AES(broker.secret_key.encode()),
+        modes.CBC(hashlib.md5(b"r1").digest()),
+    ).encryptor()
+    truncated = base64.b64encode(encryptor.update(data) + encryptor.finalize()).decode()
+    broker.reader.feed_data(
+        build_publish_packet(
+            "$vdp/device-did/properties/report",
+            {"r": "r1", "b": {"cid": "car-1"}, "sers": truncated},
+        )
+    )
+    _feed_plain_live_report(broker, {"soc": 41})
+    await _wait_until(lambda: session.stats().pushes >= 1)
+
+    assert session.stats().connects == 1
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_session_acknowledges_a_qos1_payload_that_is_not_json(monkeypatch):
+    from deepal.mqtt import mqtt_remaining_length, mqtt_string
+
+    broker = _FakeMqttBroker(S05_BROKER_PARAMS)
+    _install_reconnecting_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    session = client.create_mqtt_session([_live_vehicle()])
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    body = mqtt_string("$vdp/device-did/properties/report") + b"\x00\x07\x00\x01\x02binary"
+    broker.reader.feed_data(bytes([0x32]) + mqtt_remaining_length(len(body)) + body)
+    await _wait_until(lambda: b"\x40\x04\x00\x07\x00\x00" in broker.writes)
+
+    assert session.is_connected
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_session_drops_an_older_report_after_a_reconnect(monkeypatch):
+    broker = _FakeMqttBroker(S05_BROKER_PARAMS)
+    _install_reconnecting_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    pushed: list[Optional[int]] = []
+    session = client.create_mqtt_session(
+        [_live_vehicle()],
+        on_condition=lambda _car, condition: pushed.append(
+            condition.battery.soc_percentage
+        ),
+        backoff_initial=0.05,
+        backoff_max=0.05,
+    )
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+    _feed_plain_live_report(broker, {"lastUpdatedTime": 2_000_000, "soc": 50})
+    await _wait_until(lambda: pushed == [50])
+
+    broker.reader.feed_eof()
+    await _wait_until(lambda: session.stats().connects == 2 and session.is_connected)
+    _feed_plain_live_report(broker, {"lastUpdatedTime": 1_000_000, "soc": 40})
+    _feed_plain_live_report(broker, {"lastUpdatedTime": 3_000_000, "soc": 60})
+    await _wait_until(lambda: 60 in pushed)
+
+    assert 40 not in pushed
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_session_waits_for_a_snapshot_before_a_push_answers_a_poll(
+    monkeypatch,
+):
+    class _SilentConditionBroker(_FakeMqttBroker):
+        def _on_publish(self, first: int, body: bytes) -> None:
+            if b"properties/get/req" in body:
+                topic, payload, _packet_id = parse_publish(first, body)
+                self.condition_payload = payload
+                return
+            super()._on_publish(first, body)
+
+    broker = _SilentConditionBroker(S05_BROKER_PARAMS)
+    _install_reconnecting_broker(monkeypatch, broker)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    session = client.create_mqtt_session([_live_vehicle()])
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    pending = asyncio.create_task(session.request_condition("car-1", timeout=2.0))
+    await _wait_until(lambda: broker.condition_payload is not None)
+    _feed_live_report(
+        broker, car_id="car-1", request_id="push", params={"driverDoor": 1}
+    )
+    await asyncio.sleep(0.1)
+    assert not pending.done()
+
+    broker._feed_condition_response()
+    condition = await pending
+    assert condition.battery.soc_percentage == 71
+    await session.stop()
+    await client.close()
+
+
+def _two_car_handler():
+    def topics(device: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "msgType": "loginout",
+                "pubTopics": ["$vdp/acct-did/client/loginout"],
+                "subTopics": ["$vdp/acct-did/server/loginout"],
+            },
+            {
+                "msgType": "properties",
+                "pubTopics": [f"$vdp/{device}/properties/get/req"],
+                "subTopics": [
+                    f"$vdp/{device}/properties/get/res",
+                    f"$vdp/{device}/properties/report",
+                ],
+            },
+        ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/getConnConf"):
+            car = json.loads(request.content)["carId"]
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": "0",
+                    "data": _mqtt_config(topicInfos=topics(f"dev-{car}")),
+                },
+            )
+        if path.endswith("/getAuthTokenByUserId"):
+            return httpx.Response(
+                200, json={"success": True, "code": "0", "data": {"authToken": "x"}}
+            )
+        return httpx.Response(200, json={"success": True, "code": "0", "data": {}})
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_live_session_routes_a_response_by_its_pending_request(monkeypatch):
+    from deepal.mqtt import aes_cbc_encrypt as encrypt
+
+    class _TwoCarBroker(_FakeMqttBroker):
+        def write(self, data: bytes) -> None:
+            if data[0] == 0x82:
+                self.writes.append(data)
+                _first, body = _split_mqtt_packet(data)
+                self.reader.feed_data(b"\x90\x04" + body[:2] + b"\x00\x01")
+                return
+            super().write(data)
+
+        def _on_publish(self, first: int, body: bytes) -> None:
+            topic, payload, _packet_id = parse_publish(first, body)
+            if "properties/get/req" in topic:
+                request_id = payload["r"]
+                encrypted = encrypt(
+                    [
+                        {
+                            "service_code": "car_condition",
+                            "params": {**S05_BROKER_PARAMS, "soc": 99},
+                        }
+                    ],
+                    self.secret_key,
+                    request_id,
+                )
+                # No ``cid``; ``did`` is the login DID every car shares.
+                self.reader.feed_data(
+                    build_publish_packet(
+                        topic.replace("/req", "/res"),
+                        {"r": request_id, "did": "acct-did", "rs": encrypted},
+                    )
+                )
+                return
+            super()._on_publish(first, body)
+
+    def vehicle(car_id: str) -> Vehicle:
+        return Vehicle(
+            car_id=car_id,
+            vin="VIN-PLACEHOLDER-1",
+            series_name="S05",
+            model_code="SC6464AAKBEV",
+            protocol_type="MQTT",
+        )
+
+    broker = _TwoCarBroker({})
+    _install_reconnecting_broker(monkeypatch, broker)
+    client = _client(_two_car_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    pushed: list[str] = []
+    session = client.create_mqtt_session(
+        [vehicle("car-1"), vehicle("car-2")],
+        on_condition=lambda car, _condition: pushed.append(car),
+    )
+    await session.start()
+    await _wait_until(lambda: session.is_connected)
+
+    condition = await session.request_condition("car-2", timeout=1.0)
+
+    assert condition.car_id == "car-2"
+    assert condition.battery.soc_percentage == 99
+    assert pushed == []
+    assert session._contexts["car-1"].accumulated == {}
+    await session.stop()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_session_conflict_counts_only_recent_short_sessions(monkeypatch):
+    from deepal.intl_mqtt import _SessionOutcome
+
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    states: list[str] = []
+    session = client.create_mqtt_session(
+        [_live_vehicle()],
+        on_state=lambda state, _details: states.append(state),
+        backoff_initial=0.01,
+        backoff_max=0.02,
+        conflict_delay=0.05,
+    )
+    clock = {"now": 0.0}
+    session._clock = lambda: clock["now"]
+    calls = {"count": 0}
+
+    async def fake_connect():
+        calls["count"] += 1
+        # Short sessions half an hour apart: network drops, not a client.
+        clock["now"] += 1800.0
+        return _SessionOutcome(
+            error=DeepalAPIError("closed"), duration=20.0, connected=True
+        )
+
+    monkeypatch.setattr(session, "_connect_once", fake_connect)
+    await session.start()
+    await _wait_until(lambda: calls["count"] >= 6, timeout=4.0)
+    await session.stop()
+    await client.close()
+
+    assert "conflict" not in states
+
+
+@pytest.mark.asyncio
+async def test_live_session_conflict_after_three_short_sessions_in_the_period(
+    monkeypatch,
+):
+    from deepal.intl_mqtt import _SessionOutcome
+
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    conflicts: list[int] = []
+
+    def on_state(state: str, details: dict[str, Any]) -> None:
+        if state == "conflict":
+            conflicts.append(details["short_lived"])
+
+    session = client.create_mqtt_session(
+        [_live_vehicle()],
+        on_state=on_state,
+        backoff_initial=0.01,
+        backoff_max=0.02,
+        conflict_delay=0.05,
+    )
+    clock = {"now": 0.0}
+    session._clock = lambda: clock["now"]
+
+    async def fake_connect():
+        clock["now"] += 120.0
+        return _SessionOutcome(
+            error=DeepalAPIError("closed"), duration=45.0, connected=True
+        )
+
+    monkeypatch.setattr(session, "_connect_once", fake_connect)
+    await session.start()
+    await _wait_until(lambda: bool(conflicts), timeout=4.0)
+    await session.stop()
+    await client.close()
+
+    assert conflicts[0] == 3
+
+
+@pytest.mark.asyncio
+async def test_one_shot_calls_queue_behind_a_longer_one_shot(monkeypatch):
+    monkeypatch.setattr(intl_module, "MQTT_LIVE_FALLBACK_WAIT", 0.05)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    client.user_id = "test-user-1"
+    order: list[str] = []
+
+    async def slow_condition(vehicle_id, vin=None, *, sda=False):
+        order.append("condition-start")
+        await asyncio.sleep(0.3)
+        order.append("condition-end")
+        raise DeepalAPIError("no condition for the test")
+
+    async def wake(vehicle_id):
+        order.append("wake")
+
+    monkeypatch.setattr(client, "_s05_mqtt_condition_locked", slow_condition)
+    monkeypatch.setattr(client, "_wake_vehicle_oneshot", wake)
+
+    async def read() -> None:
+        with pytest.raises(DeepalAPIError, match="no condition"):
+            await client.s05_mqtt_condition("car-1")
+
+    async def wake_later() -> None:
+        await asyncio.sleep(0.05)
+        await client.wake_vehicle("car-1")
+
+    await asyncio.gather(read(), wake_later())
+    await client.close()
+
+    assert order == ["condition-start", "condition-end", "wake"]
+
+
+@pytest.mark.asyncio
+async def test_one_shot_fails_fast_while_the_live_session_connects(monkeypatch):
+    monkeypatch.setattr(intl_module, "MQTT_LIVE_FALLBACK_WAIT", 0.05)
+    client = _client(_mqtt_http_handler())
+    client.access_token = "test_token_123"
+    await client._live_mqtt_lock.acquire()
+    try:
+        with pytest.raises(DeepalAPIError, match="transport is busy"):
+            await client.wake_vehicle("car-1")
+    finally:
+        client._live_mqtt_lock.release()
+        await client.close()
+    assert client._mqtt_oneshot_lock.locked() is False
+
+
+@pytest.mark.asyncio
+async def test_keepalive_timeout_aborts_the_transport():
+    aborted: list[bool] = []
+
+    class _Transport:
+        def abort(self) -> None:
+            aborted.append(True)
+
+    class _Writer:
+        transport = _Transport()
+
+        def close(self) -> None:
+            raise AssertionError("close() would wait for the silent peer")
+
+    client = _client(_mqtt_http_handler())
+    session = client.create_mqtt_session([_live_vehicle()])
+    session._writer = _Writer()
+    await session._on_keepalive_timeout("PINGRESP not received")
+    session._writer = None
+    await client.close()
+
+    assert aborted == [True]
+
+
+# --- harden-sdk-requests-and-redaction: request path ---------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 429])
+async def test_json_error_bodies_are_captured_as_objects(status):
+    from deepal.redact import redact_for_log
+
+    events: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status, json={"vin": "VIN-PLACEHOLDER-1", "phone": "+34000000000"}
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.on_exchange = events.append
+    with pytest.raises((DeepalAuthError, DeepalRateLimitError)):
+        await client.get_vehicles()
+    await client.close()
+
+    assert events[-1]["response"] == {
+        "vin": "VIN-PLACEHOLDER-1",
+        "phone": "+34000000000",
+    }
+    serialized = json.dumps(redact_for_log(events[-1]))
+    assert "VIN-PLACEHOLDER-1" not in serialized
+    assert "+34000000000" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_text_error_bodies_stay_text():
+    events: list[dict] = []
+    client = _client(lambda request: httpx.Response(403, text="forbidden"))
+    client.access_token = "test_token_123"
+    client.on_exchange = events.append
+    with pytest.raises(DeepalAuthError):
+        await client.get_vehicles()
+    await client.close()
+
+    assert events[-1]["response"] == "forbidden"
+
+
+@pytest.mark.asyncio
+async def test_rest_events_carry_a_correlation_id():
+    events: list[dict] = []
+    client = _client(
+        lambda request: httpx.Response(
+            200, json={"success": True, "code": "0", "data": []}
+        )
+    )
+    client.access_token = "test_token_123"
+    client.on_exchange = events.append
+    await client.get_vehicles()
+    await client.get_vehicles()
+    await client.close()
+
+    ids = [event["exchange_id"] for event in events]
+    assert all(isinstance(value, str) and value for value in ids)
+    assert len(set(ids)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [46000, "46000", "APP_1_1_02_004", "AUTH_EXPIRED"])
+async def test_flagless_auth_codes_raise(code):
+    client = _client(
+        lambda request: httpx.Response(200, json={"code": code, "msg": "token expired"})
+    )
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalAuthError, match="token expired"):
+        await client.get_vehicles()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_flagless_unknown_codes_are_not_errors():
+    client = _client(
+        lambda request: httpx.Response(
+            200, json={"code": "12345", "msg": "ok", "data": [{"carId": "car-1"}]}
+        )
+    )
+    client.access_token = "test_token_123"
+    vehicles = await client.get_vehicles()
+    await client.close()
+
+    assert [vehicle.car_id for vehicle in vehicles] == ["car-1"]
+
+
+@pytest.mark.asyncio
+async def test_non_2xx_body_with_auth_code_raises_auth_error():
+    client = _client(
+        lambda request: httpx.Response(
+            400, json={"code": "APP_1_1_02_004", "msg": "kicked out"}
+        )
+    )
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalAuthError, match="kicked out"):
+        await client.get_vehicles()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_non_2xx_body_keeps_the_gateway_code_and_message():
+    client = _client(
+        lambda request: httpx.Response(400, json={"code": "X_1", "msg": "bad thing"})
+    )
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalAPIError) as err:
+        await client.get_vehicles()
+    await client.close()
+
+    assert not isinstance(err.value, DeepalAuthError)
+    assert err.value.status_code == 400
+    assert err.value.code == "X_1"
+    assert "X_1" in str(err.value) and "bad thing" in str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_non_2xx_body_with_rate_limit_code_is_a_rate_limit():
+    client = _client(
+        lambda request: httpx.Response(
+            502, json={"code": "CAC_1_1_01_033", "msg": "too many"}
+        )
+    )
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalRateLimitError):
+        await client.get_vehicles()
+    await client.close()
+
+
+# --- harden-sdk-requests-and-redaction: PIN-gated commands ---------------
+
+
+def _cached_token_command_handler(counts: dict, first_response: httpx.Response):
+    private_pem, public_key = _login_keypair()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == INTL_GET_SERIAL_NO:
+            return httpx.Response(
+                200,
+                json={"success": True, "data": _encrypted_serial(public_key, "SN123")},
+            )
+        if path in (INTL_GET_SECURITY_CODE_STATUS, INTL_CHECK_CONTROL_CODE):
+            counts["pin"] = counts.get("pin", 0) + 1
+            return httpx.Response(
+                200, json={"success": True, "data": {"rcToken": "fresh-token"}}
+            )
+        counts["command"] = counts.get("command", 0) + 1
+        if counts["command"] == 1:
+            return first_response
+        return httpx.Response(200, json={"success": True, "data": {"commandId": "c2"}})
+
+    return private_pem, handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_response",
+    [
+        httpx.Response(504, text="<html>gateway timeout</html>"),
+        httpx.Response(502, json={"code": "X_1", "msg": "bad gateway"}),
+        httpx.Response(500, json={"success": False, "code": "E_1", "msg": "boom"}),
+        httpx.Response(200, json={"success": False, "msg": "no code"}),
+        httpx.Response(200, text="not json"),
+    ],
+    ids=["504-html", "502-json", "500-coded", "200-codeless", "200-invalid-json"],
+)
+async def test_pin_command_is_not_replayed_without_a_coded_rejection(first_response):
+    counts: dict = {}
+    private_pem, handler = _cached_token_command_handler(counts, first_response)
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    client.rc_token = "cached-token"
+    client.control_pin = "1234"
+
+    with pytest.raises(DeepalAPIError):
+        await client.control_trunk("car-1", True)
+    await client.close()
+
+    assert counts["command"] == 1
+    assert "pin" not in counts
+    assert client.rc_token == "cached-token"
+
+
+@pytest.mark.asyncio
+async def test_pin_command_offline_rejection_is_still_retried():
+    counts: dict = {}
+    private_pem, handler = _cached_token_command_handler(
+        counts,
+        httpx.Response(200, json={"success": False, "code": "TBOX_2001", "msg": "offline"}),
+    )
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    client.rc_token = "cached-token"
+    client.control_pin = "1234"
+
+    assert await client.control_trunk("car-1", True) == "c2"
+    await client.close()
+
+    assert counts["command"] == 2
+    assert client.rc_token == "fresh-token"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_pin_commands_share_one_token_exchange():
+    private_pem, public_key = _login_keypair()
+    bodies: list[tuple[str, str]] = []
+    checks: list[int] = []
+    serials: list[int] = []
+    gate = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.005)
+        path = request.url.path
+        if path == INTL_GET_SERIAL_NO:
+            serials.append(1)
+            if len(serials) == 2:
+                await gate.wait()
+            return httpx.Response(
+                200,
+                json={"success": True, "data": _encrypted_serial(public_key, "SN123")},
+            )
+        if path == INTL_GET_SECURITY_CODE_STATUS:
+            gate.set()
+            await asyncio.sleep(0.05)
+            return httpx.Response(200, json={"success": True, "data": {"retryQuantity": 5}})
+        if path == INTL_CHECK_CONTROL_CODE:
+            checks.append(1)
+            return httpx.Response(
+                200, json={"success": True, "data": {"rcToken": f"rc{len(checks)}"}}
+            )
+        body = json.loads(request.content)
+        bodies.append((body["vehicleId"], body.get("rcToken", "<missing>")))
+        if body.get("rcToken") in (None, "", "cached"):
+            return httpx.Response(
+                200,
+                json={"success": False, "code": "COMMON_1_1_01_008", "msg": "Operation failed"},
+            )
+        return httpx.Response(200, json={"success": True, "data": {"commandId": "c"}})
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    client.private_key_pem = private_pem
+    client.rc_token = "cached"
+    client.control_pin = "1234"
+
+    results = await asyncio.gather(
+        client.control_doors("car-a", False), client.control_doors("car-b", False)
+    )
+    await client.close()
+
+    assert results == ["c", "c"]
+    assert all(token != "<missing>" for _, token in bodies)
+    assert len(checks) == 1
+    assert client.rc_token == "rc1"
+
+
+def test_malformed_serial_raises_a_command_auth_error():
+    client = _client(lambda request: httpx.Response(200, json={}))
+    client.private_key_pem, _ = _login_keypair()
+
+    with pytest.raises(DeepalCommandAuthError):
+        client.decrypt_serial_no("not base64 !!!")
+
+
+@pytest.mark.parametrize("serial", ["", "   ", "SN\x00\x01"])
+def test_unusable_decrypted_serial_raises_a_command_auth_error(serial):
+    client = _client(lambda request: httpx.Response(200, json={}))
+    client.private_key_pem, public_key = _login_keypair()
+
+    with pytest.raises(DeepalCommandAuthError):
+        client.decrypt_serial_no(_encrypted_serial(public_key, serial))
+
+
+# --- harden-sdk-requests-and-redaction: session state --------------------
+
+
+def _refresh_handler(counter: dict, token: str = "test_token_new"):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        counter["requests"] = counter.get("requests", 0) + 1
+        await asyncio.sleep(0)
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"token": token, "refreshToken": "test_refresh_new"}},
+        )
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_late_rejection_of_a_replaced_token_does_not_refresh_again():
+    counter: dict = {}
+    client = _client(_refresh_handler(counter))
+    client.access_token = "test_token_t2"
+    client.refresh_token = "test_refresh_old"
+
+    token = await client.refresh_tokens(force=True, rejected_token="test_token_t1")
+    await client.close()
+
+    assert "requests" not in counter
+    assert token.access_token == "test_token_t2"
+
+
+@pytest.mark.asyncio
+async def test_rejection_of_the_current_token_refreshes():
+    counter: dict = {}
+    client = _client(_refresh_handler(counter))
+    client.access_token = "test_token_t1"
+    client.refresh_token = "test_refresh_old"
+
+    token = await client.refresh_tokens(force=True, rejected_token="test_token_t1")
+    await client.close()
+
+    assert counter["requests"] == 1
+    assert token.access_token == "test_token_new"
+
+
+@pytest.mark.asyncio
+async def test_login_clears_the_previous_account_command_and_mqtt_state():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"token": "test_token_b", "userId": 12345}},
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_a"
+    client.rc_token = "rc-account-a"
+    client._mqtt_token = "mqtt-account-a"
+    client._mqtt_token_expires_at = time.monotonic() + 60
+    client._mqtt_configs["car-a"] = ({"broker": "x"}, time.monotonic() + 60)
+
+    token = await client.login_with_email_code("user@example.invalid", "123456")
+    await client.close()
+
+    assert client.rc_token is None
+    assert client._mqtt_token is None
+    assert client._mqtt_configs == {}
+    assert token.user_id == "12345"
+    assert client.user_id == "12345"
+
+
+@pytest.mark.asyncio
+async def test_refresh_accepts_numeric_ids():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {"token": "test_token_new", "userId": 1, "caUserId": 2, "cacUserId": 3},
+            },
+        )
+
+    client = _client(handler)
+    client.access_token = "test_token_old"
+    client.refresh_token = "test_refresh_old"
+    token = await client.refresh_tokens(force=True)
+    await client.close()
+
+    assert (token.user_id, token.ca_user_id, token.cac_user_id) == ("1", "2", "3")
+
+
+@pytest.mark.asyncio
+async def test_logout_waits_for_an_in_flight_refresh():
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == INTL_REFRESH_TOKEN:
+            await release.wait()
+            return httpx.Response(
+                200, json={"success": True, "data": {"token": "test_token_new"}}
+            )
+        return httpx.Response(200, json={"success": True, "data": None})
+
+    client = _client(handler)
+    client.access_token = "test_token_old"
+    client.refresh_token = "test_refresh_old"
+
+    refresh = asyncio.create_task(client.refresh_tokens(force=True))
+    await asyncio.sleep(0.01)
+    logout = asyncio.create_task(client.logout())
+    await asyncio.sleep(0.01)
+    release.set()
+    await refresh
+    await logout
+    await client.close()
+
+    assert client.access_token is None
+    assert client.refresh_token is None
+
+
+def test_auth_token_repr_hides_tokens():
+    from deepal.models import AuthToken
+
+    token = AuthToken(
+        access_token="test_token_123",
+        refresh_token="test_refresh_123",
+        cac_token="test_cac_123",
+        user_id="user-1",
+    )
+
+    text = repr(token) + str(token)
+    for secret in ("test_token_123", "test_refresh_123", "test_cac_123"):
+        assert secret not in text
+
+
+# --- harden-sdk-requests-and-redaction: logs and input edges --------------
+
+
+@pytest.mark.asyncio
+async def test_unexpected_capabilities_response_is_logged_redacted(caplog):
+    client = _client(
+        lambda request: httpx.Response(
+            200, json={"success": True, "data": {"vin": "VIN-PLACEHOLDER-1"}}
+        )
+    )
+    client.access_token = "test_token_123"
+    with caplog.at_level(logging.DEBUG, logger="deepal_sdk"):
+        assert await client.get_vehicle_capabilities("car-1") is None
+    await client.close()
+
+    assert "VIN-PLACEHOLDER-1" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unexpected_digital_key_response_is_logged_redacted(caplog):
+    client = _client(
+        lambda request: httpx.Response(
+            200, json={"success": True, "data": {"phone": "+34000000000"}}
+        )
+    )
+    client.access_token = "test_token_123"
+    client.user_id = "user-1"
+    with caplog.at_level(logging.DEBUG, logger="deepal_sdk"):
+        assert await client.get_digital_key_support("car-1") is None
+    await client.close()
+
+    assert "+34000000000" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_malformed_model_url_is_an_api_error():
+    client = _client(
+        lambda request: httpx.Response(
+            200, json={"success": True, "data": {"modelUrl": "https://[::1/model.zip"}}
+        )
+    )
+    client.access_token = "test_token_123"
+    with pytest.raises(DeepalAPIError):
+        await client.download_vehicle_model_archive("car-1", 2)
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_model_download_network_error_log_masks_the_vehicle_id(caplog, monkeypatch):
+    async def public(host, resolver=None):
+        return True
+
+    monkeypatch.setattr(intl_module, "_async_host_is_public", public)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"modelUrl": "https://cdn.example/model.zip"}},
+            )
+        raise httpx.ConnectError("boom", request=request)
+
+    client = _client(handler)
+    client.access_token = "test_token_123"
+    with caplog.at_level(logging.ERROR, logger="deepal_sdk"):
+        with pytest.raises(DeepalConnectionError):
+            await client.download_vehicle_model_archive("vehicle-000000000001234", 2)
+    await client.close()
+
+    assert "vehicle-000000000001234" not in caplog.text
+    assert "1234" in caplog.text

@@ -51,7 +51,7 @@ class Vehicle(BaseModel):
     """Deepal Vehicle Summary model."""
     car_id: str = Field(..., description="Unique vehicle ID")
     vin: str = Field(..., description="Vehicle Identification Number (VIN)")
-    series_name: Optional[str] = Field(default="Deepal S05", description="Vehicle series/model name")
+    series_name: Optional[str] = Field(default=None, description="Vehicle series/model name")
     series_code: Optional[str] = Field(default=None, description="Vehicle series code (for example CD701)")
     model_name: Optional[str] = Field(default=None, description="Vehicle model name reported by the API")
     model_code: Optional[str] = Field(default=None, description="Vehicle model code reported by the API")

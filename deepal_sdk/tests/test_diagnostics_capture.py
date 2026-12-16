@@ -1,5 +1,8 @@
 """Tests for the Deepal full diagnostics capture."""
 
+# The imports below must follow ``pytest.importorskip``.
+# ruff: noqa: E402
+
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+pytest.importorskip("homeassistant")
 
 from custom_components.deepal import diagnostics_capture
 from deepal.redact import redact_for_log
@@ -378,7 +383,7 @@ async def test_download_view_includes_capture_segments_and_probe_reports(tmp_pat
     segment = _capture_segment(directory, "20261211-120000-000000")
 
     hass = _FakeHass(tmp_path)
-    response = await DiagnosticsDownloadView(hass).get(None, hass.entry.entry_id)
+    response = await DiagnosticsDownloadView(hass).get(_admin_request(), hass.entry.entry_id)
 
     assert response.headers["Content-Type"] == "application/zip"
     with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
@@ -523,7 +528,7 @@ async def test_download_view_serves_a_single_jsonl_file(tmp_path):
     capture.record(_event(note="download"))
     await capture.async_flush()
 
-    response = await DiagnosticsDownloadView(hass).get(None, hass.entry.entry_id)
+    response = await DiagnosticsDownloadView(hass).get(_admin_request(), hass.entry.entry_id)
     await capture.async_stop()
 
     assert response.headers["Content-Disposition"].startswith(
@@ -546,7 +551,7 @@ async def test_download_view_zips_multiple_files(tmp_path):
     capture.record(_event(note="second"))
     await capture.async_flush()
 
-    response = await DiagnosticsDownloadView(hass).get(None, hass.entry.entry_id)
+    response = await DiagnosticsDownloadView(hass).get(_admin_request(), hass.entry.entry_id)
     await capture.async_stop()
 
     assert response.headers["Content-Type"] == "application/zip"
@@ -572,7 +577,7 @@ async def test_download_bundle_does_not_name_the_entry(tmp_path):
     capture.record(_event(note="second"))
     await capture.async_flush()
 
-    response = await DiagnosticsDownloadView(hass).get(None, hass.entry.entry_id)
+    response = await DiagnosticsDownloadView(hass).get(_admin_request(), hass.entry.entry_id)
     await capture.async_stop()
 
     with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
@@ -586,7 +591,7 @@ async def test_download_bundle_does_not_name_the_entry(tmp_path):
 async def test_download_view_rejects_an_unknown_entry(tmp_path):
     hass = _FakeHass(tmp_path)
     with pytest.raises(web.HTTPNotFound):
-        await DiagnosticsDownloadView(hass).get(None, "unknown-entry")
+        await DiagnosticsDownloadView(hass).get(_admin_request(), "unknown-entry")
 
 
 @pytest.mark.asyncio
@@ -828,6 +833,44 @@ def test_redaction_masks_hardware_and_authorisation_ids():
         assert result["payload"]["t"] == 5
 
 
+def test_capture_masks_the_sda_plate_and_account_ids():
+    event = _event(
+        response={
+            "code": 200,
+            "data": [
+                {
+                    "carId": "car-1",
+                    "car_num": "TEST-PLATE-1",
+                    "car_pic": "https://img.example.invalid/car.png",
+                    "carModelName": "Deepal S07",
+                }
+            ],
+        },
+        refresh={"caUserId": "ca-user-1", "cacUserId": "cac-user-1", "hwId": "hw-1"},
+    )
+
+    result = redact_event(event)
+    serialized = json.dumps(result)
+
+    for value in ("TEST-PLATE-1", "img.example.invalid", "ca-user-1", "cac-user-1", "hw-1"):
+        assert value not in serialized, value
+    assert result["response"]["data"][0]["carModelName"] == "Deepal S07"
+
+
+def test_capture_and_report_mask_command_ids_in_text_and_snake_case():
+    from custom_components.deepal.diagnostics import _redactor
+
+    command_id = "0123456789abcdef0123456789abcdef_1797236670923_1"
+    value = {"error": f"command {command_id} failed", "command_id": command_id}
+    expected = {
+        "error": "command [redacted]_1797236670923_1 failed",
+        "command_id": "[redacted]_1797236670923_1",
+    }
+
+    assert redact_event(value) == expected
+    assert _redactor({})(value) == expected
+
+
 def test_diagnostics_report_masks_hardware_ids():
     from custom_components.deepal.diagnostics import _redactor
 
@@ -842,3 +885,97 @@ def test_diagnostics_report_masks_hardware_ids():
         "commandId": "[redacted]_1797236670923_1",
         "b": {"t": "[redacted]", "mc": "SC6471EAHBEV"},
     }
+
+
+@pytest.mark.asyncio
+async def test_remove_without_a_manager_deletes_the_capture_directory(tmp_path):
+    """An entry that was not loaded in this run still loses its files."""
+    directory = tmp_path / "deepal_diagnostics" / "entry-1"
+    segment = _capture_segment(directory, "20261211-120000-000000")
+    probe = _probe_report(directory)
+    hass = _FakeHass(tmp_path)
+    entry = SimpleNamespace(entry_id="entry-1", options={})
+
+    await diagnostics_capture.async_remove_capture(hass, entry)
+
+    assert not segment.exists()
+    assert not probe.exists()
+    assert not directory.exists()
+
+
+def _admin_request(is_admin: bool = True) -> dict:
+    return {"hass_user": SimpleNamespace(is_admin=is_admin)}
+
+
+@pytest.mark.asyncio
+async def test_download_view_rejects_a_non_administrator(tmp_path):
+    from homeassistant.exceptions import Unauthorized
+
+    directory = tmp_path / "deepal_diagnostics" / "entry-1"
+    _capture_segment(directory, "20261211-120000-000000")
+    hass = _FakeHass(tmp_path)
+
+    with pytest.raises(Unauthorized):
+        await DiagnosticsDownloadView(hass).get(
+            _admin_request(False), hass.entry.entry_id
+        )
+    response = await DiagnosticsDownloadView(hass).get(
+        _admin_request(), hass.entry.entry_id
+    )
+    assert response.headers["Content-Disposition"].startswith("attachment;")
+
+
+def test_download_link_is_signed_for_the_requesting_administrator():
+    """The options form signs inside the admin's request: the issuer is their token."""
+    import base64
+
+    from homeassistant.components.http import KEY_HASS_REFRESH_TOKEN_ID
+    from homeassistant.helpers.http import current_request
+
+    hass = SimpleNamespace(data={})
+    token = current_request.set({KEY_HASS_REFRESH_TOKEN_ID: "admin-refresh-token"})
+    try:
+        url = diagnostics_capture.async_download_url(hass, "entry-1")
+    finally:
+        current_request.reset(token)
+
+    signature = url.split("authSig=", 1)[1]
+    payload = signature.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    assert claims["iss"] == "admin-refresh-token"
+    assert claims["path"].endswith("/entry-1")
+
+
+@pytest.mark.asyncio
+async def test_bundle_and_status_file_work_run_in_a_worker_thread(tmp_path, monkeypatch):
+    import threading
+
+    directory = tmp_path / "deepal_diagnostics" / "entry-1"
+    _capture_segment(directory, "20261211-120000-000000")
+    _capture_segment(directory, "20261211-130000-000000")
+    hass = _FakeHass(tmp_path)
+    loop_thread = threading.current_thread()
+    threads: dict[str, threading.Thread] = {}
+
+    real_zipfile = diagnostics_capture.zipfile.ZipFile
+
+    def recording_zipfile(*args, **kwargs):
+        threads["zip"] = threading.current_thread()
+        return real_zipfile(*args, **kwargs)
+
+    real_stat = Path.stat
+
+    def recording_stat(self, *args, **kwargs):
+        if self.suffix == ".jsonl":
+            threads["stat"] = threading.current_thread()
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(diagnostics_capture.zipfile, "ZipFile", recording_zipfile)
+    monkeypatch.setattr(Path, "stat", recording_stat)
+
+    await DiagnosticsDownloadView(hass).get(_admin_request(), hass.entry.entry_id)
+    status = await DiagnosticsCapture(hass, hass.entry).async_status()
+
+    assert len(status["files"]) == 2
+    assert threads["zip"] is not loop_thread
+    assert threads["stat"] is not loop_thread

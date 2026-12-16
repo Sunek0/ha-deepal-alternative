@@ -19,6 +19,7 @@ import contextlib
 import logging
 import random
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional
@@ -35,9 +36,11 @@ from deepal.mqtt import (
     S07_VOLATILE_KEYS,
     MqttBrokerSettings,
     MqttKeepalive,
+    MqttPacketReader,
     MqttSessionState,
     MqttSessionStats,
     MqttTopics,
+    abort_mqtt_writer,
     build_puback_packet,
     build_publish_packet,
     build_subscribe_packet,
@@ -49,9 +52,9 @@ from deepal.mqtt import (
     is_s07_model,
     new_request_id,
     normalize_condition_params,
-    parse_publish,
+    parse_publish_raw,
     parse_suback,
-    read_packet,
+    publish_json,
     resolve_mqtt_topics,
     s05_report_timestamp,
     topic_device_id,
@@ -70,6 +73,11 @@ RefreshCallback = Callable[[str], Awaitable[bool]]
 #: A failure is a warning again only after a connection this long. A broker that
 #: drops a working session every few minutes is one problem, not many.
 _FAILURE_LOG_RESET_SECONDS = 3600.0
+
+#: A push answers a pending condition request only once the accumulated state
+#: has more keys than this (and a report timestamp), like the one-shot report
+#: wait; a lone delta right after the first connection is not a snapshot.
+_SNAPSHOT_MIN_KEYS = 10
 
 
 def _describe(err: BaseException) -> str:
@@ -143,6 +151,7 @@ class DeepalIntlMqttSession:
         conflict_window: float = 60.0,
         conflict_threshold: int = 3,
         conflict_delay: float = 300.0,
+        conflict_period: float = 600.0,
         stable_after: float = 60.0,
         request_timeout: float = 20.0,
     ) -> None:
@@ -157,6 +166,7 @@ class DeepalIntlMqttSession:
         self._conflict_window = max(0.1, float(conflict_window))
         self._conflict_threshold = max(1, int(conflict_threshold))
         self._conflict_delay = max(1.0, float(conflict_delay))
+        self._conflict_period = max(self._conflict_window, float(conflict_period))
         self._stable_after = max(1.0, float(stable_after))
         self._request_timeout = max(1.0, float(request_timeout))
 
@@ -166,6 +176,9 @@ class DeepalIntlMqttSession:
         # and a field it does not carry must keep the previous value.
         self._accumulated: dict[str, dict[str, Any]] = {}
         self._accumulated_at: dict[str, float] = {}
+        # The last accepted report time per vehicle survives reconnects with
+        # the accumulated state, so an older report cannot overwrite it.
+        self._last_report_timestamps: dict[str, int] = {}
         self._state = MqttSessionState.STOPPED
         self._stats = MqttSessionStats()
         self._task: Optional[asyncio.Task[None]] = None
@@ -173,7 +186,7 @@ class DeepalIntlMqttSession:
         self._connected_event = asyncio.Event()
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
-        self._reader: Optional[asyncio.StreamReader] = None
+        self._reader: Optional[MqttPacketReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._resolved: Optional[MqttTopics] = None
         self._secret_key: Optional[str] = None
@@ -182,7 +195,9 @@ class DeepalIntlMqttSession:
         self._keepalive: Optional[MqttKeepalive] = None
         self._keepalive_task: Optional[asyncio.Task[None]] = None
         self._pending: dict[str, tuple[str, asyncio.Future[Any], str]] = {}
-        self._short_lived = 0
+        #: End times of the short connected sessions within ``conflict_period``.
+        self._short_lived_at: deque[float] = deque()
+        self._clock: Callable[[], float] = time.monotonic
         #: Failures already logged as a warning; see ``_FAILURE_LOG_RESET_SECONDS``.
         self._reported_failures: set[str] = set()
 
@@ -259,6 +274,7 @@ class DeepalIntlMqttSession:
                 await task
         self._accumulated.clear()
         self._accumulated_at.clear()
+        self._last_report_timestamps.clear()
         self._set_state(MqttSessionState.STOPPED)
 
     async def request_condition(
@@ -470,14 +486,11 @@ class DeepalIntlMqttSession:
                 if outcome.connected:
                     auth_retried = False
                 if outcome.duration >= self._stable_after:
-                    self._short_lived = 0
+                    self._short_lived_at.clear()
                     attempt = 0
                 if outcome.duration >= _FAILURE_LOG_RESET_SECONDS:
                     self._reported_failures.clear()
-                if outcome.connected and outcome.duration < self._conflict_window:
-                    self._short_lived += 1
-                elif outcome.connected:
-                    self._short_lived = 0
+                short_lived = self._count_short_lived(outcome)
 
                 if outcome.error is not None:
                     self._stats.last_error = _describe(outcome.error)
@@ -492,18 +505,18 @@ class DeepalIntlMqttSession:
                         _describe(outcome.error),
                     )
 
-                if self._short_lived >= self._conflict_threshold:
+                if short_lived >= self._conflict_threshold:
                     delay = self._conflict_delay
                     self._set_state(
                         MqttSessionState.CONFLICT,
                         retry_in=delay,
-                        short_lived=self._short_lived,
+                        short_lived=short_lived,
                         repeated=not self._record_failure("conflict"),
                     )
                     self._emit_mqtt(
                         "session_conflict",
                         stage="live",
-                        short_lived=self._short_lived,
+                        short_lived=short_lived,
                         retry_in=delay,
                     )
                 else:
@@ -522,6 +535,28 @@ class DeepalIntlMqttSession:
         finally:
             await self._close_current()
             self._set_state(MqttSessionState.STOPPED)
+
+    def _count_short_lived(self, outcome: _SessionOutcome) -> int:
+        """Record a short connected session and count those within the period.
+
+        A connected session shorter than ``conflict_window`` counts; a longer
+        one clears the record. Only the short sessions that ended within the
+        last ``conflict_period`` seconds are counted, so a few network drops
+        spread over hours do not look like a competing client, while one
+        that takes the identity back every 5, 10 and 20 seconds still does.
+        A failed attempt that never connected adds nothing.
+        """
+        now = self._clock()
+        if outcome.connected and outcome.duration < self._conflict_window:
+            self._short_lived_at.append(now)
+        elif outcome.connected:
+            self._short_lived_at.clear()
+        while (
+            self._short_lived_at
+            and now - self._short_lived_at[0] > self._conflict_period
+        ):
+            self._short_lived_at.popleft()
+        return len(self._short_lived_at)
 
     async def _connect_once(self) -> _SessionOutcome:
         contexts = await self._bootstrap_contexts()
@@ -542,6 +577,8 @@ class DeepalIntlMqttSession:
                     vehicle_id=first.vehicle.car_id,
                 )
             )
+            # The keepalive task pings the live session; its reads never do.
+            reader.keepalive = None
             self._reader = reader
             self._writer = writer
             self._resolved = resolved
@@ -664,6 +701,9 @@ class DeepalIntlMqttSession:
                     accumulated=self._accumulated.setdefault(
                         vehicle.car_id, {}
                     ),
+                    last_report_timestamp=self._last_report_timestamps.get(
+                        vehicle.car_id
+                    ),
                 )
             )
         if contexts or len(failures) > 1:
@@ -714,11 +754,9 @@ class DeepalIntlMqttSession:
                     "The live MQTT session was stopped during subscription."
                 )
             try:
-                first, body = await asyncio.wait_for(
-                    read_packet(
-                        self._reader, max_size=settings.maximum_packet_size
-                    ),
-                    timeout=settings.connect_timeout,
+                first, body = await self._reader.read(
+                    settings.connect_timeout,
+                    max_size=settings.maximum_packet_size,
                 )
             except asyncio.TimeoutError as err:
                 raise DeepalAPIError(
@@ -739,18 +777,25 @@ class DeepalIntlMqttSession:
                 break
             if packet_type == 3:
                 try:
-                    topic, payload, packet_id = parse_publish(first, body)
+                    raw = parse_publish_raw(first, body)
                 except ValueError:
                     continue
-                if packet_id is not None:
-                    self._writer.write(build_puback_packet(packet_id))
+                if raw.packet_id is not None:
+                    # Acknowledge before decoding: a QoS 1 message that is
+                    # not JSON must not be redelivered.
+                    self._writer.write(build_puback_packet(raw.packet_id))
                     await self._writer.drain()
-                prefetched.append((topic, payload, packet_id))
+                try:
+                    payload = publish_json(raw)
+                except ValueError:
+                    self._stats.dropped += 1
+                    continue
+                prefetched.append((raw.topic, payload))
                 continue
             if packet_type == 13:
                 continue
-        for topic, payload, _packet_id in prefetched:
-            await self._dispatch(topic, payload)
+        for topic, payload in prefetched:
+            await self._dispatch_guarded(topic, payload)
 
     async def _reader_loop(
         self, settings: MqttBrokerSettings
@@ -759,8 +804,8 @@ class DeepalIntlMqttSession:
             return None
         while not self._stop_event.is_set():
             try:
-                first, body = await read_packet(
-                    self._reader, max_size=settings.maximum_packet_size
+                first, body = await self._reader.read(
+                    max_size=settings.maximum_packet_size
                 )
             except asyncio.CancelledError:
                 raise
@@ -777,20 +822,51 @@ class DeepalIntlMqttSession:
             if packet_type != 3:
                 continue
             try:
-                topic, payload, packet_id = parse_publish(first, body)
+                raw = parse_publish_raw(first, body)
             except ValueError as err:
                 self._stats.dropped += 1
                 logger.debug(
                     "Deepal live MQTT: skipping malformed PUBLISH (%s)", err
                 )
                 continue
-            if packet_id is not None:
+            if raw.packet_id is not None:
+                # Acknowledge before decoding: a QoS 1 message that is not
+                # JSON must not be redelivered.
                 try:
-                    await self._write(build_puback_packet(packet_id))
+                    await self._write(build_puback_packet(raw.packet_id))
                 except (ConnectionError, OSError, RuntimeError) as err:
                     return err
-            await self._dispatch(topic, payload)
+            try:
+                payload = publish_json(raw)
+            except ValueError as err:
+                self._stats.dropped += 1
+                logger.debug(
+                    "Deepal live MQTT: skipping a PUBLISH that is not a JSON "
+                    "object (%s)",
+                    err,
+                )
+                continue
+            await self._dispatch_guarded(raw.topic, payload)
         return None
+
+    async def _dispatch_guarded(
+        self, topic: str, payload: Mapping[str, Any]
+    ) -> None:
+        """Dispatch one message; a message that cannot be processed is dropped.
+
+        An undecodable or unparseable report must not close the connection:
+        the session counts it as dropped, logs it at debug level and keeps
+        reading.
+        """
+        try:
+            await self._dispatch(topic, payload)
+        except Exception as err:  # noqa: BLE001 - one report must not drop the session
+            self._stats.dropped += 1
+            logger.debug(
+                "Deepal live MQTT: dropped a message that could not be "
+                "processed (%s)",
+                _describe(err),
+            )
 
     # ------------------------------------------------------------------
     # Message dispatch
@@ -899,20 +975,43 @@ class DeepalIntlMqttSession:
                     dropped="stale",
                 )
                 return
-            changed = self._accumulate(context, params, model_code)
-            if timestamp is not None and (
-                context.last_report_timestamp is None
-                or timestamp > context.last_report_timestamp
-            ):
-                context.last_report_timestamp = timestamp
+            snapshot = dict(context.accumulated)
+            previous_timestamp = context.last_report_timestamp
+            condition: Optional[VehicleCondition] = None
+            try:
+                changed = self._accumulate(context, params, model_code)
+                if timestamp is not None and (
+                    context.last_report_timestamp is None
+                    or timestamp > context.last_report_timestamp
+                ):
+                    self._set_report_timestamp(context, timestamp)
+                if pending_condition:
+                    # A response to our own condition request is not an
+                    # unsolicited push: resolve the caller without publishing
+                    # a second condition or scheduling an overlay for it.
+                    context.last_response_timestamp = timestamp
+                    self._resolve_condition_request(
+                        pending[1], context, model_code, source="legacy-mqtt"
+                    )
+                elif changed:
+                    condition = self._parse_condition(
+                        context, model_code, source="mqtt-push"
+                    )
+            except Exception:
+                # A report the parser cannot handle must not stay in the
+                # accumulated state, or every later report would fail too.
+                context.accumulated.clear()
+                context.accumulated.update(snapshot)
+                self._set_report_timestamp(context, previous_timestamp)
+                if pending_condition:
+                    self._reject(
+                        pending[1],
+                        DeepalAPIError(
+                            "The live MQTT condition response could not be parsed."
+                        ),
+                    )
+                raise
             if pending_condition:
-                # A response to our own condition request is not an
-                # unsolicited push: resolve the caller without publishing a
-                # second condition or scheduling an overlay for it.
-                context.last_response_timestamp = timestamp
-                self._resolve_condition_request(
-                    pending[1], context, model_code, source="legacy-mqtt"
-                )
                 self._emit_receive(
                     context.vehicle.car_id,
                     topic,
@@ -921,12 +1020,9 @@ class DeepalIntlMqttSession:
                     solicited=True,
                 )
                 return
-            if not changed:
+            if condition is None:
                 self._stats.dropped += 1
                 return
-            condition = self._parse_condition(
-                context, model_code, source="mqtt-push"
-            )
             context.latest_condition = condition
             self._resolve_pending_conditions(context)
             self._emit_receive(
@@ -1012,6 +1108,12 @@ class DeepalIntlMqttSession:
         payload: Mapping[str, Any],
         pending: Optional[tuple[str, asyncio.Future[Any], str]],
     ) -> Optional[_VehicleContext]:
+        # The request id is exact: a response to our own request belongs to
+        # the vehicle that sent it, whatever DIDs the envelope names.
+        if pending is not None:
+            context = self._contexts.get(pending[0])
+            if context is not None:
+                return context
         basic = payload.get("b")
         if isinstance(basic, Mapping):
             car_id = basic.get("cid")
@@ -1020,22 +1122,41 @@ class DeepalIntlMqttSession:
                 # ``cid`` also names the DID on some envelopes.
                 if car_id in self._contexts:
                     return self._contexts[car_id]
-                for context in self._contexts.values():
-                    if car_id in context.dids:
-                        return context
+                context = self._context_for_did(car_id)
+                if context is not None:
+                    return context
         did = payload.get("did")
         if isinstance(did, str):
-            for context in self._contexts.values():
-                if did in context.dids:
-                    return context
+            context = self._context_for_did(did)
+            if context is not None:
+                return context
         topic_did = topic_device_id(topic)
         if topic_did:
-            for context in self._contexts.values():
-                if topic_did in context.dids:
-                    return context
-        if pending is not None:
-            return self._contexts.get(pending[0])
+            return self._context_for_did(topic_did)
         return None
+
+    def _context_for_did(self, did: str) -> Optional[_VehicleContext]:
+        """Return the only vehicle that lists a DID.
+
+        Vehicles share a session only when they share the broker identity,
+        normally the login DID, so that DID is in every vehicle's list. A DID
+        that several vehicles list does not identify one of them.
+        """
+        matches = [
+            context for context in self._contexts.values() if did in context.dids
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def _set_report_timestamp(
+        self, context: _VehicleContext, timestamp: Optional[int]
+    ) -> None:
+        """Store the last accepted report time on the context and the session."""
+        context.last_report_timestamp = timestamp
+        car_id = context.vehicle.car_id
+        if timestamp is None:
+            self._last_report_timestamps.pop(car_id, None)
+        else:
+            self._last_report_timestamps[car_id] = timestamp
 
     def _resolve_condition_request(
         self,
@@ -1052,6 +1173,16 @@ class DeepalIntlMqttSession:
         self._resolve(future, condition)
 
     def _resolve_pending_conditions(self, context: _VehicleContext) -> None:
+        """Answer the vehicle's pending condition requests with a push.
+
+        Only a full accumulated snapshot with a report timestamp qualifies;
+        until then the request keeps waiting for its direct response.
+        """
+        if (
+            len(context.accumulated) <= _SNAPSHOT_MIN_KEYS
+            or context.last_report_timestamp is None
+        ):
+            return
         for request_id, (vehicle_id, future, kind) in list(self._pending.items()):
             if vehicle_id != context.vehicle.car_id or kind != "condition":
                 continue
@@ -1092,8 +1223,11 @@ class DeepalIntlMqttSession:
                 writer = self._writer
                 self._writer = None
             logout = self._logout
+            packets = self._reader
             self._reader = None
             self._connected_event.clear()
+            if packets is not None:
+                packets.close()
             if writer is not None:
                 try:
                     await self.client._close_s05_mqtt(
@@ -1123,7 +1257,9 @@ class DeepalIntlMqttSession:
         self._emit_mqtt("timeout", stage="live_keepalive", reason=reason)
         writer = self._writer
         if writer is not None:
-            writer.close()
+            # The peer stopped answering: abort instead of waiting up to 30 s
+            # for its TLS close while the session still looks connected.
+            abort_mqtt_writer(writer)
 
     def _fail_pending(self, reason: str) -> None:
         for _request_id, (_vehicle_id, future, _kind) in list(

@@ -57,7 +57,7 @@ async def read_condition(client, car_id):
         raise  # let the caller decide how to back off
 ```
 
-- `retry_after` carries the gateway's `Retry-After` value when it sent a positive one, and is
+- `retry_after` carries the gateway's `Retry-After` value when it sent a positive, finite one, and is
   `None` for business rate limits without a wait.
 - A forced refresh is single-flight, so concurrent failures do not storm the gateway.
 - Avoid unbounded retry loops: a second `DeepalAuthError` after a refresh means the session is

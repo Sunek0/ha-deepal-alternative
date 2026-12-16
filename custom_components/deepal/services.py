@@ -6,7 +6,7 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
@@ -29,16 +29,23 @@ SET_CHARGE_SCHEDULE_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_CONFIG_ENTRY_ID): cv.string,
         vol.Optional(ATTR_VEHICLE_ID): cv.string,
-        vol.Required(ATTR_START_TIME): cv.string,
-        vol.Required(ATTR_END_TIME): cv.string,
+        # Validated by _normalize_time: cv.string would turn the integer an
+        # unquoted YAML 22:00 becomes (1320) into a valid-looking "1320".
+        vol.Required(ATTR_START_TIME): object,
+        vol.Required(ATTR_END_TIME): object,
         vol.Optional(ATTR_ENABLED, default=True): cv.boolean,
     }
 )
 
 
 def _normalize_time(value: Any) -> str:
-    """Return the wire ``HHMM`` value or raise a translated validation error."""
-    text = str(value).strip().replace(":", "")
+    """Return the wire ``HHMM`` value or raise a translated validation error.
+
+    Only strings are accepted: Home Assistant's YAML loader reads an unquoted
+    ``22:00`` as the sexagesimal integer 1320, which would otherwise pass as
+    13:20.
+    """
+    text = value.strip().replace(":", "") if isinstance(value, str) else ""
     if len(text) != 4 or not text.isdigit():
         raise ServiceValidationError(
             "Invalid charge schedule time",
@@ -66,7 +73,10 @@ def _resolve_target(
     entries = [
         entry
         for entry in hass.config_entries.async_entries(DOMAIN)
-        if isinstance(getattr(entry, "runtime_data", None), DeepalRuntimeData)
+        # runtime_data survives a failed setup (SETUP_RETRY); only a loaded
+        # entry has a running coordinator.
+        if entry.state is ConfigEntryState.LOADED
+        and isinstance(getattr(entry, "runtime_data", None), DeepalRuntimeData)
         and isinstance(entry.runtime_data.client, DeepalIntlClient)
         and (not entry_id or entry.entry_id == entry_id)
     ]

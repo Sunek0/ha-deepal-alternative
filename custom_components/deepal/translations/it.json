@@ -40,7 +40,7 @@
       "message": "Il comando Deepal non è riuscito con codice risultato {code}: {message} (il veicolo non ha accettato il comando; potrebbe essere offline o occupato, riprova quando è sveglio)"
     },
     "invalid_charge_schedule_time": {
-      "message": "Orario di ricarica non valido {value!r}; usa HH:MM o HHMM."
+      "message": "Orario di ricarica non valido {value}; usa HH:MM o HHMM."
     },
     "charge_schedule_no_target": {
       "message": "Nessun veicolo Deepal corrisponde al target del servizio."
@@ -59,6 +59,15 @@
     },
     "charge_schedule_set_outside_off": {
       "message": "Impossibile disattivare il programma di ricarica: è stato impostato nell'app Deepal o sull'auto, e l'auto non accetta modifiche da Home Assistant. Disattivalo nell'app o sull'auto."
+    },
+    "charge_schedule_off_failed": {
+      "message": "Impossibile disattivare il programma di ricarica: {error}"
+    },
+    "charge_schedule_off_still_active": {
+      "message": "Impossibile disattivare il programma di ricarica: l'auto indica ancora come attivi i piani {plans}."
+    },
+    "charge_schedule_off_unconfirmed": {
+      "message": "La disattivazione del programma di ricarica è stata inviata, ma non è stato possibile leggere l'elenco dei piani dell'auto per confermarla. Ricontrolla il programma tra qualche minuto."
     },
     "tlv_probe_unavailable": {
       "message": "Il test della connessione in tempo reale è disponibile solo per i veicoli TLV con una sessione account."
@@ -245,6 +254,8 @@
     "error": {
       "invalid_pin": "Il PIN di controllo non è valido per questo account.",
       "pin_rate_limited": "Nessun tentativo PIN rimasto; attendi prima di riprovare.",
+      "cannot_connect": "Impossibile raggiungere l'API Changan Deepal per verificare il PIN. Riprova più tardi.",
+      "session_expired": "La sessione dell'account è scaduta, quindi non è stato possibile verificare il PIN. Attendi che l'integrazione la rinnovi o esegui di nuovo l'autenticazione della voce, poi riprova.",
       "confirm_delete": "Seleziona «Conferma eliminazione» per eliminare i file di diagnostica.",
       "no_diagnostics_file": "Non c'è ancora nessun file da scaricare.",
       "diagnostics_action_failed": "Impossibile completare l'azione diagnostica. Controlla il log di Home Assistant."
@@ -279,49 +290,49 @@
         "name": "Pressione pneumatico posteriore destro"
       },
       "seat_heating_level_front_left": {
-        "name": "Riscaldamento sedile livello anteriore sinistro"
+        "name": "Livello riscaldamento sedile anteriore sinistro"
       },
       "seat_heating_level_front_right": {
-        "name": "Riscaldamento sedile livello anteriore destro"
+        "name": "Livello riscaldamento sedile anteriore destro"
       },
       "seat_heating_level_rear_left": {
-        "name": "Riscaldamento sedile livello posteriore sinistro"
+        "name": "Livello riscaldamento sedile posteriore sinistro"
       },
       "seat_heating_level_rear_right": {
-        "name": "Riscaldamento sedile livello posteriore destro"
+        "name": "Livello riscaldamento sedile posteriore destro"
       },
       "seat_ventilation_level_front_left": {
-        "name": "Ventilazione sedile livello anteriore sinistro"
+        "name": "Livello ventilazione sedile anteriore sinistro"
       },
       "seat_ventilation_level_front_right": {
-        "name": "Ventilazione sedile livello anteriore destro"
+        "name": "Livello ventilazione sedile anteriore destro"
       },
       "seat_ventilation_level_rear_left": {
-        "name": "Ventilazione sedile livello posteriore sinistro"
+        "name": "Livello ventilazione sedile posteriore sinistro"
       },
       "seat_ventilation_level_rear_right": {
-        "name": "Ventilazione sedile livello posteriore destro"
+        "name": "Livello ventilazione sedile posteriore destro"
       },
       "speed": {
         "name": "Velocità"
       },
       "inside_temperature": {
-        "name": "Clima temperatura interna"
+        "name": "Temperatura interna"
       },
       "outside_temperature": {
-        "name": "Clima temperatura esterna"
+        "name": "Temperatura esterna"
       },
       "cabin_humidity": {
-        "name": "Clima umidità dell'abitacolo"
+        "name": "Umidità dell'abitacolo"
       },
       "absolute_humidity": {
-        "name": "Clima umidità assoluta"
+        "name": "Umidità assoluta dell'abitacolo"
       },
       "inside_pm25": {
-        "name": "Clima PM2.5 interno"
+        "name": "PM2.5 interno"
       },
       "air_quality_level": {
-        "name": "Clima livello qualità aria"
+        "name": "Livello qualità aria"
       },
       "charge_status": {
         "name": "Stato di ricarica",
@@ -336,7 +347,7 @@
         }
       },
       "charge_mode": {
-        "name": "Ricarica tipo",
+        "name": "Tipo di ricarica",
         "state": {
           "ac": "AC",
           "dc": "DC"
@@ -346,13 +357,13 @@
         "name": "Corrente di ricarica"
       },
       "ac_charge_current": {
-        "name": "Ricarica corrente CA"
+        "name": "Corrente di ricarica CA"
       },
       "dc_charge_current": {
-        "name": "Ricarica corrente CC"
+        "name": "Corrente di ricarica CC"
       },
       "remaining_charge_time": {
-        "name": "Ricarica tempo rimanente"
+        "name": "Tempo di ricarica rimanente"
       },
       "charge_limit": {
         "name": "Limite di ricarica"
@@ -399,7 +410,7 @@
         "name": "Ultimo aggiornamento"
       },
       "remaining_charge_time_formatted": {
-        "name": "Ricarica tempo rimanente (H:MM)"
+        "name": "Tempo di ricarica rimanente (H:MM)"
       },
       "climate_target_temperature": {
         "name": "Temperatura obiettivo climatizzatore"
@@ -414,16 +425,16 @@
         "name": "VIN"
       },
       "window_opening_front_left": {
-        "name": "Finestrino anteriore sinistro apertura"
+        "name": "Apertura finestrino anteriore sinistro"
       },
       "window_opening_front_right": {
-        "name": "Finestrino anteriore destro apertura"
+        "name": "Apertura finestrino anteriore destro"
       },
       "window_opening_rear_left": {
-        "name": "Finestrino posteriore sinistro apertura"
+        "name": "Apertura finestrino posteriore sinistro"
       },
       "window_opening_rear_right": {
-        "name": "Finestrino posteriore destro apertura"
+        "name": "Apertura finestrino posteriore destro"
       },
       "battery_voltage": {
         "name": "Tensione batteria"
@@ -443,10 +454,10 @@
     },
     "binary_sensor": {
       "charger_plugged": {
-        "name": "Ricarica collegata"
+        "name": "Caricatore collegato"
       },
       "doors_lock_state": {
-        "name": "Porta bloccaggio"
+        "name": "Stato bloccaggio porte"
       },
       "tire_alarm_front_left": {
         "name": "Allarme pneumatico anteriore sinistro"
@@ -485,22 +496,22 @@
         "name": "Connessione cloud"
       },
       "high_beam": {
-        "name": "Luci abbaglianti"
+        "name": "Abbaglianti"
       },
       "low_beam": {
-        "name": "Luci anabbaglianti"
+        "name": "Anabbaglianti"
       },
       "position_lamp": {
-        "name": "Luci di posizione"
+        "name": "Luce di posizione"
       },
       "left_turn_signal": {
-        "name": "Luci indicatore sinistro"
+        "name": "Indicatore di direzione sinistro"
       },
       "right_turn_signal": {
-        "name": "Luci indicatore destro"
+        "name": "Indicatore di direzione destro"
       },
       "any_door_open": {
-        "name": "Porta una aperta"
+        "name": "Una porta aperta"
       },
       "door_front_left": {
         "name": "Porta anteriore sinistra"
@@ -521,13 +532,13 @@
         "name": "Cofano"
       },
       "dc_gun_connected": {
-        "name": "Ricarica pistola DC collegata"
+        "name": "Pistola DC collegata"
       },
       "ac_gun_connected": {
-        "name": "Ricarica pistola CA collegata"
+        "name": "Pistola CA collegata"
       },
       "charging": {
-        "name": "Ricarica attiva"
+        "name": "In carica"
       },
       "charge_schedule_enabled": {
         "name": "Programma di ricarica attivo"
@@ -554,10 +565,10 @@
         "name": "Batteria del telecomando scarica"
       },
       "air_recirculation": {
-        "name": "Clima ricircolo dell'aria"
+        "name": "Ricircolo dell'aria"
       },
       "rear_fog_lamp": {
-        "name": "Luci fendinebbia posteriore"
+        "name": "Fendinebbia posteriore"
       },
       "warning_12v_battery": {
         "name": "Spia batteria 12 V"
@@ -639,28 +650,28 @@
         "name": "Limite di ricarica"
       },
       "seat_heating_level_front_left": {
-        "name": "Riscaldamento sedile livello anteriore sinistro"
+        "name": "Livello riscaldamento sedile anteriore sinistro"
       },
       "seat_heating_level_front_right": {
-        "name": "Riscaldamento sedile livello anteriore destro"
+        "name": "Livello riscaldamento sedile anteriore destro"
       },
       "seat_heating_level_rear_left": {
-        "name": "Riscaldamento sedile livello posteriore sinistro"
+        "name": "Livello riscaldamento sedile posteriore sinistro"
       },
       "seat_heating_level_rear_right": {
-        "name": "Riscaldamento sedile livello posteriore destro"
+        "name": "Livello riscaldamento sedile posteriore destro"
       },
       "seat_ventilation_level_front_left": {
-        "name": "Ventilazione sedile livello anteriore sinistro"
+        "name": "Livello ventilazione sedile anteriore sinistro"
       },
       "seat_ventilation_level_front_right": {
-        "name": "Ventilazione sedile livello anteriore destro"
+        "name": "Livello ventilazione sedile anteriore destro"
       },
       "seat_ventilation_level_rear_left": {
-        "name": "Ventilazione sedile livello posteriore sinistro"
+        "name": "Livello ventilazione sedile posteriore sinistro"
       },
       "seat_ventilation_level_rear_right": {
-        "name": "Ventilazione sedile livello posteriore destro"
+        "name": "Livello ventilazione sedile posteriore destro"
       }
     },
     "switch": {

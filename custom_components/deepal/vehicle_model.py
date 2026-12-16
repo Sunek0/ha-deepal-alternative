@@ -2,10 +2,28 @@
 
 from typing import Any
 
+from .const import DEFAULT_MODEL, MODEL_BRAND
 from .deepal.mqtt import is_s05_model, is_s07_model
 
 #: ``vehicle_status`` of a parked car (1 is in use), in REST and MQTT alike.
 VEHICLE_PARKED = 2
+
+
+def display_model_name(series_name: str | None) -> str:
+    """Return the branded model label shown by Home Assistant.
+
+    The international gateway reports short series names such as ``S05`` or
+    ``S07``. Home Assistant shows them as ``Deepal S05`` / ``Deepal S07``; a
+    name that already starts with the brand is kept, and a missing or
+    brand-only series falls back to the default model.
+    """
+    series = (series_name or "").strip()
+    brand = MODEL_BRAND.casefold()
+    if not series or series.casefold() == brand:
+        return DEFAULT_MODEL
+    if series.casefold().startswith(f"{brand} "):
+        return series
+    return f"{MODEL_BRAND} {series}"
 
 
 def normalize_model(*values: str | None) -> str:

@@ -179,6 +179,7 @@ class FakeCoordinator:
         self.hass = hass
         self.data = data or {}
         self.model_assets = model_assets
+        self.vehicles: list = []
 
 
 class FakeModelAssets:
@@ -493,3 +494,31 @@ async def test_proxy_deadline_serves_the_fallback_with_a_hanging_api_image(
     assert image.content == GENERIC_ASSET.read_bytes()
     assert image.content_type == SVG_CONTENT_TYPE
     assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_image_requests_share_one_fetch() -> None:
+    client = FakeHttpClient(response=FakeResponse(), delay=0.05)
+    entity = _entity(client, _vehicle(thumbnail_url=API_IMAGE_URL))
+
+    first, second = await asyncio.gather(entity.async_image(), entity.async_image())
+
+    assert first == API_IMAGE
+    assert second == API_IMAGE
+    assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_image_follows_a_changed_url_in_the_vehicle_list() -> None:
+    client = FakeHttpClient(response=FakeResponse())
+    vehicle = _vehicle(thumbnail_url=API_IMAGE_URL)
+    entity = _entity(client, vehicle)
+    entity.coordinator.vehicles = [vehicle]
+    assert await entity.async_image() == API_IMAGE
+
+    new_url = "https://example.invalid/new-car.png"
+    entity.coordinator.vehicles = [_vehicle(thumbnail_url=new_url)]
+
+    assert entity.image_url == new_url
+    assert await entity.async_image() == API_IMAGE
+    assert [call[0] for call in client.calls] == [API_IMAGE_URL, new_url]

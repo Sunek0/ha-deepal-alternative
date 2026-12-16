@@ -1,31 +1,44 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "deepal-sdk"
 version = "0.1.0"
-description = "Python SDK for Changan Deepal (S05, S07, SL03) Vehicle Telemetry and API"
+description = "Async Python SDK for the Changan Deepal (S05, S07, SL03, L07) connected-vehicle API"
+license = "MIT"
 authors = [
-    { name = "David Barreiro", email = "dbarreiro@example.com" }
+    { name = "sunek0" }
 ]
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.14.2"
 dependencies = [
-    "httpx>=0.25.0",
-    "pydantic>=2.0.0",
-    "cryptography>=41.0.0",
+    "httpx>=0.28.1",
+    "pydantic>=2.14.0",
+    "cryptography>=50.0.2",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0.0",
-    "pytest-asyncio>=0.21.0",
+    "pillow>=13.0.0",
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.4.0",
+    # The official Home Assistant test harness. It pins homeassistant==2026.11.2
+    # and requires Python >=3.14.2, so keep this in lockstep with the `ha` extra
+    # and bump both together when the integration baseline moves.
+    "pytest-homeassistant==2026.11.2",
     "ruff>=0.17.6",
 ]
 ha = [
     "homeassistant>=2026.11.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Sunek0/ha-deepal-alternative"
+Issues = "https://github.com/Sunek0/ha-deepal-alternative/issues"
+
+[tool.setuptools.packages.find]
+include = ["deepal*"]
 
 [tool.pytest.ini_options]
 # The Home Assistant compatibility tests import ``custom_components.deepal.*``,
@@ -33,3 +46,7 @@ ha = [
 # Without it, ``pytest deepal_sdk/tests`` fails to collect those tests while
 # ``python -m pytest`` works by accident, because it adds the working directory.
 pythonpath = [".."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Let Home Assistant install its httpx alias before respx is imported.
+addopts = "-p no:respx"

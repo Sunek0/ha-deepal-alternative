@@ -20,7 +20,7 @@
     "deepal_sdk"
   ],
   "requirements": [
-    "pydantic>=2.0.0"
+    "pydantic>=2.14.0"
   ],
-  "version": "1.9.2-b7"
+  "version": "1.9.2-b8"
 }

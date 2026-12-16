@@ -15,7 +15,10 @@ import pytest
 pytest.importorskip("homeassistant")
 
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
-from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.helpers.update_coordinator import (
+    DataUpdateCoordinator,
+    UpdateFailed,
+)
 
 from custom_components.deepal.charging import (
     ChargingSessionManager,
@@ -158,7 +161,10 @@ class _FakeIntlClient(DeepalIntlClient):
         self, vehicle_id: str, command_id: str
     ) -> CommandResult:
         self.events.append("poll")
-        return self.results.pop(0)
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     async def get_vehicle_capabilities(
         self, vehicle_id: str, vin: str | None = None
@@ -259,7 +265,52 @@ def _coordinator(
         updates.append(new_data)
 
     coordinator.async_set_updated_data = _set_updated_data
+    coordinator._publish = _set_updated_data
     return coordinator, updates
+
+
+def _use_real_refresh_timer(
+    coordinator: DeepalDataUpdateCoordinator,
+) -> asyncio.TimerHandle:
+    """Give a test coordinator Home Assistant's real publication and timer.
+
+    The helper drops the recording publication of ``_coordinator`` and runs the
+    base ``DataUpdateCoordinator`` setup on the running loop, then registers a
+    listener so the refresh timer is scheduled. Returns that timer.
+    """
+    for name in ("async_set_updated_data", "_publish"):
+        coordinator.__dict__.pop(name, None)
+    data = coordinator.data
+    coordinator.hass.loop = asyncio.get_running_loop()
+    coordinator.hass.is_stopping = False
+    coordinator.entry.pref_disable_polling = False
+    coordinator.entry.title = "Deepal"
+    coordinator.entry.async_on_unload = lambda func: None
+    DataUpdateCoordinator.__init__(
+        coordinator,
+        coordinator.hass,
+        logging.getLogger("custom_components.deepal.coordinator"),
+        config_entry=coordinator.entry,
+        name="deepal",
+        update_interval=coordinator.update_interval,
+    )
+    coordinator.data = data
+    coordinator.async_add_listener(lambda: None)
+    return _refresh_timer(coordinator)
+
+
+def _refresh_timer(coordinator: DeepalDataUpdateCoordinator) -> asyncio.TimerHandle:
+    """Return the refresh timer Home Assistant scheduled for the coordinator."""
+    return coordinator._unsub_refresh.__self__
+
+
+async def _fire_refresh_timer(coordinator: DeepalDataUpdateCoordinator) -> None:
+    """Run the scheduled refresh now, as Home Assistant's time helper would."""
+    timer = _refresh_timer(coordinator)
+    assert not timer.cancelled()
+    timer._run()
+    timer.cancel()
+    await asyncio.gather(*coordinator._background_tasks)
 
 
 def _s05_vehicle() -> Vehicle:
@@ -1001,6 +1052,322 @@ async def test_failed_command_restores_optimistic_state():
     assert err.value.translation_placeholders["code"] == "2001"
     assert updates[0]["car-1"].climate.power_on is True
     assert coordinator.data["car-1"].climate.power_on is False
+
+
+def _failed_result() -> CommandResult:
+    return CommandResult(
+        status=CommandResultStatus.FAILED,
+        code=2001,
+        error_message="Operation failed\nError code:TBOX_2001",
+        raw={"resultCode": 2001},
+    )
+
+
+def _turn_climate_on(condition: VehicleCondition) -> VehicleCondition:
+    condition.climate.power_on = True
+    return condition
+
+
+async def _send_command() -> str:
+    return "cmd-1"
+
+
+@pytest.mark.asyncio
+async def test_failed_command_after_a_newer_report_restores_the_field():
+    client = _FakeIntlClient(
+        [
+            CommandResult(status=CommandResultStatus.PENDING, raw={"resultCode": -100}),
+            _failed_result(),
+        ]
+    )
+    # The confirmation read is newer and, like every S05 report, does not
+    # carry the climate state.
+    client.condition_timestamps = [1001]
+    current = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(power_on=False),
+        last_updated_timestamp=1000,
+    )
+    coordinator, updates = _coordinator(client, data={"car-1": current})
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_execute_command(
+            "car-1",
+            _send_command,
+            optimistic_update=_turn_climate_on,
+            timeout=1.0,
+            interval=0.01,
+        )
+
+    assert any(
+        update["car-1"].last_updated_timestamp == 1001 for update in updates
+    )
+    assert coordinator.data["car-1"].last_updated_timestamp == 1001
+    assert coordinator.data["car-1"].climate.power_on is False
+    assert "car-1" not in coordinator._optimistic_holds
+
+    later = VehicleCondition(car_id="car-1", vin="", last_updated_timestamp=1002)
+    await coordinator._async_apply_condition("car-1", later)
+    assert coordinator.data["car-1"].climate.power_on is False
+
+
+@pytest.mark.asyncio
+async def test_failed_command_keeps_the_hold_of_an_earlier_command():
+    client = _FakeIntlClient([_failed_result()])
+    client.condition_timestamps = [1000]
+    shown = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(power_on=False, defrost_on=False),
+        last_updated_timestamp=1000,
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": shown})
+    # An earlier defrost command was accepted and is still held.
+    defrosting = shown.model_copy(deep=True)
+    defrosting.climate.defrost_on = True
+    coordinator._register_optimistic_hold(
+        "car-1", shown.model_dump(), defrosting.model_dump()
+    )
+    coordinator.data = {"car-1": defrosting}
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_execute_command(
+            "car-1",
+            _send_command,
+            optimistic_update=_turn_climate_on,
+            timeout=1.0,
+            interval=0.01,
+        )
+
+    assert coordinator.data["car-1"].climate.power_on is False
+    assert coordinator.data["car-1"].climate.defrost_on is True
+    assert "climate.defrost_on" in coordinator._optimistic_holds["car-1"]
+    assert "climate.power_on" not in coordinator._optimistic_holds["car-1"]
+
+    pre_command = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(power_on=False, defrost_on=False),
+        last_updated_timestamp=1001,
+    )
+    await coordinator._async_apply_condition("car-1", pre_command)
+    assert coordinator.data["car-1"].climate.defrost_on is True
+
+
+@pytest.mark.asyncio
+async def test_failed_command_keeps_a_newer_reported_value():
+    client = _FakeIntlClient(
+        [
+            CommandResult(status=CommandResultStatus.PENDING, raw={"resultCode": -100}),
+            _failed_result(),
+        ]
+    )
+    client.http_condition = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(target_temperature_c=22.0),
+        last_updated_timestamp=1001,
+    )
+    current = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(target_temperature_c=20.0),
+        last_updated_timestamp=1000,
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": current})
+
+    def warmer(condition: VehicleCondition) -> VehicleCondition:
+        condition.climate.target_temperature_c = 24.0
+        return condition
+
+    with pytest.raises(HomeAssistantError):
+        await coordinator.async_execute_command(
+            "car-1",
+            _send_command,
+            optimistic_update=warmer,
+            timeout=1.0,
+            interval=0.01,
+        )
+
+    assert coordinator.data["car-1"].climate.target_temperature_c == 22.0
+
+
+@pytest.mark.asyncio
+async def test_poll_in_flight_publishes_the_hold_of_a_later_command(monkeypatch):
+    client = _FakeIntlClient([])
+    shown = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(power_on=False),
+        last_updated_timestamp=1000,
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": shown})
+
+    async def noop() -> None:
+        return None
+
+    async def fetch_then_command() -> dict[str, VehicleCondition]:
+        # The poll read the car; a climate command then succeeded before the
+        # poll published.
+        read = VehicleCondition(
+            car_id="car-1",
+            vin="",
+            climate=ClimateCondition(power_on=False),
+            last_updated_timestamp=1001,
+        )
+        turned_on = shown.model_copy(deep=True)
+        turned_on.climate.power_on = True
+        coordinator._register_optimistic_hold(
+            "car-1", shown.model_dump(), turned_on.model_dump()
+        )
+        coordinator.data = {"car-1": turned_on}
+        return {"car-1": read}
+
+    monkeypatch.setattr(coordinator, "_async_load_snapshot", noop)
+    monkeypatch.setattr(coordinator, "_async_maybe_refresh_tokens", noop)
+    monkeypatch.setattr(coordinator, "_async_fetch", fetch_then_command)
+
+    data = await coordinator._async_update_data()
+
+    assert data["car-1"].climate.power_on is True
+    # Writing the held value again is not a confirmation.
+    assert "climate.power_on" in coordinator._optimistic_holds["car-1"]
+
+
+def _pending_result() -> CommandResult:
+    return CommandResult(status=CommandResultStatus.PENDING, raw={"resultCode": -100})
+
+
+def _success_result() -> CommandResult:
+    return CommandResult(status=CommandResultStatus.SUCCESS, code=0, raw={"resultCode": 0})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(DeepalConnectionError("read timed out"), id="connection"),
+        pytest.param(DeepalRateLimitError("slow down", status_code=429), id="rate limit"),
+        pytest.param(DeepalAPIError("bad gateway", status_code=502), id="server error"),
+    ],
+)
+async def test_temporary_error_while_confirming_is_retried(error):
+    client = _FakeIntlClient([_pending_result(), error, _success_result()])
+    current = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(power_on=False),
+        last_updated_timestamp=1000,
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": current})
+
+    await coordinator.async_execute_command(
+        "car-1",
+        _send_command,
+        optimistic_update=_turn_climate_on,
+        timeout=1.0,
+        interval=0.01,
+    )
+
+    assert client.events.count("poll") == 3
+    assert coordinator.data["car-1"].climate.power_on is True
+    assert "climate.power_on" in coordinator._optimistic_holds["car-1"]
+
+
+@pytest.mark.asyncio
+async def test_temporary_errors_until_the_deadline_end_as_pending(monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.deepal.coordinator._OPTIMISTIC_CONFIRM_TIMEOUT", 0.05
+    )
+    client = _FakeIntlClient([DeepalConnectionError("down") for _ in range(50)])
+    client.condition_error = DeepalConnectionError("down")
+    current = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(power_on=False),
+        last_updated_timestamp=1000,
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": current})
+
+    await coordinator.async_execute_command(
+        "car-1",
+        _send_command,
+        optimistic_update=_turn_climate_on,
+        timeout=1.0,
+        interval=0.01,
+    )
+
+    assert coordinator.data["car-1"].climate.power_on is True
+    assert "climate.power_on" in coordinator._optimistic_holds["car-1"]
+
+
+@pytest.mark.asyncio
+async def test_condition_read_error_while_confirming_is_retried():
+    client = _FakeIntlClient([_success_result()])
+    client.condition_error = DeepalConnectionError("read timed out")
+    current = VehicleCondition(
+        car_id="car-1",
+        vin="",
+        climate=ClimateCondition(power_on=False),
+        last_updated_timestamp=1000,
+    )
+    coordinator, _ = _coordinator(client, data={"car-1": current})
+
+    await coordinator.async_execute_command(
+        "car-1",
+        _send_command,
+        optimistic_update=_turn_climate_on,
+        timeout=1.0,
+        interval=0.01,
+    )
+
+    assert coordinator.data["car-1"].climate.power_on is True
+
+
+@pytest.mark.asyncio
+async def test_non_temporary_error_while_confirming_is_raised():
+    client = _FakeIntlClient(
+        [_pending_result(), DeepalAPIError("rejected", status_code=400, code="X_1")]
+    )
+    current = VehicleCondition(car_id="car-1", vin="", last_updated_timestamp=1000)
+    coordinator, _ = _coordinator(client, data={"car-1": current})
+
+    with pytest.raises(DeepalAPIError):
+        await coordinator.async_execute_command(
+            "car-1",
+            _send_command,
+            optimistic_update=_turn_climate_on,
+            timeout=1.0,
+            interval=0.01,
+        )
+
+
+@pytest.mark.asyncio
+async def test_stateless_command_retries_a_temporary_error():
+    client = _FakeIntlClient([DeepalConnectionError("read timed out"), _success_result()])
+    coordinator, _ = _coordinator(client)
+
+    await coordinator.async_execute_command(
+        "car-1", _send_command, timeout=1.0, interval=0.01
+    )
+
+    assert client.events.count("poll") == 2
+
+
+@pytest.mark.asyncio
+async def test_stateless_command_ends_as_pending_after_temporary_errors(monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.deepal.coordinator._STATELESS_COMMAND_TIMEOUT", 0.05
+    )
+    client = _FakeIntlClient([DeepalConnectionError("down") for _ in range(50)])
+    coordinator, _ = _coordinator(client)
+
+    await coordinator.async_execute_command(
+        "car-1", _send_command, timeout=1.0, interval=0.01
+    )
+
+    assert client.events.count("poll") >= 2
 
 
 @pytest.mark.asyncio
@@ -3104,6 +3471,9 @@ async def test_charging_read_of_an_mqtt_vehicle_does_not_wake_it():
     assert "condition" in client.events
     assert updates[-1]["car-1"].last_updated_timestamp == 2000
     assert updates[-1]["car-2"] is parked
+    # The published charge started the 10-minute read loop: stop it.
+    coordinator._sync_charging_read({})
+    assert coordinator._charging_read_task is None
 
 
 @pytest.mark.asyncio
@@ -3126,6 +3496,9 @@ async def test_charging_read_of_a_rest_vehicle_uses_the_refresh_path():
 
     assert refreshed == ["car-1"]
     assert updates[-1]["car-1"].last_updated_timestamp == 2000
+    # The published charge started the 10-minute read loop: stop it.
+    coordinator._sync_charging_read({})
+    assert coordinator._charging_read_task is None
 
 
 @pytest.mark.asyncio
@@ -3400,6 +3773,33 @@ async def test_vehicle_list_empty_refresh_keeps_the_current_list():
     assert [vehicle.car_id for vehicle in coordinator.vehicles] == ["car-1"]
     assert reloads == []
 
+
+
+@pytest.mark.asyncio
+async def test_empty_first_vehicle_list_fails_the_update(monkeypatch):
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    coordinator._capabilities = {}
+    lists: list[list[Vehicle]] = [[], [_s05_vehicle()]]
+
+    async def get_vehicles():
+        return lists.pop(0)
+
+    async def noop() -> None:
+        return None
+
+    client.get_vehicles = get_vehicles
+    monkeypatch.setattr(coordinator, "_async_load_snapshot", noop)
+    monkeypatch.setattr(coordinator, "_async_maybe_refresh_tokens", noop)
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+    assert coordinator.vehicles == []
+
+    data = await coordinator._async_update_data()
+
+    assert [vehicle.car_id for vehicle in coordinator.vehicles] == ["car-1"]
+    assert "car-1" in data
 
 def _stale_condition(
     car_id: str = "car-1", stale_seconds: int = 3600
@@ -3741,10 +4141,12 @@ async def test_failed_command_clears_unconfirmed_marks():
     before = current.model_dump()
     after = current.model_copy(deep=True)
     after.climate.power_on = True
-    coordinator._register_optimistic_hold("car-1", before, after.model_dump())
+    change = coordinator._register_optimistic_hold(
+        "car-1", before, after.model_dump()
+    )
     assert coordinator._optimistic_pending["car-1"]
 
-    coordinator._restore_condition("car-1", current)
+    coordinator._release_optimistic_change(change)
 
     assert "car-1" not in coordinator._optimistic_holds
     assert "car-1" not in coordinator._optimistic_pending
@@ -6220,8 +6622,21 @@ def test_charging_flag_honours_the_s07_live_override():
     assert charging_flag(condition) is True
 
 
+def _s07_speed_push(client: _FakeIntlClient, timestamp: int, speed: int) -> VehicleCondition:
+    raw = {"lastUpdatedAt": timestamp * 1000, "vehicleSpeed": speed}
+    pushed = client.parse_condition(
+        normalize_s07_params(raw), "car-1", model_code="SC6471EAHBEV"
+    )
+    pushed.mqtt_raw_data = raw
+    pushed.condition_source = "mqtt-push"
+    return pushed
+
+
 @pytest.mark.asyncio
 async def test_tlv_push_stream_does_not_starve_the_rest_only_fields(monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.deepal.coordinator._PUSH_COALESCE_SECONDS", 0.01
+    )
     client = _FakeIntlClient([])
     base = VehicleCondition(
         car_id="car-1",
@@ -6229,27 +6644,8 @@ async def test_tlv_push_stream_does_not_starve_the_rest_only_fields(monkeypatch)
         battery=BatteryCondition(charge_plan_id="1", charge_limit_percent=80),
         last_updated_timestamp=1000,
     )
-    coordinator, updates = _coordinator(client, data={"car-1": base})
+    coordinator, _updates = _coordinator(client, data={"car-1": base})
     coordinator.vehicles = [_s07_vehicle()]
-
-    for index in range(3):
-        raw = {
-            "lastUpdatedAt": (1001 + index) * 1000,
-            "vehicleSpeed": 40 + index,
-        }
-        pushed = client.parse_condition(
-            normalize_s07_params(raw),
-            "car-1",
-            model_code="SC6471EAHBEV",
-        )
-        pushed.mqtt_raw_data = raw
-        pushed.condition_source = "mqtt-push"
-        coordinator._on_live_condition("car-1", pushed)
-        await asyncio.sleep(0.6)
-
-    assert updates
-    assert updates[-1]["car-1"].speed_kmh == 42
-
     rest = VehicleCondition(
         car_id="car-1",
         vin="VIN-PLACEHOLDER-1",
@@ -6261,22 +6657,78 @@ async def test_tlv_push_stream_does_not_starve_the_rest_only_fields(monkeypatch)
         ),
         last_updated_timestamp=2000,
     )
+    polls: list[str] = []
 
     async def noop() -> None:
         return None
 
     async def fake_fetch() -> dict[str, VehicleCondition]:
+        polls.append("poll")
         return {"car-1": rest}
 
     monkeypatch.setattr(coordinator, "_async_load_snapshot", noop)
     monkeypatch.setattr(coordinator, "_async_maybe_refresh_tokens", noop)
     monkeypatch.setattr(coordinator, "_async_fetch", fake_fetch)
+    timer = _use_real_refresh_timer(coordinator)
+    due = timer.when()
 
-    data = await coordinator._async_update_data()
+    for index in range(3):
+        coordinator._on_live_condition(
+            "car-1", _s07_speed_push(client, 1001 + index, 40 + index)
+        )
+        await asyncio.sleep(0.05)
 
-    assert data["car-1"].battery.charge_plan_id == "2"
-    assert data["car-1"].battery.charge_schedule_start == "0300"
-    assert data["car-1"].battery.charge_schedule_end == "0400"
+    assert coordinator.data["car-1"].speed_kmh == 42
+    # The pushes neither cancelled nor moved the scheduled scan.
+    assert _refresh_timer(coordinator) is timer
+    assert not timer.cancelled()
+    assert timer.when() == due
+
+    await _fire_refresh_timer(coordinator)
+
+    assert polls == ["poll"]
+    battery = coordinator.data["car-1"].battery
+    assert battery.charge_plan_id == "2"
+    assert battery.charge_schedule_start == "0300"
+    assert battery.charge_schedule_end == "0400"
+    assert coordinator.data["car-1"].speed_kmh == 42
+    coordinator._sync_charging_read({})
+
+
+@pytest.mark.asyncio
+async def test_push_keeps_the_rate_limit_deferral(monkeypatch):
+    monkeypatch.setattr(
+        "custom_components.deepal.coordinator._PUSH_COALESCE_SECONDS", 0.01
+    )
+    client = _FakeIntlClient([])
+    base = VehicleCondition(
+        car_id="car-1", vin="VIN-PLACEHOLDER-1", last_updated_timestamp=1000
+    )
+    coordinator, _updates = _coordinator(client, data={"car-1": base})
+    coordinator.vehicles = [_s07_vehicle()]
+
+    async def noop() -> None:
+        return None
+
+    async def rate_limited() -> dict[str, VehicleCondition]:
+        raise DeepalRateLimitError("slow down", status_code=429, retry_after=3600)
+
+    monkeypatch.setattr(coordinator, "_async_load_snapshot", noop)
+    monkeypatch.setattr(coordinator, "_async_maybe_refresh_tokens", noop)
+    monkeypatch.setattr(coordinator, "_async_fetch", rate_limited)
+    _use_real_refresh_timer(coordinator)
+    await _fire_refresh_timer(coordinator)
+    deferred = _refresh_timer(coordinator)
+    loop = asyncio.get_running_loop()
+    assert deferred.when() - loop.time() > 3000
+
+    coordinator._on_live_condition("car-1", _s07_speed_push(client, 1001, 30))
+    await asyncio.sleep(0.05)
+
+    assert coordinator.data["car-1"].speed_kmh == 30
+    assert _refresh_timer(coordinator) is deferred
+    assert not deferred.cancelled()
+    coordinator._sync_charging_read({})
 
 
 @pytest.mark.asyncio
@@ -6920,6 +7372,57 @@ async def test_s07_received_states_survive_a_restart():
 
 
 @pytest.mark.asyncio
+async def test_s07_live_only_states_expire_without_live_data():
+    car = _S07Car()
+    await car.push(None, hood=1, energytrunk=1, frontFoglamp=1, rearFoglamp=0)
+    assert _s07_live_only_states(car) == (True, True, True, False)
+
+    car.silence_pushes()
+    await car.poll(_S07_UNPLUGGED_CHARGE, door={"driverLock": 0})
+
+    assert _s07_live_only_states(car) == (None, None, False, False)
+    reported = car.coordinator._s07_live.reported_states["car-1"]
+    assert "hood_open" not in reported
+    assert "front_trunk_open" not in reported
+
+    stored = json.loads(json.dumps(car.coordinator._snapshot_payload()))
+    restarted = _S07Car()
+    restarted.coordinator._store.async_load = AsyncMock(return_value=stored)
+    await restarted.poll(_S07_UNPLUGGED_CHARGE, door={"driverLock": 0})
+    assert _s07_live_only_states(restarted) == (None, None, False, False)
+    car.stop()
+    restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_fog_lamps_turn_off_when_the_car_powers_off():
+    car = _S07Car()
+    await car.push(None, hood=1, frontFoglamp=1, rearFoglamp=1)
+
+    await car.poll(_S07_UNPLUGGED_CHARGE, vehicleStatus={"powerStatus": 0})
+
+    # Live data is still fresh: only the lamps follow the power state.
+    assert _s07_live_only_states(car) == (True, None, False, False)
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_live_only_states_are_forgotten_without_the_live_session():
+    car = _S07Car()
+    await car.push(None, hood=1, energytrunk=0)
+    stored = json.loads(json.dumps(car.coordinator._snapshot_payload()))
+
+    restarted = _S07Car()
+    restarted.coordinator.live_session_enabled = False
+    restarted.coordinator._store.async_load = AsyncMock(return_value=stored)
+    await restarted.poll(_S07_UNPLUGGED_CHARGE, door={"driverLock": 0})
+
+    assert _s07_live_only_states(restarted)[:2] == (None, None)
+    car.stop()
+    restarted.stop()
+
+
+@pytest.mark.asyncio
 async def test_s07_hood_without_a_reading_is_unknown():
     car = _S07Car()
     await car.push(None, hood=1)
@@ -6972,3 +7475,87 @@ async def test_command_timeout_log_hides_the_device_prefix(caplog, monkeypatch):
         for record in caplog.records
         if record.name.startswith("custom_components.deepal")
     )
+
+
+class _DeadlineStore(_RecordingStore):
+    """Store double recording when each delayed save would be written."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deadlines: list[float] = []
+        self.written: list[dict] = []
+        self.removed = 0
+
+    def async_delay_save(self, data, delay):
+        super().async_delay_save(data, delay)
+        self.deadlines.append(time.monotonic() + delay)
+
+    async def async_save(self, data):
+        self.written.append(data)
+
+    async def async_remove(self):
+        self.removed += 1
+
+
+@pytest.mark.asyncio
+async def test_snapshot_save_keeps_its_deadline_while_pushes_arrive():
+    car = _S07Car()
+    store = _DeadlineStore()
+    car.coordinator._store = store
+
+    for speed in (10, 20, 30):
+        await car.push(None, vehicleSpeed=speed)
+        await asyncio.sleep(0.02)
+
+    assert len(store.deadlines) == 3
+    assert max(store.deadlines) - min(store.deadlines) < 0.01
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_flush_writes_the_pending_snapshot_and_stops_saving():
+    car = _S07Car()
+    store = _DeadlineStore()
+    car.coordinator._store = store
+    charging = SimpleNamespace(async_flush=AsyncMock(), apply=lambda *args: None)
+    car.coordinator.charging = charging
+    await car.push(None, vehicleSpeed=10)
+
+    await car.coordinator.async_flush_stores()
+
+    assert store.written[-1]["conditions"]["car-1"]["speed_kmh"] == 10
+    charging.async_flush.assert_awaited_once()
+    saves = len(store.saved)
+    await car.push(None, vehicleSpeed=20)
+    assert len(store.saved) == saves
+    car.stop()
+
+
+@pytest.mark.asyncio
+async def test_flush_without_a_pending_snapshot_writes_nothing():
+    car = _S07Car()
+    store = _DeadlineStore()
+    car.coordinator._store = store
+
+    await car.coordinator.async_flush_stores()
+
+    assert store.written == []
+
+
+@pytest.mark.asyncio
+async def test_remove_stores_deletes_both_and_stops_saving():
+    car = _S07Car()
+    store = _DeadlineStore()
+    car.coordinator._store = store
+    charging = SimpleNamespace(async_remove=AsyncMock(), apply=lambda *args: None)
+    car.coordinator.charging = charging
+    await car.push(None, vehicleSpeed=10)
+
+    await car.coordinator.async_remove_stores()
+
+    assert store.removed == 1
+    charging.async_remove.assert_awaited_once()
+    saves = len(store.saved)
+    await car.push(None, vehicleSpeed=20)
+    assert len(store.saved) == saves
+    car.stop()

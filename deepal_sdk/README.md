@@ -290,11 +290,17 @@ Runnable examples:
 ## Development
 
 ```bash
+.venv/bin/pip install -e "deepal_sdk[dev,ha]"
 .venv/bin/python -m pytest deepal_sdk/tests -q
 ```
 
-The test suite uses `httpx.MockTransport` and fake clients; it never contacts the real API. When
-changing the SDK, update the reference document for the affected platform in the same change.
+The `dev` extra installs the official `pytest-homeassistant` harness pinned to the same Home
+Assistant core as the `ha` extra (Python `>=3.14.2`). The suite uses `httpx.MockTransport` and fake
+MQTT transports; it never contacts the real API, a real broker or another host, and a network
+guard fails tests that try. The shared fixtures in `deepal_sdk/tests/conftest.py` provide a
+`MockConfigEntry` (`config_entry`), a mocked SDK client (`mock_api`) and a loaded entry
+(`init_integration`) reused by the Home Assistant integration tests. When changing the SDK, update
+the reference document for the affected platform in the same change.
 
 ## Home Assistant integration
 

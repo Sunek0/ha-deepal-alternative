@@ -33,9 +33,6 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
-    DEFAULT_MODEL,
-    DOMAIN,
-    MANUFACTURER,
     CORNER_POSITIONS,
     POWER_STATUS_ON_VALUES,
 )
@@ -55,7 +52,7 @@ from .deepal.mqtt import (
     unmapped_s07_keys,
 )
 from .deepal.redact import redact_for_log
-from .entity import remove_entity_registry_entries
+from .entity import current_vehicle, remove_entity_registry_entries, vehicle_device_info
 from .values import as_number
 from .runtime_data import DeepalConfigEntry
 from .vehicle_model import (
@@ -326,12 +323,7 @@ class DeepalBaseSensor(CoordinatorEntity[DeepalDataUpdateCoordinator], SensorEnt
     @property
     def device_info(self) -> DeviceInfo:
         """Return device information for Home Assistant."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.vehicle.car_id)},
-            name=self.vehicle.series_name or DEFAULT_MODEL,
-            manufacturer=MANUFACTURER,
-            model=self.vehicle.series_name or DEFAULT_MODEL,
-        )
+        return vehicle_device_info(self.vehicle)
 
 
 class DeepalBatterySocSensor(DeepalBaseSensor):
@@ -1073,6 +1065,7 @@ SENSORS: tuple[DeepalSensorDescription, ...] = (
         device_class=None,
         state_class=None,
         native_unit_of_measurement=None,
+        entity_category=EntityCategory.DIAGNOSTIC,
     ),
     # Window opening degrees. The scale is not confirmed on a real car yet
     # (ventilation around 20, half open around 92), so they ship disabled by
@@ -1149,4 +1142,6 @@ class DeepalSensor(DeepalBaseSensor):
         cond = self.coordinator.data.get(self._car_id)
         if not cond:
             return None
-        return self.entity_description.value_fn(cond, self.vehicle)
+        return self.entity_description.value_fn(
+            cond, current_vehicle(self.coordinator, self._car_id, self.vehicle)
+        )

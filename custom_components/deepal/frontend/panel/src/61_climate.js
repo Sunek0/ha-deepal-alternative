@@ -1,7 +1,7 @@
 // Climate view, built from the shared design system: cabin climate (target
-// temperature and on/off) and the cabin humidity when available. Seat and
-// steering-wheel controls live in the seats section. Every control hides
-// itself when the vehicle does not expose its entity.
+// temperature and on/off). Seat and steering-wheel controls live in the seats
+// section. Every control hides itself when the vehicle does not expose its
+// entity.
 
 DeepalCardBase.prototype._renderClimate = function (vehicle) {
   const hass = this._hass;
@@ -16,7 +16,6 @@ DeepalCardBase.prototype._renderClimate = function (vehicle) {
 
   let climateSection = "";
   if (climateId) {
-    const humidity = formatState(hass, entity("sensor", "cabin_humidity"));
     const layout = layoutFor(vehicle)?.climate;
     const stageHtml = layout
       ? `<div class="stage stage-climate">
@@ -32,27 +31,8 @@ DeepalCardBase.prototype._renderClimate = function (vehicle) {
           <span class="section-title">${escapeHtml(t("climate"))}</span>
         </div>
         ${stageHtml}
-        ${
-          humidity
-            ? `<div class="metrics climate-metrics">
-                <div class="metric">
-                  <span class="label">${escapeHtml(t("cabin_humidity"))}</span>
-                  <span class="value">${escapeHtml(humidity)}</span>
-                </div>
-              </div>`
-            : ""
-        }
+        ${climateDialHtml(this, vehicle, climateOn)}
         ${climateWheelHtml(this, vehicle)}
-        <div class="segmented">
-          <button class="segment" aria-pressed="${climateOn}" data-action="climate-mode" data-mode="heat_cool">
-            <ha-icon icon="${PANEL_ICONS.climate}"></ha-icon>
-            <span>${escapeHtml(t("climate_on"))}</span>
-          </button>
-          <button class="segment" aria-pressed="${!climateOn}" data-action="climate-mode" data-mode="off">
-            <ha-icon icon="${PANEL_ICONS.climate}"></ha-icon>
-            <span>${escapeHtml(t("climate_off"))}</span>
-          </button>
-        </div>
       </div>`;
   }
 
@@ -64,8 +44,13 @@ function climateWheelHtml(card, vehicle) {
   const state = stateFor(card._hass, climateId);
   if (!state) return "";
   const attributes = state.attributes || {};
+  // Number(null) is 0: an unknown target must hide the wheel, not show 0.0.
+  if (attributes.temperature === null || attributes.temperature === undefined) {
+    return "";
+  }
   const current = Number(attributes.temperature);
   if (!Number.isFinite(current)) return "";
+  const unit = temperatureUnit(card._hass);
   const step =
     Number(attributes.target_temp_step ?? attributes.step ?? 0.5) || 0.5;
   const min = Number(attributes.min_temp ?? 16);
@@ -82,17 +67,38 @@ function climateWheelHtml(card, vehicle) {
     if (index === 2) {
       return `<div class="temp-wheel-current" aria-live="polite"><span class="value">${rounded.toFixed(
         1,
-      )}<small>°C</small></span></div>`;
+      )}<small>${escapeHtml(unit)}</small></span></div>`;
     }
     if (value < min - 0.001 || value > max + 0.001) {
       return `<span class="temp-wheel-slot" aria-hidden="true"></span>`;
     }
     const distance = index === 1 || index === 3 ? "near" : "far";
     return `<button class="temp-wheel-step ${distance}" data-action="temp-set" data-temp="${rounded}" aria-label="${escapeHtml(
-      rounded.toFixed(1),
-    )} °C">${rounded.toFixed(1)}</button>`;
+      `${rounded.toFixed(1)} ${unit}`,
+    )}">${rounded.toFixed(1)}</button>`;
   });
   return `<div class="temp-wheel" role="group" aria-label="${escapeHtml(
     card._t("target_temperature"),
   )}">${cells.join("")}</div>`;
+}
+
+
+/** Inside and target temperature with the power knob, tinted by the climate state. */
+function climateDialHtml(card, vehicle, on) {
+  const hass = card._hass;
+  const state = stateFor(hass, entityFor(vehicle, "climate", "cabin"));
+  const inside = formatState(hass, entityFor(vehicle, "sensor", "inside_temperature"));
+  const target = climateTarget(state);
+  const unit = temperatureUnit(hass);
+  const label = card._t(on ? "climate_off" : "climate_on");
+  return `<div class="dial ${on ? "on" : ""}">
+    <div class="dial-read">
+      <span class="dial-label">${escapeHtml(card._t("inside_temperature"))}</span>
+      <span class="dial-value">${escapeHtml(inside ?? "—")}</span>
+      ${target === null ? "" : `<span class="dial-target">${escapeHtml(card._t("target_temperature"))} ${escapeHtml(String(target))}${escapeHtml(unit)}</span>`}
+    </div>
+    <button class="dial-power" data-action="climate-mode" data-mode="${on ? "off" : "heat_cool"}" aria-pressed="${on}" aria-label="${escapeHtml(card._t("climate"))}" title="${escapeHtml(label)}">
+      <ha-icon icon="${PANEL_ICONS.power}"></ha-icon>
+    </button>
+  </div>`;
 }

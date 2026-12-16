@@ -17,6 +17,7 @@ import logging
 import math
 import ssl
 import struct
+import zlib
 from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -230,22 +231,137 @@ def build_disconnect_packet(reason_code: int = 0x00) -> bytes:
 async def read_packet(
     reader: asyncio.StreamReader, *, max_size: Optional[int] = None
 ) -> tuple[int, bytes]:
-    """Read one MQTT control packet and return its first byte and body."""
+    """Read one MQTT control packet and return its first byte and body.
+
+    The remaining length uses at most four bytes (MQTT 5.0 section 1.5.5); a
+    fifth continuation byte is a malformed packet and raises ``ValueError``.
+    """
     first = (await reader.readexactly(1))[0]
     multiplier = 1
     remaining = 0
-    while True:
+    for _ in range(4):
         byte = (await reader.readexactly(1))[0]
         remaining += (byte & 0x7F) * multiplier
         if not byte & 0x80:
             break
         multiplier *= 128
+    else:
+        raise ValueError("MQTT remaining length uses more than four bytes.")
     if max_size is not None and remaining > max_size:
         raise ValueError(
             f"MQTT packet of {remaining} bytes exceeds the broker maximum of "
             f"{max_size} bytes."
         )
     return first, await reader.readexactly(remaining)
+
+
+def _consume_task_result(task: asyncio.Future[Any]) -> None:
+    """Retrieve a finished read's outcome so asyncio does not log it as lost."""
+    if not task.cancelled():
+        task.exception()
+
+
+class MqttPacketReader:
+    """Read the packets of one MQTT connection across calls.
+
+    A read that times out leaves its pending ``read_packet`` running, so the
+    bytes it already consumed (a type byte, a length, half a payload) are not
+    lost and the next call returns that packet. The ping deadline also lives
+    here: a caller that loops with windows shorter than the keepalive still
+    sends ``PINGREQ`` on time. Use one reader per connection and call
+    :meth:`close` when the connection ends.
+    """
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: Any,
+        keepalive: Optional[float] = None,
+    ) -> None:
+        self.reader = reader
+        self.writer = writer
+        self._task: Optional[asyncio.Future[tuple[int, bytes]]] = None
+        self._interval: Optional[float] = None
+        self._next_ping: Optional[float] = None
+        self.keepalive = keepalive
+
+    @property
+    def keepalive(self) -> Optional[float]:
+        """Return the ping interval in seconds, or ``None`` when reads never ping."""
+        return self._interval
+
+    @keepalive.setter
+    def keepalive(self, value: Optional[float]) -> None:
+        interval = float(value) if value and value > 0 else None
+        self._interval = interval
+        self._next_ping = (
+            asyncio.get_running_loop().time() + interval if interval else None
+        )
+
+    async def read(
+        self, timeout: Optional[float] = None, *, max_size: Optional[int] = None
+    ) -> tuple[int, bytes]:
+        """Return the next packet, sending PINGREQ when the ping deadline passes.
+
+        ``timeout`` ``None`` waits until a packet arrives or the connection
+        ends. On ``asyncio.TimeoutError`` the partial read is kept for the next
+        call. ``max_size`` applies to a read that starts in this call.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        if self._task is None:
+            self._task = asyncio.ensure_future(
+                read_packet(self.reader, max_size=max_size)
+            )
+            self._task.add_done_callback(_consume_task_result)
+        task = self._task
+        while True:
+            now = loop.time()
+            wait: Optional[float] = None
+            if deadline is not None:
+                wait = max(0.0, deadline - now)
+                if wait <= 0 and not task.done():
+                    raise asyncio.TimeoutError
+            if self._next_ping is not None:
+                until_ping = max(0.0, self._next_ping - now)
+                wait = until_ping if wait is None else min(wait, until_ping)
+            done, _ = await asyncio.wait({task}, timeout=wait)
+            if task in done:
+                self._task = None
+                return task.result()
+            now = loop.time()
+            if (
+                self._next_ping is not None
+                and self._interval is not None
+                and now >= self._next_ping
+            ):
+                self.writer.write(build_pingreq_packet())
+                await self.writer.drain()
+                self._next_ping = now + self._interval
+
+    async def read_publish(self, timeout: Optional[float] = None) -> Optional[RawPublish]:
+        """Return the next PUBLISH with its QoS 1 acknowledgement already sent.
+
+        Any other packet returns ``None``. The acknowledgement goes out before
+        the caller decodes the payload, so a QoS 1 message that is not a JSON
+        object is still acknowledged and not redelivered. A malformed PUBLISH
+        raises ``ValueError``; ``asyncio.TimeoutError`` means the window ended.
+        """
+        first, body = await self.read(timeout)
+        if first >> 4 != 3:
+            return None
+        raw = parse_publish_raw(first, body)
+        if raw.packet_id is not None:
+            self.writer.write(build_puback_packet(raw.packet_id))
+            await self.writer.drain()
+        return raw
+
+    def close(self) -> None:
+        """Cancel the pending read; call it when the connection ends."""
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
 
 
 async def read_packet_with_keepalive(
@@ -256,49 +372,39 @@ async def read_packet_with_keepalive(
     *,
     max_size: Optional[int] = None,
 ) -> tuple[int, bytes]:
-    """Read one packet, sending PINGREQ when the keepalive elapses while waiting."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    interval = float(keepalive) if keepalive and keepalive > 0 else None
-    next_ping = loop.time() + interval if interval else None
-    task = asyncio.ensure_future(read_packet(reader, max_size=max_size))
+    """Read one packet, sending PINGREQ when the keepalive elapses while waiting.
+
+    This is a single read: a timeout cancels it and loses any partial packet.
+    A caller that reads the same connection more than once must use
+    :class:`MqttPacketReader`, which keeps the pending read and the ping
+    deadline across calls.
+    """
+    packets = MqttPacketReader(reader, writer, keepalive)
     try:
-        while True:
-            now = loop.time()
-            remaining = deadline - now
-            if remaining <= 0:
-                raise asyncio.TimeoutError
-            wait = remaining
-            if next_ping is not None:
-                wait = min(wait, max(0.0, next_ping - now))
-            done, _ = await asyncio.wait({task}, timeout=wait)
-            if task in done:
-                return task.result()
-            now = loop.time()
-            if next_ping is not None and now >= next_ping:
-                writer.write(build_pingreq_packet())
-                await writer.drain()
-                next_ping = now + interval
+        return await packets.read(timeout, max_size=max_size)
     finally:
-        if not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        packets.close()
 
 
 def read_variable_byte_integer(data: bytes, pos: int = 0) -> tuple[int, int]:
-    """Decode an MQTT variable byte integer, returning ``(value, new_pos)``."""
+    """Decode an MQTT variable byte integer, returning ``(value, new_pos)``.
+
+    The encoding uses at most four bytes; a fifth continuation byte raises
+    ``ValueError`` like a truncated value.
+    """
     multiplier = 1
     value = 0
-    while pos < len(data):
+    for _ in range(4):
+        if pos >= len(data):
+            break
         byte = data[pos]
         pos += 1
         value += (byte & 0x7F) * multiplier
         if not byte & 0x80:
             return value, pos
         multiplier *= 128
+    else:
+        raise ValueError("MQTT variable byte integer uses more than four bytes.")
     raise ValueError("Truncated MQTT variable byte integer.")
 
 
@@ -417,6 +523,7 @@ class RawPublish:
     packet_id: Optional[int]
     qos: int
     retain: bool
+    dup: bool = False
 
 
 def parse_publish_raw(first: int, body: bytes) -> RawPublish:
@@ -453,7 +560,20 @@ def parse_publish_raw(first: int, body: bytes) -> RawPublish:
         packet_id=packet_id,
         qos=qos,
         retain=bool(first & 0x01),
+        dup=bool(first & 0x08),
     )
+
+
+def publish_json(raw: RawPublish) -> dict[str, Any]:
+    """Decode a PUBLISH payload that must be a JSON object.
+
+    Raises ``ValueError`` for a payload that is not UTF-8 JSON or not an
+    object, so readers can skip it after the QoS 1 acknowledgement.
+    """
+    payload = json.loads(raw.payload.decode())
+    if not isinstance(payload, dict):
+        raise ValueError("MQTT PUBLISH payload is not a JSON object.")
+    return payload
 
 
 def parse_publish(first: int, body: bytes) -> tuple[str, dict[str, Any], Optional[int]]:
@@ -464,10 +584,7 @@ def parse_publish(first: int, body: bytes) -> tuple[str, dict[str, Any], Optiona
     without leaking ``struct`` or JSON decoder errors to their callers.
     """
     raw = parse_publish_raw(first, body)
-    payload = json.loads(raw.payload.decode())
-    if not isinstance(payload, dict):
-        raise ValueError("MQTT PUBLISH payload is not a JSON object.")
-    return raw.topic, payload, raw.packet_id
+    return raw.topic, publish_json(raw), raw.packet_id
 
 
 def topic_device_id(topic: Optional[str]) -> Optional[str]:
@@ -588,17 +705,26 @@ def sda_condition_plan(config: Any) -> SdaConditionPlan:
     selected_id = str(selected.get("id") or "")
     subtree = [selected]
     if selected_id:
+        # Each node and each id is visited once: a child without an id, or a
+        # node that names itself as parent, must not restart the walk.
+        visited = {id(selected)}
+        seen_ids = {selected_id}
         frontier = {selected_id}
         while frontier:
             children = [
                 node
                 for node in nodes
-                if str(node.get("parentId") or "") in frontier
+                if id(node) not in visited
+                and str(node.get("parentId") or "") in frontier
             ]
             if not children:
                 break
+            visited.update(id(node) for node in children)
             subtree.extend(children)
-            frontier = {str(node.get("id") or "") for node in children}
+            frontier = {
+                str(node.get("id") or "") for node in children
+            } - seen_ids - {""}
+            seen_ids |= frontier
 
     def _candidate_codes() -> Iterator[str]:
         for node in subtree:
@@ -943,8 +1069,13 @@ class MqttBrokerSettings:
 
     @property
     def effective_keepalive(self) -> float:
-        """Return the CONNACK keepalive when present, else the cluster value."""
-        if self.server_keep_alive is None:
+        """Return the CONNACK keepalive when present, else the cluster value.
+
+        A ``server_keep_alive`` of ``0`` means "no keepalive" in MQTT 5. The
+        session still pings at the cluster interval, which is harmless, instead
+        of turning ``0`` into a one-second keepalive.
+        """
+        if self.server_keep_alive is None or self.server_keep_alive <= 0:
             return self.keepalive
         return float(max(1.0, self.server_keep_alive))
 
@@ -1385,7 +1516,14 @@ def aes_cbc_decrypt(encrypted: str, secret_key: str, req_id: str) -> list[dict[s
     unpadder = symmetric_padding.PKCS7(128).unpadder()
     plaintext = unpadder.update(padded) + unpadder.finalize()
     compressed = _b64decode(plaintext.decode().strip())
-    decoded = json.loads(gzip.decompress(compressed).decode())
+    try:
+        inflated = gzip.decompress(compressed)
+    except (EOFError, zlib.error, gzip.BadGzipFile) as err:
+        # A truncated or corrupt gzip body raises EOFError, zlib.error or
+        # BadGzipFile, not ValueError; readers that skip undecodable payloads
+        # catch ValueError.
+        raise ValueError(f"Corrupt gzip service payload: {err}") from err
+    decoded = json.loads(inflated.decode())
     return decoded if isinstance(decoded, list) else []
 
 
@@ -1676,7 +1814,7 @@ async def sda_broker_session(
     *,
     device_ids: Sequence[str],
     password: str,
-    topics: Sequence[str] = (),
+    topics: Sequence[str] | Callable[[str], Sequence[str]] = (),
     seconds: float = 10.0,
     timeout: float = 20.0,
     keepalive: float = MQTT_DEFAULT_KEEPALIVE,
@@ -1688,18 +1826,24 @@ async def sda_broker_session(
     The app's ``authType 2`` session uses ``clientId`` = device DID,
     ``username`` = the same DID and ``password`` = the ``vot-auth`` token
     (issue #2, 15-oct-2026); the DIDs are tried in order and the accepted one is
-    kept in the result. The session subscribes to the event topics and
+    kept in the result. A DID whose connection fails, closes or is rejected
+    leaves the next one to try. ``topics`` is a fixed list or a callable that
+    receives the accepted DID, so the subscriptions follow the identity the
+    broker accepted. The session subscribes to the event topics and
     acknowledges QoS 1 deliveries (without the ack the broker retransmits the
     whole burst), and never publishes a command: ``login`` only opts into the
     ``client/loginout`` exchange that opens the app's session. The caller owns
-    the broker configuration, the token and the device DID resolution.
+    the broker configuration, the token and the device DID resolution. The
+    socket is closed on every exit path; a transport failure after the CONNACK
+    propagates as ``OSError``, ``EOFError``, ``ValueError`` or
+    ``asyncio.TimeoutError``.
     """
     candidates = tuple(dict.fromkeys(str(item) for item in device_ids if item))
     if not candidates:
         return SdaSessionResult()
 
     context = ssl_context or ssl.create_default_context()
-    reader: Optional[asyncio.StreamReader] = None
+    packets: Optional[MqttPacketReader] = None
     writer: Optional[asyncio.StreamWriter] = None
     accepted: Optional[str] = None
     reason: Optional[int] = None
@@ -1716,6 +1860,7 @@ async def sda_broker_session(
         except (OSError, asyncio.TimeoutError) as exc:
             attempts.append({"device_id": device_id, "error": type(exc).__name__})
             continue
+        packets = MqttPacketReader(reader, writer)
         try:
             writer.write(
                 build_connect_packet(
@@ -1723,21 +1868,29 @@ async def sda_broker_session(
                 )
             )
             await writer.drain()
-            first, body = await asyncio.wait_for(read_packet(reader), timeout)
+            first, body = await packets.read(timeout)
             _session_present, reason = parse_connack(first, body)
-        except (OSError, asyncio.TimeoutError, ValueError) as exc:
+        except (OSError, EOFError, asyncio.TimeoutError, ValueError) as exc:
+            # EOFError covers IncompleteReadError: the broker closed the
+            # connection instead of answering this identity.
             attempts.append({"device_id": device_id, "error": type(exc).__name__})
-            await _close_writer(writer)
-            reader = writer = None
+            packets.close()
+            await _close_writer(writer, timeout)
+            packets = writer = None
             continue
+        except BaseException:
+            packets.close()
+            await _close_writer(writer, timeout)
+            raise
         attempts.append({"device_id": device_id, "connack_reason": reason})
         if reason == 0:
             accepted = device_id
             break
-        await _close_writer(writer)
-        reader = writer = None
+        packets.close()
+        await _close_writer(writer, timeout)
+        packets = writer = None
 
-    if accepted is None or reader is None or writer is None:
+    if accepted is None or packets is None or writer is None:
         return SdaSessionResult(
             connected=False,
             connack_reason=reason,
@@ -1748,14 +1901,15 @@ async def sda_broker_session(
     messages: list[dict[str, Any]] = []
     secret_key: Optional[str] = None
     try:
-        if topics:
-            writer.write(build_subscribe_packet(1, list(topics)))
+        session_topics = list(topics(accepted) if callable(topics) else topics)
+        if session_topics:
+            writer.write(build_subscribe_packet(1, session_topics))
             await writer.drain()
-            first, body = await asyncio.wait_for(read_packet(reader), timeout)
+            first, body = await packets.read(timeout)
             _packet_id, reasons = parse_suback(first, body)
             subscriptions = [
                 {"topic": topic, "reason": code}
-                for topic, code in zip(topics, reasons)
+                for topic, code in zip(session_topics, reasons)
             ]
         if login:
             writer.write(
@@ -1769,43 +1923,40 @@ async def sda_broker_session(
                 )
             )
             await writer.drain()
+        packets.keepalive = keepalive / 2
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, seconds)
         while loop.time() < deadline:
             try:
-                first, body = await read_packet_with_keepalive(
-                    reader,
-                    writer,
-                    min(5.0, max(0.1, deadline - loop.time())),
-                    keepalive=keepalive / 2,
+                raw = await packets.read_publish(
+                    min(5.0, max(0.1, deadline - loop.time()))
                 )
             except asyncio.TimeoutError:
                 continue
-            except (asyncio.IncompleteReadError, ConnectionError, OSError):
-                break
-            if first >> 4 != 3:
-                continue
-            try:
-                topic, payload, packet_id = parse_publish(first, body)
             except ValueError:
                 continue
-            qos = (first >> 1) & 0x03
-            if packet_id is not None and qos == 1:
-                writer.write(build_puback_packet(packet_id))
-                await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                break
+            if raw is None:
+                continue
+            try:
+                payload = publish_json(raw)
+            except ValueError:
+                continue
             found = secret_from_login_payload(payload)
             if found and not secret_key:
                 secret_key = found
             messages.append(
                 {
-                    "topic": topic,
+                    "topic": raw.topic,
                     "payload": payload,
-                    "qos": qos,
-                    "dup": bool(first & 0x08),
+                    "qos": raw.qos,
+                    "dup": raw.dup,
                 }
             )
     finally:
-        await _close_writer(writer)
+        packets.close()
+        await _close_writer(writer, timeout)
 
     return SdaSessionResult(
         connected=True,
@@ -1818,18 +1969,39 @@ async def sda_broker_session(
     )
 
 
-async def _close_writer(writer: asyncio.StreamWriter) -> None:
+async def close_mqtt_writer(writer: Any, timeout: float) -> None:
+    """Close a writer and wait for the peer at most ``timeout`` seconds.
+
+    asyncio waits up to 30 seconds for a silent TLS peer to confirm the close.
+    After ``timeout`` the transport is aborted instead. Writers without a
+    transport (test fakes) are only closed.
+    """
+    writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), timeout=max(0.05, timeout))
+    except asyncio.TimeoutError:
+        abort_mqtt_writer(writer)
+    except (ConnectionError, OSError, ssl.SSLError):
+        pass
+
+
+def abort_mqtt_writer(writer: Any) -> None:
+    """Drop a connection at once, without waiting for the peer."""
+    transport = getattr(writer, "transport", None)
+    if transport is not None:
+        transport.abort()
+    else:
+        writer.close()
+
+
+async def _close_writer(writer: asyncio.StreamWriter, timeout: float = 20.0) -> None:
     """Send DISCONNECT and close a session writer, tolerating dead sockets."""
     try:
         writer.write(build_disconnect_packet())
-        await writer.drain()
-    except (ConnectionError, OSError, ssl.SSLError):
+        await asyncio.wait_for(writer.drain(), timeout=max(0.05, timeout))
+    except (ConnectionError, OSError, ssl.SSLError, asyncio.TimeoutError):
         pass
-    writer.close()
-    try:
-        await writer.wait_closed()
-    except (ConnectionError, OSError, ssl.SSLError):
-        pass
+    await close_mqtt_writer(writer, timeout)
 
 
 # Vehicle wake service (live-verified 2026-09-30): TxWakeup / Cnr_ReWakeup on
@@ -2477,6 +2649,12 @@ def charge_gun_flags(
 
 
 def _to_millis(value: Any) -> int:
+    """Return a timestamp in milliseconds; bad or absent input gives now.
+
+    A non-finite number (``NaN``, ``Infinity``) counts as absent.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return int(datetime.now(UTC).timestamp() * 1000)
     if isinstance(value, (int, float)):
         return int(value)
     if isinstance(value, str) and value:
@@ -2501,10 +2679,13 @@ def s05_report_timestamp(params: Mapping[str, Any]) -> Optional[int]:
     Unlike :func:`_to_millis`, an absent or unparseable timestamp stays
     ``None``: a partial delta without a timestamp must not look like the
     current time and defeat the stale-report filter. Numeric timestamps are
-    milliseconds, matching :func:`normalize_s05_params`.
+    milliseconds, matching :func:`normalize_s05_params`. A non-finite number
+    (``NaN``, ``Infinity``) counts as absent.
     """
     latest = _first(params, "lastUpdatedTime", "lastUpdatedAt", "latestDate")
     if latest is None or latest == "":
+        return None
+    if isinstance(latest, float) and not math.isfinite(latest):
         return None
     if isinstance(latest, (int, float)):
         return int(latest) // 1000
@@ -3184,8 +3365,9 @@ def normalize_sda_params(params: Mapping[str, Any]) -> dict[str, Any]:
     The SDA REST condition (``getCarConditionByCarId``) returns a flat object
     with SDA-specific names (for example ``BcuSocDisp``, ``VcuResiMilg``,
     ``CdcTotMilg``, ``DrvrDoorSts``). The mapping follows the values seen in
-    the official app trace for an E07: status ``2`` means closed, lock ``1``
-    means locked, window positions are percentages with ``0`` closed.
+    the official app trace for an E07: status ``2`` means closed, lock ``2``
+    means locked (``1`` is unlocked), window positions are percentages with
+    ``0`` closed.
     Unmapped keys stay in the raw payload for diagnostics.
     """
     soc = _as_int(_sda_value(params, "VIUSocDisp"))

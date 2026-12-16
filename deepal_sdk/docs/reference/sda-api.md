@@ -38,7 +38,7 @@ Requests are GET or POST depending on the method. Authenticated calls carry:
 | `Timestamp` | Current Unix time in **seconds** |
 | `Version` | `1.12.0` |
 | `User-Agent` | `MyChangan/1.12.0 (Android; Deepal S05)` |
-| `X-VCS-User-Token` | `<access_token>` (only with a session) |
+| `X-VCS-User-Token` | `<access_token>` (only on authenticated calls with a session; never on the SMS code request or the token bind) |
 
 `Authorization` and `token` are not sent: the gateway ignores them and uses the VCS header.
 
@@ -48,7 +48,6 @@ Requests are GET or POST depending on the method. Authenticated calls carry:
 DeepalClient(
     access_token=None,
     base_url="https://m.sda.changan.com.cn",
-    timeout=15.0,
     httpx_client=None,
     on_exchange=None,
 )
@@ -57,7 +56,10 @@ DeepalClient(
 - `access_token` may be provided at construction or assigned later; authenticated calls without
   one raise `DeepalAuthError` before any request.
 - `httpx_client` injects an `httpx.AsyncClient`; the SDK uses it as-is and never closes it.
-  Otherwise the client is created in the constructor and `close()` releases it.
+  Otherwise the client is created on the first request in a worker thread and `close()` releases
+  it; closing a client that never made a request is a no-op.
+- Every HTTP request is bounded to the fixed 30-second timeout; the value is not configurable and a
+  `timeout` argument raises `TypeError`. `client.timeout` is read-only.
 - `on_exchange` is an optional synchronous callback that receives one structured event per REST
   exchange, with the same envelope as the international client. It is never called for MQTT
   because this client is REST-only. Redact the event before persisting it.
@@ -102,7 +104,7 @@ international field spellings:
 | --- | --- |
 | `car_id`, `carId`, `id` | `car_id` |
 | `vin` | `vin` |
-| `series_name`, `carModelName` (default `Deepal S05`) | `series_name` |
+| `series_name`, `carModelName` (`None` when both are missing) | `series_name` |
 | `car_name`, `nickName` | `car_name` |
 | `car_num`, `licensePlate` | `license_plate` |
 | `car_pic`, `thumbnailUrl` | `thumbnail_url` |
@@ -128,7 +130,12 @@ addresses vehicles by car id:
 | `DoorFLOpen`, `DoorFROpen`, `DoorRLOpen`, `DoorRROpen` | Open doors | `doors.driver_door_open`, `passenger_door_open`, `rear_left_door_open`, `rear_right_door_open` |
 | `TrunkOpen` / `HoodOpen` | Boot / hood | `doors.trunk_open` / `doors.hood_open` |
 | `AcPowerOn` | Climate on | `climate.power_on` |
-| `AcTargetTemp` | Target temperature (raw) | `climate.target_temperature_c` |
+| `AcTargetTemp` | Target temperature (°C; non-numeric values are `None`) | `climate.target_temperature_c` |
+
+The first key that is present wins, so a `0` reading is kept instead of falling back to the alias.
+Flags accept booleans and numbers, including numeric strings (`"0"` is off); a missing flag is off,
+except `DoorsLocked`, which keeps the model default `True` because the model has no unknown lock
+state. A `data` value that is not an object reads as an empty condition.
 
 `last_updated_timestamp` is set to the local time of the response because the payload does not
 report a reliable timestamp. The untouched payload is available in `raw_data`; only the fields in

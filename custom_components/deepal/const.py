@@ -120,6 +120,7 @@ DIAGNOSTICS_DOWNLOAD_TTL_MINUTES = 10
 
 # Device Info
 MANUFACTURER = "Changan Auto"
+MODEL_BRAND = "Deepal"
 DEFAULT_MODEL = "Deepal S05 Max"
 
 # Bundled dashboard card

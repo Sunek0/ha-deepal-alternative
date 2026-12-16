@@ -452,6 +452,16 @@ _SET_OUTSIDE_MESSAGE = (
 )
 
 
+def _off_failed_error(err: Exception) -> HomeAssistantError:
+    """Return the translated error for a switch-off the car did not accept."""
+    return HomeAssistantError(
+        f"Could not switch off the charge schedule: {err}",
+        translation_domain=DOMAIN,
+        translation_key="charge_schedule_off_failed",
+        translation_placeholders={"error": str(err)},
+    )
+
+
 async def _active_plan_ids_after_off(
     coordinator: Any, vehicle: Any
 ) -> list[str] | None:
@@ -538,7 +548,7 @@ async def _async_set_phev_schedule(
         current = data.get(vehicle.car_id)
         if current is not None:
             _optimistic_schedule(start, end, False)(current)
-            coordinator.async_set_updated_data(data)
+            coordinator._publish(data)
         return "noop"
     try:
         await _delete_plans_verified(
@@ -547,16 +557,27 @@ async def _async_set_phev_schedule(
     except (HomeAssistantError, DeepalError) as err:
         # Never fall through to add-plan here: it would create an enabled plan
         # instead of switching the schedule off.
-        raise HomeAssistantError(
-            f"Could not switch off the charge schedule: {err}"
-        ) from err
+        raise _off_failed_error(err) from err
     _spawn(coordinator, _refresh_later(coordinator), "deepal_refresh_after_plan")
     remaining = await _active_plan_ids_after_off(coordinator, vehicle)
+    if remaining is None:
+        # The delete was accepted, but without the plan list nothing confirms
+        # that the car applied it.
+        raise HomeAssistantError(
+            "The charge schedule switch-off was sent, but the car's plan list "
+            "could not be read to confirm it",
+            translation_domain=DOMAIN,
+            translation_key="charge_schedule_off_unconfirmed",
+        )
     if remaining:
         # An accepted command is not a confirmed state change.
+        plans = ", ".join(remaining)
         raise HomeAssistantError(
             "Could not switch off the charge schedule: the car still lists the "
-            f"plan(s) {', '.join(remaining)} as active"
+            f"plan(s) {plans} as active",
+            translation_domain=DOMAIN,
+            translation_key="charge_schedule_off_still_active",
+            translation_placeholders={"plans": plans},
         )
     return "delete-plan"
 
@@ -669,9 +690,7 @@ async def async_set_charge_schedule(
                     except (HomeAssistantError, DeepalError) as err:
                         # Never fall through to add-plan here: it would create
                         # an enabled plan instead of switching it off.
-                        raise HomeAssistantError(
-                            f"Could not switch off the charge schedule: {err}"
-                        ) from err
+                        raise _off_failed_error(err) from err
 
             if plan_id:
                 strategy = "modify-plan"

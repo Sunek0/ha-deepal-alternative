@@ -40,7 +40,7 @@
       "message": "La commande Deepal a échoué avec le code de résultat {code} : {message} (le véhicule n'a pas accepté la commande ; il est peut-être hors ligne ou occupé, réessayez lorsqu'il est réveillé)"
     },
     "invalid_charge_schedule_time": {
-      "message": "Heure de charge invalide {value!r} ; utilisez HH:MM ou HHMM."
+      "message": "Heure de charge invalide {value} ; utilisez HH:MM ou HHMM."
     },
     "charge_schedule_no_target": {
       "message": "Aucun véhicule Deepal ne correspond à la cible du service."
@@ -59,6 +59,15 @@
     },
     "charge_schedule_set_outside_off": {
       "message": "Impossible de désactiver le programme de charge : il a été défini dans l'app Deepal ou dans la voiture, et la voiture n'accepte pas de le modifier depuis Home Assistant. Désactivez-le dans l'app ou dans la voiture."
+    },
+    "charge_schedule_off_failed": {
+      "message": "Impossible de désactiver le programme de charge : {error}"
+    },
+    "charge_schedule_off_still_active": {
+      "message": "Impossible de désactiver le programme de charge : la voiture indique toujours le ou les plans {plans} comme actifs."
+    },
+    "charge_schedule_off_unconfirmed": {
+      "message": "La désactivation du programme de charge a été envoyée, mais la liste des plans de la voiture n'a pas pu être lue pour la confirmer. Vérifiez à nouveau le programme dans quelques minutes."
     },
     "tlv_probe_unavailable": {
       "message": "Le test de connexion en temps réel n'est disponible que pour les véhicules TLV avec une session de compte."
@@ -245,6 +254,8 @@
     "error": {
       "invalid_pin": "Le code PIN de contrôle n'est pas valide pour ce compte.",
       "pin_rate_limited": "Plus aucune tentative de code PIN ; attendez avant de réessayer.",
+      "cannot_connect": "Impossible de joindre l'API Changan Deepal pour vérifier le code PIN. Réessayez plus tard.",
+      "session_expired": "La session du compte a expiré : le code PIN n'a pas pu être vérifié. Attendez que l'intégration la renouvelle ou réauthentifiez l'entrée, puis réessayez.",
       "confirm_delete": "Coche « Confirmer la suppression » pour supprimer les fichiers de diagnostic.",
       "no_diagnostics_file": "Il n'y a pas encore de fichier à télécharger.",
       "diagnostics_action_failed": "L'action de diagnostic n'a pas pu être terminée. Consulte le journal de Home Assistant."
@@ -267,61 +278,61 @@
         "name": "Kilométrage total"
       },
       "tire_pressure_front_left": {
-        "name": "Pression pneu avant gauche"
+        "name": "Pression du pneu avant gauche"
       },
       "tire_pressure_front_right": {
-        "name": "Pression pneu avant droit"
+        "name": "Pression du pneu avant droit"
       },
       "tire_pressure_rear_left": {
-        "name": "Pression pneu arrière gauche"
+        "name": "Pression du pneu arrière gauche"
       },
       "tire_pressure_rear_right": {
-        "name": "Pression pneu arrière droit"
+        "name": "Pression du pneu arrière droit"
       },
       "seat_heating_level_front_left": {
-        "name": "Chauffage siège niveau avant gauche"
+        "name": "Niveau de chauffage du siège avant gauche"
       },
       "seat_heating_level_front_right": {
-        "name": "Chauffage siège niveau avant droit"
+        "name": "Niveau de chauffage du siège avant droit"
       },
       "seat_heating_level_rear_left": {
-        "name": "Chauffage siège niveau arrière gauche"
+        "name": "Niveau de chauffage du siège arrière gauche"
       },
       "seat_heating_level_rear_right": {
-        "name": "Chauffage siège niveau arrière droit"
+        "name": "Niveau de chauffage du siège arrière droit"
       },
       "seat_ventilation_level_front_left": {
-        "name": "Ventilation siège niveau avant gauche"
+        "name": "Niveau de ventilation du siège avant gauche"
       },
       "seat_ventilation_level_front_right": {
-        "name": "Ventilation siège niveau avant droit"
+        "name": "Niveau de ventilation du siège avant droit"
       },
       "seat_ventilation_level_rear_left": {
-        "name": "Ventilation siège niveau arrière gauche"
+        "name": "Niveau de ventilation du siège arrière gauche"
       },
       "seat_ventilation_level_rear_right": {
-        "name": "Ventilation siège niveau arrière droit"
+        "name": "Niveau de ventilation du siège arrière droit"
       },
       "speed": {
         "name": "Vitesse"
       },
       "inside_temperature": {
-        "name": "Climatisation température intérieure"
+        "name": "Température intérieure"
       },
       "outside_temperature": {
-        "name": "Climatisation température extérieure"
+        "name": "Température extérieure"
       },
       "cabin_humidity": {
-        "name": "Climatisation humidité de l'habitacle"
+        "name": "Humidité de l'habitacle"
       },
       "absolute_humidity": {
-        "name": "Climatisation humidité absolue"
+        "name": "Humidité absolue de l'habitacle"
       },
       "inside_pm25": {
-        "name": "Climatisation PM2.5 intérieur"
+        "name": "PM2.5 intérieur"
       },
       "air_quality_level": {
-        "name": "Climatisation niveau de qualité de l'air"
+        "name": "Niveau de qualité de l'air"
       },
       "charge_status": {
         "name": "État de charge",
@@ -336,7 +347,7 @@
         }
       },
       "charge_mode": {
-        "name": "Charge type",
+        "name": "Type de charge",
         "state": {
           "ac": "AC",
           "dc": "DC"
@@ -346,13 +357,13 @@
         "name": "Courant de charge"
       },
       "ac_charge_current": {
-        "name": "Charge courant CA"
+        "name": "Courant de charge CA"
       },
       "dc_charge_current": {
-        "name": "Charge courant CC"
+        "name": "Courant de charge CC"
       },
       "remaining_charge_time": {
-        "name": "Charge temps restant"
+        "name": "Temps de charge restant"
       },
       "charge_limit": {
         "name": "Limite de charge"
@@ -399,7 +410,7 @@
         "name": "Dernière mise à jour"
       },
       "remaining_charge_time_formatted": {
-        "name": "Charge temps restant (H:MM)"
+        "name": "Temps de charge restant (H:MM)"
       },
       "climate_target_temperature": {
         "name": "Température cible de la climatisation"
@@ -414,16 +425,16 @@
         "name": "VIN"
       },
       "window_opening_front_left": {
-        "name": "Vitre avant gauche ouverture"
+        "name": "Ouverture de la vitre avant gauche"
       },
       "window_opening_front_right": {
-        "name": "Vitre avant droite ouverture"
+        "name": "Ouverture de la vitre avant droite"
       },
       "window_opening_rear_left": {
-        "name": "Vitre arrière gauche ouverture"
+        "name": "Ouverture de la vitre arrière gauche"
       },
       "window_opening_rear_right": {
-        "name": "Vitre arrière droite ouverture"
+        "name": "Ouverture de la vitre arrière droite"
       },
       "battery_voltage": {
         "name": "Tension de batterie"
@@ -443,22 +454,22 @@
     },
     "binary_sensor": {
       "charger_plugged": {
-        "name": "Charge branchée"
+        "name": "Chargeur branché"
       },
       "doors_lock_state": {
-        "name": "Porte verrouillage"
+        "name": "État du verrouillage des portes"
       },
       "tire_alarm_front_left": {
-        "name": "Alarme pneu avant gauche"
+        "name": "Alarme du pneu avant gauche"
       },
       "tire_alarm_front_right": {
-        "name": "Alarme pneu avant droit"
+        "name": "Alarme du pneu avant droit"
       },
       "tire_alarm_rear_left": {
-        "name": "Alarme pneu arrière gauche"
+        "name": "Alarme du pneu arrière gauche"
       },
       "tire_alarm_rear_right": {
-        "name": "Alarme pneu arrière droit"
+        "name": "Alarme du pneu arrière droit"
       },
       "window_open_front_left": {
         "name": "Vitre avant gauche ouverte"
@@ -485,22 +496,22 @@
         "name": "Connexion au cloud"
       },
       "high_beam": {
-        "name": "Éclairage feux de route"
+        "name": "Feux de route"
       },
       "low_beam": {
-        "name": "Éclairage feux de croisement"
+        "name": "Feux de croisement"
       },
       "position_lamp": {
-        "name": "Éclairage position"
+        "name": "Feux de position"
       },
       "left_turn_signal": {
-        "name": "Éclairage clignotant gauche"
+        "name": "Clignotant gauche"
       },
       "right_turn_signal": {
-        "name": "Éclairage clignotant droit"
+        "name": "Clignotant droit"
       },
       "any_door_open": {
-        "name": "Porte une ouverte"
+        "name": "Une porte ouverte"
       },
       "door_front_left": {
         "name": "Porte avant gauche"
@@ -521,43 +532,43 @@
         "name": "Capot"
       },
       "dc_gun_connected": {
-        "name": "Charge pistolet DC connecté"
+        "name": "Pistolet DC connecté"
       },
       "ac_gun_connected": {
-        "name": "Charge pistolet CA connecté"
+        "name": "Pistolet CA connecté"
       },
       "charging": {
-        "name": "Charge active"
+        "name": "En charge"
       },
       "charge_schedule_enabled": {
         "name": "Plage de charge activée"
       },
       "front_left_seat_heating": {
-        "name": "Chauffage siège avant gauche"
+        "name": "Chauffage du siège avant gauche"
       },
       "front_right_seat_heating": {
-        "name": "Chauffage siège avant droit"
+        "name": "Chauffage du siège avant droit"
       },
       "rear_left_seat_heating": {
-        "name": "Chauffage siège arrière gauche"
+        "name": "Chauffage du siège arrière gauche"
       },
       "rear_right_seat_heating": {
-        "name": "Chauffage siège arrière droit"
+        "name": "Chauffage du siège arrière droit"
       },
       "front_left_seat_ventilation": {
-        "name": "Ventilation siège avant gauche"
+        "name": "Ventilation du siège avant gauche"
       },
       "front_right_seat_ventilation": {
-        "name": "Ventilation siège avant droit"
+        "name": "Ventilation du siège avant droit"
       },
       "key_battery_low": {
         "name": "Pile de la clé faible"
       },
       "air_recirculation": {
-        "name": "Climatisation recirculation d'air"
+        "name": "Recirculation d'air"
       },
       "rear_fog_lamp": {
-        "name": "Éclairage antibrouillard arrière"
+        "name": "Feu de brouillard arrière"
       },
       "warning_12v_battery": {
         "name": "Voyant batterie 12 V"
@@ -639,28 +650,28 @@
         "name": "Limite de charge"
       },
       "seat_heating_level_front_left": {
-        "name": "Chauffage siège niveau avant gauche"
+        "name": "Niveau de chauffage du siège avant gauche"
       },
       "seat_heating_level_front_right": {
-        "name": "Chauffage siège niveau avant droit"
+        "name": "Niveau de chauffage du siège avant droit"
       },
       "seat_heating_level_rear_left": {
-        "name": "Chauffage siège niveau arrière gauche"
+        "name": "Niveau de chauffage du siège arrière gauche"
       },
       "seat_heating_level_rear_right": {
-        "name": "Chauffage siège niveau arrière droit"
+        "name": "Niveau de chauffage du siège arrière droit"
       },
       "seat_ventilation_level_front_left": {
-        "name": "Ventilation siège niveau avant gauche"
+        "name": "Niveau de ventilation du siège avant gauche"
       },
       "seat_ventilation_level_front_right": {
-        "name": "Ventilation siège niveau avant droit"
+        "name": "Niveau de ventilation du siège avant droit"
       },
       "seat_ventilation_level_rear_left": {
-        "name": "Ventilation siège niveau arrière gauche"
+        "name": "Niveau de ventilation du siège arrière gauche"
       },
       "seat_ventilation_level_rear_right": {
-        "name": "Ventilation siège niveau arrière droit"
+        "name": "Niveau de ventilation du siège arrière droit"
       }
     },
     "switch": {

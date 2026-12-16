@@ -284,3 +284,112 @@ def test_redact_for_log_accepts_a_larger_string_limit():
     out = redact_for_log({"note": "x" * 600}, max_string_length=1000)
 
     assert out["note"] == "x" * 600
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "car_num",
+        "carNum",
+        "car_pic",
+        "carPic",
+        "caUserId",
+        "ca_user_id",
+        "cacUserId",
+        "cac_user_id",
+        "tspUserId",
+        "hwId",
+        "loginDid",
+        "login_did",
+        "iccid",
+        "imei",
+        "realName",
+        "engineNo",
+        "frameNo",
+        "detailAddress",
+    ],
+)
+def test_plate_account_and_hardware_ids_are_sensitive(key):
+    assert is_sensitive_key(key), key
+
+
+def test_sda_vehicle_and_session_payload_is_masked():
+    payload = {
+        "data": [
+            {
+                "carId": "car-1",
+                "car_num": "TEST-PLATE-1",
+                "car_pic": "https://img.example.invalid/car.png",
+                "carModelName": "Deepal S07",
+            }
+        ],
+        "session": {
+            "caUserId": "ca-user-1",
+            "cacUserId": "cac-user-1",
+            "tspUserId": "tsp-user-1",
+            "hwId": "hw-1",
+            "loginDid": "did-1",
+        },
+    }
+
+    out = redact_for_log(payload)
+
+    vehicle = out["data"][0]
+    assert vehicle["car_num"] == "[redacted]"
+    assert vehicle["car_pic"] == "[redacted]"
+    assert vehicle["carModelName"] == "Deepal S07"
+    assert set(out["session"].values()) == {"[redacted]"}
+
+
+def test_hardening_keys_do_not_mask_telemetry():
+    """The new exact keys must not hide readings that merely share letters."""
+    for key in (
+        "soc",
+        "heartTimeInterval",
+        "engineStatus",
+        "frameRate",
+        "realTimePower",
+        "addressType",
+        "carNumberOfSeats",
+        "imeiStatus",
+        "hwVersion",
+        "userType",
+        "frontLeftTyrePressure",
+        "carModelName",
+    ):
+        assert not is_sensitive_key(key), key
+
+
+@pytest.mark.parametrize("key", ["commandId", "command_id", "COMMAND-ID"])
+def test_command_id_spellings_are_masked(key):
+    out = redact_for_log({key: "00000000000000000000000000000000_1797236670923_1"})
+
+    assert out[key] == "[redacted]_1797236670923_1"
+
+
+def test_command_id_prefix_with_underscores_is_fully_masked():
+    from deepal.redact import redact_command_id
+
+    assert redact_command_id("DID_A_B_1797236670923_1") == "[redacted]_1797236670923_1"
+    assert redact_command_id("device-did_1797236670923") == "[redacted]_1797236670923"
+    assert redact_command_id("plain") == "plain"
+
+
+def test_command_id_inside_text_is_masked():
+    text = "command 0123456789abcdef0123456789abcdef_1797236670923_1 failed"
+
+    out = redact_for_log({"error": text, "items": [text]})
+
+    expected = "command [redacted]_1797236670923_1 failed"
+    assert out["error"] == expected
+    assert out["items"] == [expected]
+    # Ordinary text with underscores and numbers stays readable.
+    assert redact_for_log({"note": "seat_level_2_3"}) == {"note": "seat_level_2_3"}
+
+
+def test_mask_identifier_keeps_only_a_short_suffix():
+    from deepal.redact import mask_identifier
+
+    assert mask_identifier("vehicle-0000000001234") == "[redacted]1234"
+    assert mask_identifier("short") == "[redacted]"
+    assert mask_identifier(None) == "[redacted]"

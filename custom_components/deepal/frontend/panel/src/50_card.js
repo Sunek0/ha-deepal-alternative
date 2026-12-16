@@ -2,6 +2,12 @@
 // render-key handling. The single dashboard card (70_card.js) provides the
 // hero, the configurable sections and the settings panel.
 
+/** Whether an element is a text, time or selection field. */
+function isEditableField(element) {
+  const tag = element && element.tagName ? String(element.tagName).toUpperCase() : "";
+  return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
+}
+
 class DeepalCardBase extends HTMLElement {
   constructor() {
     super();
@@ -19,6 +25,11 @@ class DeepalCardBase extends HTMLElement {
     installPointerFreeze(this);
     this.shadowRoot.addEventListener("click", (event) => this._onClick(event));
     this.shadowRoot.addEventListener("change", (event) => this._onChange(event));
+    this.shadowRoot.addEventListener("focusout", (event) => {
+      // Focus moving to another field of the card keeps the update deferred.
+      if (isEditableField(event.relatedTarget)) return;
+      this._flushPendingRender(true);
+    });
   }
 
   connectedCallback() {
@@ -40,10 +51,25 @@ class DeepalCardBase extends HTMLElement {
     ) {
       return;
     }
-    if (this._pointerDown) {
+    // Replacing the DOM under a pressed pointer swallows the click, and under
+    // a focused input it drops the focus and the partial value.
+    if (this._pointerDown || this._editingField()) {
       this._renderPending = true;
       return;
     }
+    this._render();
+  }
+
+  /** True while one of the card's inputs or selectors has focus. */
+  _editingField() {
+    return isEditableField(this.shadowRoot.activeElement);
+  }
+
+  /** Apply a deferred update once no pointer is pressed and no field is edited. */
+  _flushPendingRender(focusLeft = false) {
+    if (!this._renderPending || this._pointerDown) return;
+    if (!focusLeft && this._editingField()) return;
+    this._renderPending = false;
     this._render();
   }
 
@@ -61,10 +87,9 @@ class DeepalCardBase extends HTMLElement {
   _syncVehicles() {
     this._vehicles = discoverVehicles(this._hass || {});
     const configured = this._config && this._config.device_id;
-    if (
-      configured &&
-      this._vehicles.some((vehicle) => vehicle.deviceId === configured)
-    ) {
+    if (configured) {
+      // A configured vehicle that is not discovered selects nothing: the card
+      // must never show or control another car in its place.
       this._deviceId = configured;
       return;
     }
@@ -102,9 +127,45 @@ class DeepalCardBase extends HTMLElement {
       return true;
     } catch (error) {
       const message = error && (error.message || error.error || String(error));
-      this._error = message || this._t("command_failed");
+      this._error =
+        (await this._translatedError(error)) ||
+        message ||
+        this._t("command_failed");
       this._render();
       return false;
+    }
+  }
+
+  /**
+   * Home Assistant translation of a service error, or "" when it has none.
+   *
+   * The backend sends the English message plus the translation domain, key
+   * and placeholders; the exceptions category may need loading first.
+   */
+  async _translatedError(error) {
+    const key = error && error.translation_key;
+    const hass = this._hass;
+    if (!key || !hass) return "";
+    const domain = error.translation_domain || "deepal";
+    let localize = hass.localize;
+    try {
+      if (typeof hass.loadBackendTranslation === "function") {
+        const loaded = await hass.loadBackendTranslation("exceptions", domain);
+        if (typeof loaded === "function") localize = loaded;
+      }
+    } catch (loadError) {
+      // Keep the current translations; the message is the fallback.
+    }
+    if (typeof localize !== "function") return "";
+    try {
+      return (
+        localize(
+          `component.${domain}.exceptions.${key}.message`,
+          error.translation_placeholders || {},
+        ) || ""
+      );
+    } catch (localizeError) {
+      return "";
     }
   }
 
@@ -139,19 +200,21 @@ class DeepalCardBase extends HTMLElement {
       case "lock-toggle": {
         const id = entity("lock", "doors");
         if (!id) return;
-        const locked = stateFor(hass, id)?.state === "locked";
-        this._callService("lock", locked ? "unlock" : "lock", {
-          entity_id: id,
-        });
+        // The action definition decides the direction when it is shown, so a
+        // confirmation dialog sends what it described.
+        const service =
+          target.dataset.service ||
+          (stateFor(hass, id)?.state === "locked" ? "unlock" : "lock");
+        this._callService("lock", service, { entity_id: id });
         return;
       }
       case "cover-toggle": {
         const id = entity("cover", target.dataset.key);
         if (!id) return;
-        const open = stateFor(hass, id)?.state === "open";
-        this._callService("cover", open ? "close_cover" : "open_cover", {
-          entity_id: id,
-        });
+        const service =
+          target.dataset.service ||
+          (stateFor(hass, id)?.state === "open" ? "close_cover" : "open_cover");
+        this._callService("cover", service, { entity_id: id });
         return;
       }
       case "climate-mode": {

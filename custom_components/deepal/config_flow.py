@@ -19,6 +19,8 @@ from .deepal import (
     DeepalAPIError,
     DeepalAuthError,
     DeepalClient,
+    DeepalCommandAuthError,
+    DeepalConnectionError,
     DeepalError,
     DeepalIntlClient,
     DeepalRateLimitError,
@@ -174,10 +176,10 @@ def _login_error(err: DeepalError) -> str:
     """Map a login failure to a user-facing form error key."""
     if isinstance(err, DeepalRateLimitError):
         return "too_many_codes"
-    message = str(err)
-    if "CAC_1_1_01_024" in message:
+    code = str(getattr(err, "code", "") or "")
+    if code == "CAC_1_1_01_024":
         return "account_not_registered"
-    if "APP_1_1_07_002" in message:
+    if code == "APP_1_1_07_002":
         return "bad_code"
     if isinstance(err, DeepalAuthError):
         return "invalid_auth"
@@ -217,7 +219,17 @@ async def _control_pin_validation_error(
         await client.check_control_code(pin)
     except DeepalRateLimitError:
         return {"base": "pin_rate_limited"}
-    except (DeepalAuthError, DeepalAPIError):
+    except DeepalConnectionError:
+        return {"base": "cannot_connect"}
+    except DeepalCommandAuthError:
+        # The PIN exchange itself was refused (no rcToken, PIN expired or unset).
+        return {"base": "invalid_pin"}
+    except DeepalAuthError:
+        # The account session was rejected: the PIN was never checked.
+        return {"base": "session_expired"}
+    except DeepalAPIError as err:
+        if (err.status_code or 0) >= 500:
+            return {"base": "cannot_connect"}
         return {"base": "invalid_pin"}
     return {}
 
@@ -673,14 +685,19 @@ class DeepalConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if entry is not None:
             configured_user_id = entry.data.get(CONF_USER_ID)
             login_user_id = token.user_id or client.user_id
-            if (
-                configured_user_id
-                and login_user_id
-                and configured_user_id != login_user_id
-            ):
+            configured_vehicle_id = entry.data.get(CONF_VEHICLE_ID)
+            if configured_user_id and login_user_id:
+                wrong_account = configured_user_id != login_user_id
+            else:
+                # Without both user ids only the vehicle tells the accounts
+                # apart: the new account must still list the configured car.
+                wrong_account = bool(configured_vehicle_id) and not any(
+                    candidate.car_id == configured_vehicle_id
+                    for candidate in vehicles
+                )
+            if wrong_account:
                 await client.close()
                 return self.async_abort(reason="wrong_account")
-            configured_vehicle_id = entry.data.get(CONF_VEHICLE_ID)
 
         vehicle: Vehicle = vehicles[0]
         if entry is not None and configured_vehicle_id:
@@ -831,6 +848,8 @@ class DeepalOptionsFlow(OptionsFlowWithReload):
         options = dict(self.config_entry.options)
         if user_input is not None:
             options, action, confirm_delete = self._split_diagnostics(user_input)
+            # An emptied PIN field is not submitted: a missing key clears it.
+            options[CONF_CONTROL_PIN] = str(options.get(CONF_CONTROL_PIN) or "")
             if CONF_ENVIRONMENT in options:
                 options[CONF_ENVIRONMENT] = resolve_environment(
                     self.config_entry.data.get(CONF_COUNTRY, DEFAULT_COUNTRY),
@@ -1055,8 +1074,13 @@ class DeepalOptionsFlow(OptionsFlowWithReload):
                     unit_of_measurement="s",
                 )
             ),
+            # A suggested value, not a default: the frontend omits an emptied
+            # optional field, and a default would bring the old PIN back.
             vol.Optional(
-                CONF_CONTROL_PIN, default=options.get(CONF_CONTROL_PIN, "")
+                CONF_CONTROL_PIN,
+                description={
+                    "suggested_value": options.get(CONF_CONTROL_PIN, "")
+                },
             ): selector.TextSelector(
                 selector.TextSelectorConfig(
                     type=selector.TextSelectorType.PASSWORD

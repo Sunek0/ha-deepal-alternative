@@ -2512,3 +2512,260 @@ def test_normalize_s05_params_drops_the_wake_dc_current_sentinel():
     condition = normalize_s05_params({"BattDCChrgInCurr": -400.0, "ChrgSts": 3})
 
     assert condition["charge"]["dcChargeCurrent"] == 0.0
+
+
+# --- harden-mqtt-sessions -------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_packet_reader_keeps_a_packet_split_across_a_timeout():
+    from deepal.mqtt import MqttPacketReader
+
+    reader = asyncio.StreamReader()
+    writer = _RecordingWriter()
+    packets = MqttPacketReader(reader, writer, keepalive=50)
+    split = build_publish_packet(
+        "$vdp/did/properties/get/res", {"r": "x", "soc": 50, "pad": "A" * 300}
+    )
+    reader.feed_data(split[:60])
+    with pytest.raises(asyncio.TimeoutError):
+        await packets.read(0.05)
+    reader.feed_data(split[60:])
+    reader.feed_data(build_publish_packet("$vdp/did/properties/get/res", {"r": "y"}))
+
+    first, body = await packets.read(0.5)
+    assert parse_publish(first, body)[1]["r"] == "x"
+    first, body = await packets.read(0.5)
+    assert parse_publish(first, body)[1]["r"] == "y"
+    packets.close()
+
+
+@pytest.mark.asyncio
+async def test_packet_reader_pings_across_short_reads():
+    from deepal.mqtt import MqttPacketReader
+
+    reader = asyncio.StreamReader()
+    writer = _RecordingWriter()
+    packets = MqttPacketReader(reader, writer, keepalive=0.05)
+    for _ in range(8):
+        with pytest.raises(asyncio.TimeoutError):
+            await packets.read(0.02)
+    packets.close()
+
+    assert writer.data.count(build_pingreq_packet()) >= 2
+
+
+@pytest.mark.asyncio
+async def test_packet_reader_acknowledges_a_qos1_payload_that_is_not_json():
+    from deepal.mqtt import MqttPacketReader, publish_json
+
+    reader = asyncio.StreamReader()
+    writer = _RecordingWriter()
+    body = b"\x00\x01t" + b"\x00\x09" + b"\x00" + b"\x01\x02binary"
+    reader.feed_data(bytes([0x32, len(body)]) + body)
+    packets = MqttPacketReader(reader, writer)
+
+    raw = await packets.read_publish(0.5)
+
+    assert raw is not None and raw.packet_id == 9
+    assert bytes(writer.data) == build_puback_packet(9)
+    with pytest.raises(ValueError):
+        publish_json(raw)
+
+
+@pytest.mark.asyncio
+async def test_read_packet_rejects_a_fifth_length_byte():
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"\x30\xff\xff\xff\xff\x01")
+
+    with pytest.raises(ValueError):
+        await asyncio.wait_for(read_packet(reader), timeout=1.0)
+
+
+def test_variable_byte_integer_rejects_a_fifth_byte():
+    from deepal.mqtt import read_variable_byte_integer
+
+    assert read_variable_byte_integer(b"\xff\xff\xff\x7f") == (268435455, 4)
+    with pytest.raises(ValueError):
+        read_variable_byte_integer(b"\xff\xff\xff\xff\x01")
+
+
+def test_server_keep_alive_zero_keeps_the_cluster_keepalive():
+    info = parse_connack_info(0x20, b"\x00\x00\x03\x13\x00\x00")
+    assert info is not None
+
+    settings = MqttBrokerSettings(qos=1, keepalive=60).with_connack(info)
+
+    assert settings.server_keep_alive == 0
+    assert settings.effective_keepalive == 60
+
+
+@pytest.mark.parametrize(
+    "tree",
+    [
+        [
+            {"id": "1", "commandCode": "Get_CarCondition", "deviceId": "did"},
+            {"parentId": "1", "propertyCode": "soc"},
+        ],
+        [{"id": "0", "parentId": "0", "commandCode": "Get_CarCondition"}],
+        [
+            {"id": "1", "commandCode": "Get_CarCondition", "deviceId": "did"},
+            {"id": "2", "parentId": "1", "propertyCode": "soc"},
+            {"id": "1", "parentId": "2", "propertyCode": "range"},
+        ],
+    ],
+)
+def test_sda_condition_plan_terminates_on_cyclic_trees(tree):
+    plan = sda_condition_plan({"functionList": tree})
+
+    assert plan.command_code == "Get_CarCondition"
+
+
+def test_aes_cbc_decrypt_reports_a_corrupt_gzip_body_as_value_error():
+    import base64
+    import gzip
+    import hashlib
+
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    key, req_id = "secret-key-12345", "req-1"
+    compressed = gzip.compress(json.dumps([{"params": {"soc": 50}}]).encode())
+
+    def encrypt(blob: bytes) -> str:
+        padder = padding.PKCS7(128).padder()
+        data = padder.update(base64.b64encode(blob)) + padder.finalize()
+        encryptor = Cipher(
+            algorithms.AES(key.encode()),
+            modes.CBC(hashlib.md5(req_id.encode()).digest()),
+        ).encryptor()
+        return base64.b64encode(encryptor.update(data) + encryptor.finalize()).decode()
+
+    import zlib
+
+    corrupt = bytearray(compressed)
+    corrupt[14] ^= 0xFF
+    corrupt[15] ^= 0xFF
+    corrupt[16] ^= 0xFF
+    blobs = [compressed[:-12], bytes(corrupt)]
+    large = gzip.compress(json.dumps([{str(i): i for i in range(60)}]).encode())
+    for index in range(10, len(large)):
+        flipped = bytearray(large)
+        flipped[index] ^= 0x55
+        try:
+            gzip.decompress(bytes(flipped))
+        except zlib.error:
+            blobs.append(bytes(flipped))
+            break
+        except Exception:  # noqa: BLE001 - only a zlib.error case is wanted
+            continue
+    assert len(blobs) == 3
+    for blob in blobs:
+        with pytest.raises(ValueError):
+            aes_cbc_decrypt(encrypt(blob), key, req_id)
+
+
+def test_non_finite_report_timestamps_are_absent():
+    for value in (float("nan"), float("inf"), float("-inf")):
+        assert s05_report_timestamp({"lastUpdatedTime": value}) is None
+    normalized = normalize_s05_params({"lastUpdatedTime": float("nan"), "soc": 40})
+    assert normalized["vehicleStatus"]["soc"] == 40
+
+
+class _SilentPeerWriter(_RecordingWriter):
+    """Writer whose peer never confirms the close."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.aborted = False
+        writer = self
+
+        class _Transport:
+            def abort(self) -> None:
+                writer.aborted = True
+
+        self.transport = _Transport()
+
+    async def wait_closed(self) -> None:
+        await asyncio.sleep(30)
+
+
+@pytest.mark.asyncio
+async def test_close_mqtt_writer_aborts_a_silent_peer_after_the_timeout():
+    from deepal.mqtt import close_mqtt_writer
+
+    writer = _SilentPeerWriter()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    await close_mqtt_writer(writer, 0.1)
+
+    assert loop.time() - started < 1.0
+    assert writer.closed and writer.aborted
+
+
+class _ConnectionScript:
+    """One scripted broker per connection attempt."""
+
+    def __init__(self, scripts: list[bytes], *, eof: list[bool]) -> None:
+        self.writers: list[_WriteLog] = []
+        self._scripts = list(scripts)
+        self._eof = list(eof)
+
+    async def open(self, host, port, *, ssl=None, server_hostname=None):
+        reader = asyncio.StreamReader()
+        reader.feed_data(self._scripts.pop(0))
+        if self._eof.pop(0):
+            reader.feed_eof()
+        writer = _WriteLog()
+        self.writers.append(writer)
+        return reader, writer
+
+
+@pytest.mark.asyncio
+async def test_sda_broker_session_tries_the_next_did_after_a_broker_close(monkeypatch):
+    script = _ConnectionScript(
+        [b"", _connack(0x00) + _suback(1, [0x01])], eof=[True, False]
+    )
+    monkeypatch.setattr(asyncio, "open_connection", script.open)
+
+    result = await sda_broker_session(
+        "prod-appmq.example",
+        8883,
+        device_ids=["did-1", "did-2"],
+        password="token-123",
+        topics=lambda did: [f"$vdp/{did}/car-1/server/event"],
+        seconds=0.02,
+        timeout=1.0,
+    )
+
+    assert result.connected is True
+    assert result.device_id == "did-2"
+    assert result.attempts[0] == {"device_id": "did-1", "error": "IncompleteReadError"}
+    assert result.subscriptions == (
+        {"topic": "$vdp/did-2/car-1/server/event", "reason": 0x01},
+    )
+    assert all(writer.closed for writer in script.writers)
+
+
+@pytest.mark.asyncio
+async def test_sda_broker_session_closes_the_socket_when_cancelled(monkeypatch):
+    script = _ConnectionScript([b""], eof=[False])
+    monkeypatch.setattr(asyncio, "open_connection", script.open)
+
+    task = asyncio.create_task(
+        sda_broker_session(
+            "prod-appmq.example",
+            8883,
+            device_ids=["did-1"],
+            password="token-123",
+            seconds=0.02,
+            timeout=5.0,
+        )
+    )
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert script.writers[0].closed

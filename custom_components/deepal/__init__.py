@@ -13,6 +13,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.httpx_client import get_async_client
 from homeassistant.helpers.storage import Store
 
@@ -54,14 +55,18 @@ from .const import (
 )
 from .coordinator import DeepalDataUpdateCoordinator
 from .runtime_data import DeepalConfigEntry, DeepalRuntimeData
+from .snapshot import SNAPSHOT_VERSION, snapshot_store_key
 from .services import async_register_services
 from .model_assets import (
     DATA_MODEL_ENTRIES,
     VehicleModelAssetManager,
     async_register_vehicle_model_view,
+    async_remove_entry_caches,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 def _charging_store(hass: HomeAssistant, entry: DeepalConfigEntry) -> Store:
@@ -505,6 +510,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: DeepalConfigEntry) -> b
         )
         if callable(stop_session):
             await stop_session()
+        # Write what the delayed saves still hold, so a reload restores it.
+        flush_stores = getattr(runtime_data.coordinator, "async_flush_stores", None)
+        if callable(flush_stores):
+            await flush_stores()
         await runtime_data.client.close()
 
     if unload_ok:
@@ -516,11 +525,18 @@ async def async_unload_entry(hass: HomeAssistant, entry: DeepalConfigEntry) -> b
 async def async_remove_entry(hass: HomeAssistant, entry: DeepalConfigEntry) -> None:
     """Clean up the entry's stored data and log out the international session.
 
-    The charging sessions are always removed; the logout is best-effort: the
+    The charging sessions and the stored condition are always removed; the logout is best-effort: the
     logout and the client teardown are wrapped so a network or configuration
     failure is only logged and never blocks the removal.
     """
+    # An entry that is not loaded may still hold its coordinator: removing its
+    # stores also cancels a pending delayed save that would write them again.
+    coordinator = getattr(getattr(entry, "runtime_data", None), "coordinator", None)
+    remove_stores = getattr(coordinator, "async_remove_stores", None)
+    if callable(remove_stores):
+        await remove_stores()
     await _charging_store(hass, entry).async_remove()
+    await Store(hass, SNAPSHOT_VERSION, snapshot_store_key(entry.entry_id)).async_remove()
     await async_remove_capture(hass, entry)
     hass.data.get(DOMAIN, {}).get(DATA_PENDING_VEHICLE_REMOVALS, {}).pop(
         entry.entry_id, None
@@ -538,6 +554,10 @@ async def async_remove_entry(hass: HomeAssistant, entry: DeepalConfigEntry) -> N
         )
     if manager is not None:
         await manager.async_remove_cache()
+    try:
+        await async_remove_entry_caches(hass, entry.entry_id)
+    except Exception as err:  # noqa: BLE001 - removal must not fail
+        _LOGGER.warning("Deepal model cache removal failed: %s", err)
     ir.async_delete_issue(hass, DOMAIN, _mqtt_reauth_issue_id(entry))
     if not any(
         other.entry_id != entry.entry_id

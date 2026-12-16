@@ -43,7 +43,7 @@ Result of a successful login or refresh.
 | --- | --- | --- | --- |
 | `car_id` | `str` | required | Unique vehicle id used by every call |
 | `vin` | `str` | required | Vehicle identification number |
-| `series_name` | `str?` | `"Deepal S05"` | Series/model name |
+| `series_name` | `str?` | `None` | Series/model name; stays `None` when the gateway omits it |
 | `series_code` | `str?` | `None` | Series code (for example `CD701`) |
 | `model_name` | `str?` | `None` | Model name |
 | `model_code` | `str?` | `None` | Model code |

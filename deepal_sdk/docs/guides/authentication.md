@@ -140,7 +140,9 @@ it derives it from the private key.
 ```python
 if client.access_token_expires_soon():          # JWT exp within five minutes
     await client.refresh_tokens()
-await client.refresh_tokens(force=True)         # after an authentication rejection
+rejected = client.access_token                  # captured before the call
+...
+await client.refresh_tokens(force=True, rejected_token=rejected)  # after it was rejected
 ```
 
 - `access_token_expires_soon(margin_seconds=300)` parses the JWT exp claim lazily, so it works on
@@ -149,7 +151,9 @@ await client.refresh_tokens(force=True)         # after an authentication reject
   call returns the current session without sending a request or raising.
 - A refresh is single-flight (concurrent callers share one outcome) and runs proactively when the
   access token is about to expire.
-- `force=True` bypasses the window after a `DeepalAuthError`.
+- `force=True` bypasses the window after a `DeepalAuthError`. With `rejected_token`, a late
+  rejection of a token that another caller already replaced returns the current session without a
+  second refresh.
 - Omitted fields in the refresh response keep their previous values; when the response carries no
   new CAC token the SDK logs a warning and the CA/MQTT path keeps the old one.
 
