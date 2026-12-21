@@ -4,6 +4,16 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+## 1.10.0 - 2026-12-21
+
+### Fixed
+
+- **S07 charging follows live MQTT when the cable stays connected.** A verified AC stop now
+  clears the charging sensor immediately. Partial pushes and REST polls preserve fresh live
+  connector, current and remaining-time readings.
+
 ## 1.9.2-b8 - 2026-12-16
 
 ### Changed

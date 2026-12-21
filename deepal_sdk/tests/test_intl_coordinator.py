@@ -5,7 +5,7 @@ import json
 import logging
 import math
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -20,6 +20,7 @@ from homeassistant.helpers.update_coordinator import (
     UpdateFailed,
 )
 
+from custom_components.deepal.binary_sensor import build_binary_sensors
 from custom_components.deepal.charging import (
     ChargingSessionManager,
     charging_flag,
@@ -37,7 +38,11 @@ from custom_components.deepal.coordinator import (
     WakeResult,
 )
 from custom_components.deepal.deepal.models import TireStatus, TiresCondition
-from custom_components.deepal.deepal.mqtt import normalize_s07_params
+from custom_components.deepal.deepal.intl_mqtt import (
+    DeepalIntlMqttSession,
+    _VehicleContext,
+)
+from custom_components.deepal.deepal.mqtt import MqttTopics, normalize_s07_params
 from custom_components.deepal.deepal import (
     AuthToken,
     BatteryCondition,
@@ -6047,89 +6052,24 @@ async def test_s07_push_maps_verified_climate_and_keeps_rest_fields():
 
 @pytest.mark.asyncio
 async def test_s07_unplugged_live_guns_clear_a_stale_rest_charge():
-    client = _FakeIntlClient([])
-    base = VehicleCondition(
-        car_id="car-1",
-        vin="VIN-PLACEHOLDER-1",
-        battery=BatteryCondition(
-            charging_status="6",
-            charger_connected=True,
-            dc_gun_connected=True,
-            remaining_charge_time_min=89,
-        ),
-        last_updated_timestamp=1000,
-    )
-    base.raw_data = {
-        "charge": {
-            "chargeStatus": 6,
-            "chargeConStatus": 3,
-            "dcChargeGunConnectStatus": 1,
-            "remainChargeTime": 89,
-        }
-    }
-    coordinator, _updates = _coordinator(client, data={"car-1": base})
-    coordinator.vehicles = [_s07_vehicle()]
+    car = _S07Car()
+    await car.poll(_S07_AC_CHARGE)
+    assert await car.push(ac=0) == (False, False)
+    assert car.coordinator.data["car-1"].battery.remaining_charge_time_min == 0
 
-    raw = {
-        "lastUpdatedAt": 1001000,
-        "acChargeGunConnectionState": 0,
-        "dcDhargeGunConnectionState": 0,
-    }
-    pushed = client.parse_condition(
-        normalize_s07_params(raw),
-        "car-1",
-        model_code="SC6471EAHBEV",
-    )
-    pushed.mqtt_raw_data = raw
-    pushed.condition_source = "mqtt-push"
-    unplugged = coordinator._merge_condition("car-1", pushed)
-
-    assert unplugged.battery.charging_active is False
-    assert unplugged.battery.charger_connected is False
-    assert unplugged.battery.remaining_charge_time_min == 0
-
-    # A REST poll with the same stale charge block must not revive charging.
-    coordinator.data["car-1"] = unplugged
-    poll = base.model_copy(deep=True)
-    poll.condition_source = "rest"
-    held = coordinator._merge_condition("car-1", poll)
-    assert held.battery.charging_active is False
-    assert held.battery.remaining_charge_time_min == 0
+    # An unchanged REST block keeps the unplugged state.
+    assert await car.poll(_S07_AC_CHARGE) == (False, False)
+    assert car.coordinator.data["car-1"].battery.remaining_charge_time_min == 0
 
     # Reconnecting the AC gun releases the hold and restores the old estimate.
-    replug_raw = {
-        "lastUpdatedAt": 1002000,
-        "acChargeGunConnectionState": 1,
-        "dcDhargeGunConnectionState": 0,
-    }
-    replugged = client.parse_condition(
-        normalize_s07_params(replug_raw),
-        "car-1",
-        model_code="SC6471EAHBEV",
-    )
-    replugged.mqtt_raw_data = replug_raw
-    replugged.condition_source = "mqtt-push"
-    coordinator.data["car-1"] = held
-    restored = coordinator._merge_condition("car-1", replugged)
-    assert restored.battery.charging_active is None
-    assert coordinator._charging_flag("car-1", restored) is True
-    assert restored.battery.remaining_charge_time_min == 89
+    assert await car.push(ac=1) == (True, True)
+    battery = car.coordinator.data["car-1"].battery
+    assert battery.charging_active is None
+    assert battery.remaining_charge_time_min == 89
 
-    # A real REST change (a new estimate) releases any stale state.
-    coordinator.data["car-1"] = restored
-    changed = base.model_copy(deep=True)
-    changed.condition_source = "rest"
-    changed.battery.remaining_charge_time_min = 100
-    changed.raw_data = {
-        "charge": {
-            "chargeStatus": 6,
-            "chargeConStatus": 3,
-            "dcChargeGunConnectStatus": 1,
-            "remainChargeTime": 100,
-        }
-    }
-    changed_merge = coordinator._merge_condition("car-1", changed)
-    assert changed_merge.battery.remaining_charge_time_min == 100
+    await car.poll({**_S07_AC_CHARGE, "remainChargeTime": 100})
+    assert car.coordinator.data["car-1"].battery.remaining_charge_time_min == 100
+    car.stop()
 
 
 def test_s07_invalid_car_status_and_warning_three_keep_unknown():
@@ -6272,10 +6212,11 @@ _S07_AC_CHARGE = {
 class _S07Car:
     """An S07 whose REST polls and live pushes go through the real update path."""
 
-    def __init__(self) -> None:
+    def __init__(self, vehicle: Vehicle | None = None) -> None:
         self.client = _FakeIntlClient([])
         self.coordinator, _ = _coordinator(self.client)
-        self.coordinator.vehicles = [_s07_vehicle()]
+        self.vehicle = vehicle or _s07_vehicle()
+        self.coordinator.vehicles = [self.vehicle]
         self.coordinator._capabilities = {}
         self._clock = 1000
 
@@ -6299,7 +6240,7 @@ class _S07Car:
         self.client.http_condition = self.client.parse_condition(
             {"lastUpdatedAt": (self._clock - age) * 1000, **groups},
             "car-1",
-            model_code="SC6471EAHBEV",
+            model_code=self.vehicle.model_code,
         )
         self.coordinator.data = await self.coordinator._async_update_data()
         return self.state
@@ -6312,7 +6253,7 @@ class _S07Car:
             raw["acChargeGunConnectionState"] = ac
             raw["dcDhargeGunConnectionState"] = 0
         condition = self.client.parse_condition(
-            normalize_s07_params(raw), "car-1", model_code="SC6471EAHBEV"
+            normalize_s07_params(raw), "car-1", model_code=self.vehicle.model_code
         )
         condition.mqtt_raw_data = raw
         condition.condition_source = "mqtt-push"
@@ -6428,8 +6369,10 @@ async def test_s07_unplugged_hold_survives_the_last_estimate_before_the_unplug()
     for _ in range(3):
         assert await car.poll(late) == (False, False)
 
-    # A countdown that keeps moving is a car that charges again.
+    # The countdown can take over once live reports are silent.
     running = {**_S07_AC_CHARGE, "remainChargeTime": 79}
+    assert await car.poll(running) == (False, False)
+    car.silence_pushes()
     assert await car.poll(running) == (True, True)
     car.stop()
 
@@ -6452,6 +6395,83 @@ async def test_s07_unplugged_hold_survives_a_restart():
     assert await restarted.poll(_S07_AC_CHARGE) == (True, True)
     car.stop()
     restarted.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_eu_live_stop_wins_over_the_last_rest_charge():
+    """Replay the charge and stop from the European b7 capture of December 17."""
+    vehicle = _s07_vehicle().model_copy(update={"model_code": "C673", "series_code": "C673"})
+    car = _S07Car(vehicle)
+    entities = {
+        entity.translation_key: entity
+        for entity in build_binary_sensors(car.coordinator, vehicle)
+    }
+    active_rest = {
+        **_S07_AC_CHARGE,
+        "acChargeCurrent": 5.9,
+        "dcChargeCurrent": -3.1,
+        "remainChargeTime": 631,
+    }
+    session = DeepalIntlMqttSession(car.client, [vehicle])
+    context = _VehicleContext(vehicle, {}, MqttTopics(), {}, "test", "test")
+    mqtt_model = "SC6471EAKBEV"
+
+    async def publish_report(timestamp: str, **signals) -> None:
+        params = {"latestDate": timestamp, **signals}
+        session._accumulate(context, params, mqtt_model)
+        condition = session._parse_condition(context, mqtt_model)
+        car._clock = int(datetime.fromisoformat(timestamp).timestamp())
+        await car.coordinator._async_publish_push_condition(vehicle.car_id, condition)
+
+    await car.poll(_S07_UNPLUGGED_CHARGE)
+    assert await car.push(ac=None, acChargeGunConnectionState=1) == (False, True)
+    assert entities["ac_gun_connected"].is_on is True
+    assert entities["dc_gun_connected"].is_on is False
+
+    await publish_report(
+        "2026-12-17T11:27:26Z",
+        acChargeGunConnectionState=1,
+        dcDhargeGunConnectionState=0,
+        obcChrgInpAcI=5.9,
+        totalCurrent=-3.1,
+        chargDeltMins=631,
+        batteryChargeStatus=1,
+    )
+    car._clock += 1
+    assert await car.poll(active_rest, age=1) == (True, True)
+
+    # The 11:28:07 UTC report still has both gun flags, but the current and
+    # the remaining time changed while REST still held chargeStatus=6.
+    await publish_report(
+        "2026-12-17T11:28:06Z",
+        acChargeGunConnectionState=1,
+        dcDhargeGunConnectionState=0,
+        obcChrgInpAcI=0.0,
+        totalCurrent=0.5,
+        chargDeltMins=8191,
+        batteryChargeStatus=3,
+    )
+    assert entities["charging"].is_on is False
+    assert entities["ac_gun_connected"].is_on is True
+    assert entities["dc_gun_connected"].is_on is False
+    assert car.coordinator._charging_read_task is None
+
+    await car.push(ac=None, carStatus=2)
+    assert await car.poll(active_rest, age=10) == (False, True)
+    assert await car.poll(active_rest) == (False, True)
+    battery = car.coordinator.data["car-1"].battery
+    assert battery.charging_status == "6"
+    assert battery.ac_charge_current_a == 0.0
+    assert battery.remaining_charge_time_min is None
+
+    # A new live charge starts with REST still showing a finished session.
+    complete = {**active_rest, "chargeStatus": 0, "acChargeCurrent": 0.0, "remainChargeTime": 8191}
+    assert await car.poll(complete) == (False, True)
+    assert await car.push(ac=1, obcChrgInpAcI=6.0, totalCurrent=-3.3, batteryChargeStatus=1) == (True, True)
+    assert await car.poll(complete) == (True, True)
+    car.silence_pushes()
+    assert await car.poll(complete, age=10) == (False, True)
+    car.stop()
 
 
 @pytest.mark.asyncio
@@ -6562,6 +6582,46 @@ async def test_s07_partial_push_keeps_the_unplugged_hold():
     battery = car.coordinator.data["car-1"].battery
     assert battery.remaining_charge_time_min == 0
     car.stop()
+
+
+@pytest.mark.asyncio
+async def test_s07_eu_gun_entities_stay_off_with_a_charge_plan():
+    vehicle = _s07_vehicle().model_copy(update={"model_code": "C673", "series_code": "C673"})
+    car = _S07Car(vehicle)
+    entities = {
+        entity.translation_key: entity
+        for entity in build_binary_sensors(car.coordinator, vehicle)
+    }
+    ac_gun = entities["ac_gun_connected"]
+    dc_gun = entities["dc_gun_connected"]
+    schedule = entities["charge_schedule_enabled"]
+    rest_charge = {
+        **_S07_UNPLUGGED_CHARGE,
+        "acChargeCurrent": 0.0,
+        "dcChargeCurrent": 0.6,
+        "chargePlanList": [
+            {
+                "planId": 1,
+                "planType": 1,
+                "isValid": 1,
+                "startTime": "0001",
+                "startSwitch": 1,
+                "endTime": "0604",
+                "endSwitch": 1,
+            }
+        ],
+    }
+
+    await car.poll(rest_charge)
+    assert (ac_gun.is_on, dc_gun.is_on, schedule.is_on) == (False, False, True)
+
+    await car.push(ac=0, chargeStatus=3, dcStatus=1, batteryChargeStatus=0, chargDeltMins=8191)
+    assert (ac_gun.is_on, dc_gun.is_on, schedule.is_on) == (False, False, True)
+
+    car.silence_pushes()
+    await car.push(ac=None, carStatus=2, chargeStatus=3)
+    await car.poll(rest_charge, age=10)
+    assert (ac_gun.is_on, dc_gun.is_on, schedule.is_on) == (False, False, True)
 
 
 @pytest.mark.asyncio

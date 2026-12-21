@@ -56,6 +56,7 @@ from .vehicle_model import (
     uses_s07_charge_codes,
 )
 from .deepal.mqtt import (
+    CHARGE_TIME_SENTINEL,
     REST_SUBSYSTEM_WARNING_KEYS,
     S05_CHARGE_GUN_KEYS,
     S05_DASHBOARD_LIGHT_KEYS,
@@ -210,6 +211,18 @@ class _S07ChargeState:
 
 
 @dataclass
+class _S07LiveCharge:
+    """Last readings from MQTT, kept separately from the REST fallback."""
+
+    ac_gun: bool | None = None
+    dc_gun: bool | None = None
+    ac_current: float | None = None
+    pack_current: float | None = None
+    #: The wire value distinguishes no estimate (8191 or 0) from an absent field.
+    remaining: int | None = None
+
+
+@dataclass
 class _S07LiveState:
     """In-memory live state for the TLV/S07 overlay."""
 
@@ -218,10 +231,7 @@ class _S07LiveState:
     rest_charge_fingerprints: dict[str, tuple[Any, ...]] = dataclass_field(
         default_factory=dict
     )
-    #: Last live ``(ac, dc)`` guns with at least one connected.
-    connected_guns: dict[str, tuple[bool, bool]] = dataclass_field(
-        default_factory=dict
-    )
+    live_charge: dict[str, _S07LiveCharge] = dataclass_field(default_factory=dict)
     last_fan: dict[str, float] = dataclass_field(default_factory=dict)
     fan_stopped: set[str] = dataclass_field(default_factory=set)
     #: States of ``_S07_LIVE_ONLY_STATES`` a source has really reported. A
@@ -800,6 +810,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         self._s07_live.last_push_at[vehicle_id] = time.monotonic()
         try:
             condition = self._merge_condition(vehicle_id, condition)
+            if self._is_s07_vehicle(vehicle_id):
+                self._remember_s07_charge(vehicle_id, condition)
+                self._apply_s07_charge_state(vehicle_id, condition)
             # A push does not carry the REST registers. Force every S05
             # dashboard light through the same ready gate so the wake
             # self-check bits never reach the published condition.
@@ -1798,7 +1811,6 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 condition.climate.defrost_on = previous.climate.defrost_on
             _retain_seat_levels(previous.seats, condition.seats, pending)
         self._retain_s07_live_only_states(vehicle_id, previous, condition)
-        self._apply_s07_charge_state(vehicle_id, condition)
         self._apply_s07_live_climate(vehicle_id, condition)
         return condition
 
@@ -1909,6 +1921,10 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             else:
                 condition.doors.locked = previous.doors.locked
         condition.battery.charging_status = previous.battery.charging_status
+        if "acChargeGunConnectionState" not in raw:
+            condition.battery.ac_gun_connected = previous.battery.ac_gun_connected
+        if not any(key in raw for key in S05_DC_GUN_KEYS):
+            condition.battery.dc_gun_connected = previous.battery.dc_gun_connected
         if "obcChrgInpAcI" not in raw:
             condition.battery.ac_charge_current_a = (
                 previous.battery.ac_charge_current_a
@@ -2005,88 +2021,98 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         battery.ac_gun_connected = False
         battery.dc_gun_connected = False
         battery.ac_charge_current_a = 0.0
+        battery.dc_charge_current_a = None
         battery.remaining_charge_time_min = 0
 
-    def _set_s07_plugged_in(
-        self, vehicle_id: str, condition: VehicleCondition
-    ) -> None:
-        """Apply the live connected guns and the pack current to a condition.
-
-        REST can keep the codes of before the plug-in for several minutes, so
-        a pack current flowing into the battery is enough to report a charge.
-        Without it the REST charge code decides.
-        """
+    def _overlay_s07_live_charge(self, condition: VehicleCondition, charge: _S07LiveCharge) -> None:
+        """Publish the fields MQTT has reported and resolve active charging."""
         battery = condition.battery
-        ac, dc = self._s07_live.connected_guns[vehicle_id]
-        battery.charger_connected = True
-        battery.ac_gun_connected = ac
-        battery.dc_gun_connected = dc
-        current = battery.battery_current_a
-        battery.charging_active = (
-            True
-            if current is not None
-            and current <= _S07_CHARGING_PACK_CURRENT_A
-            and self._live_pushes_are_fresh(vehicle_id)
-            else None
-        )
+        if charge.ac_gun is not None:
+            battery.ac_gun_connected = charge.ac_gun
+        if charge.dc_gun is not None:
+            battery.dc_gun_connected = charge.dc_gun
+        if charge.dc_gun is False:
+            battery.dc_charge_current_a = None
+        if charge.ac_current is not None:
+            battery.ac_charge_current_a = charge.ac_current
+        if charge.remaining is not None:
+            battery.remaining_charge_time_min = (
+                charge.remaining if 0 < charge.remaining < CHARGE_TIME_SENTINEL else None
+            )
+        if charge.pack_current is not None:
+            battery.battery_current_a = charge.pack_current
 
-    @staticmethod
-    def _live_s07_guns(condition: VehicleCondition) -> tuple[bool, bool] | None:
-        """Return the ``(ac, dc)`` guns a push carries, if it has both."""
-        raw = condition.mqtt_raw_data or {}
-        if "acChargeGunConnectionState" not in raw or not any(
-            key in raw for key in S05_DC_GUN_KEYS
+        if (charge.ac_gun is False or charge.dc_gun is False) and (
+            battery.ac_gun_connected is False and battery.dc_gun_connected is False
         ):
-            return None
-        ac = condition.battery.ac_gun_connected
-        dc = condition.battery.dc_gun_connected
-        return None if ac is None or dc is None else (ac, dc)
+            self._set_s07_unplugged(condition)
+            return
+        if charge.ac_gun is True or charge.dc_gun is True:
+            battery.charger_connected = True
+            if charge.pack_current is not None:
+                if charge.pack_current <= _S07_CHARGING_PACK_CURRENT_A:
+                    battery.charging_active = True
+                elif charge.ac_gun is True and charge.dc_gun is False and charge.ac_current == 0:
+                    battery.charging_active = False
 
     def _apply_s07_charge_state(
         self, vehicle_id: str, condition: VehicleCondition
     ) -> None:
-        """Hold the live S07 plug state over a stale REST charge block.
+        """Prefer live charge readings and preserve the unplugged hold.
 
-        A live report with both guns at ``0`` is authoritative: REST can keep
-        saying "charging", cable connected and 89 minutes left after the car is
-        unplugged and driven away. The override is remembered with the REST
-        charge fingerprint it was captured against, so it survives unchanged
-        polls but yields to a real REST change or a reconnected gun. A live
-        connected gun wins over REST only while pushes are fresh. The raw REST
-        charge code is never rewritten.
+        The unplugged hold survives a gap in pushes and a restart while REST
+        keeps sending the same stale charge block. Reapplying the overlay to a
+        merged poll uses the cache without recording merged values as MQTT.
         """
         self._ensure_s07_live_state()
         if not self._is_s07_vehicle(vehicle_id):
             return
         live = self._s07_live
-        pushed = (condition.condition_source or "") in _LIVE_PUSH_SOURCES
-        if pushed:
-            guns = self._live_s07_guns(condition)
-            if guns is not None:
-                self._remember_s07_guns(vehicle_id, condition, guns)
-        else:
+        if condition.condition_source not in _LIVE_PUSH_SOURCES:
             self._check_s07_unplugged_hold(vehicle_id, condition)
+
+        condition.battery.charging_active = None
         if vehicle_id in live.charge_state:
             self._set_s07_unplugged(condition)
-        elif vehicle_id in live.connected_guns and (
-            pushed or self._live_pushes_are_fresh(vehicle_id)
-        ):
-            self._set_s07_plugged_in(vehicle_id, condition)
-
-    def _remember_s07_guns(
-        self, vehicle_id: str, condition: VehicleCondition, guns: tuple[bool, bool]
-    ) -> None:
-        """Start or release the unplugged hold from the live guns."""
-        live = self._s07_live
-        if any(guns):
-            live.connected_guns[vehicle_id] = guns
-            state = live.charge_state.pop(vehicle_id, None)
-            if state is not None and not condition.battery.remaining_charge_time_min:
-                # The hold had set it to 0.
-                condition.battery.remaining_charge_time_min = state.before_remaining
             return
-        live.connected_guns.pop(vehicle_id, None)
-        if vehicle_id in live.charge_state:
+        charge = live.live_charge.get(vehicle_id)
+        if charge is not None and self._live_pushes_are_fresh(vehicle_id):
+            self._overlay_s07_live_charge(condition, charge)
+
+    def _remember_s07_charge(self, vehicle_id: str, condition: VehicleCondition) -> None:
+        """Record the fields carried by the push and update the unplugged hold."""
+        live = self._s07_live
+        charge = live.live_charge.setdefault(vehicle_id, _S07LiveCharge())
+        raw = condition.mqtt_raw_data or {}
+        battery = condition.battery
+        ac_reported = _as_int(raw.get("acChargeGunConnectionState")) in (0, 1)
+        dc_reported = any(key in raw for key in S05_DC_GUN_KEYS) and battery.dc_gun_connected is not None
+        if ac_reported:
+            charge.ac_gun = battery.ac_gun_connected
+        if dc_reported:
+            charge.dc_gun = battery.dc_gun_connected
+        if "obcChrgInpAcI" in raw and battery.ac_charge_current_a is not None:
+            charge.ac_current = battery.ac_charge_current_a
+        if "totalCurrent" in raw and battery.battery_current_a is not None:
+            charge.pack_current = battery.battery_current_a
+        remaining = _as_int(raw.get("remainChargeTime"))
+        if remaining is None:
+            remaining = _as_int(raw.get("chargDeltMins"))
+        if remaining is not None and 0 <= remaining <= CHARGE_TIME_SENTINEL:
+            charge.remaining = remaining
+
+        if charge.ac_gun is True or charge.dc_gun is True:
+            state = live.charge_state.pop(vehicle_id, None)
+            if state is not None and charge.remaining is None and not battery.remaining_charge_time_min:
+                # The hold had set it to 0.
+                battery.remaining_charge_time_min = state.before_remaining
+            return
+        if charge.ac_gun is None or charge.dc_gun is None:
+            return
+        charge.ac_current = None
+        charge.pack_current = None
+        charge.remaining = None
+        if vehicle_id in live.charge_state or not (ac_reported or dc_reported):
             return
         previous = self._previous_condition(vehicle_id)
         live.charge_state[vehicle_id] = _S07ChargeState(
@@ -2123,25 +2149,27 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             state.estimate_refreshed = True
         state.rest_charge = fingerprint
 
-    def _take_rest_charge_code(
+    def _take_s07_rest_charge(
         self, vehicle_id: str, merged: VehicleCondition, polled: VehicleCondition
     ) -> None:
-        """Take the S07 charge values from a poll older than the last push.
+        """Bring the REST charge fallback into a merge with a newer push.
 
-        Pushes are stamped on arrival and never carry the charge code, and not
-        all of them carry the AC current, so the poll is their source even when
-        the rest of the push is newer.
+        The live overlay then restores any fields for which MQTT has evidence.
         """
-        if not self._is_s07_vehicle(vehicle_id):
-            return
-        code = polled.battery.charging_status
-        if code is not None:
-            merged.battery.charging_status = code
-        current = polled.battery.ac_charge_current_a
-        if current is not None and "obcChrgInpAcI" not in (
-            merged.mqtt_raw_data or {}
+        if (
+            not self._is_s07_vehicle(vehicle_id)
+            or merged.condition_source not in _LIVE_PUSH_SOURCES
+            or self._charge_fingerprint(polled) is None
         ):
-            merged.battery.ac_charge_current_a = current
+            return
+        self._check_s07_unplugged_hold(vehicle_id, polled)
+        for field in (
+            *_CHARGE_FIELDS,
+            "ac_charge_current_a",
+            "dc_charge_current_a",
+            "remaining_charge_time_min",
+        ):
+            setattr(merged.battery, field, getattr(polled.battery, field))
 
     def _apply_s07_live_climate(
         self, vehicle_id: str, condition: VehicleCondition
@@ -2200,7 +2228,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
 
     def _forget_stale_live_values(self, vehicle_id: str) -> None:
         """Start over when pushes resume, so a partial one revives nothing old."""
-        self._s07_live.connected_guns.pop(vehicle_id, None)
+        self._s07_live.live_charge.pop(vehicle_id, None)
         previous = self._previous_condition(vehicle_id)
         if previous is not None:
             self._expire_s07_live_values(vehicle_id, previous)
@@ -2641,7 +2669,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 # Keep the push's newer MQTT fields but take the REST-only
                 # fields, including a subsystem light the poll just confirmed.
                 merged = self._merge_rest_only_fields(latest, condition)
-                self._take_rest_charge_code(vehicle_id, merged, condition)
+                self._take_s07_rest_charge(vehicle_id, merged, condition)
                 self._apply_s07_charge_state(vehicle_id, merged)
                 self._apply_s07_live_climate(vehicle_id, merged)
                 self._expire_s07_live_values(vehicle_id, merged)
@@ -2912,7 +2940,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 # same one-second timestamp): keep its MQTT fields and take the
                 # poll's REST-only fields.
                 merged = self._merge_rest_only_fields(current, condition)
-                self._take_rest_charge_code(car_id, merged, condition)
+                self._take_s07_rest_charge(car_id, merged, condition)
                 data[car_id] = merged
         for car_id, condition in data.items():
             # A command may have succeeded after this poll read the car.
