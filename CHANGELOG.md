@@ -8,11 +8,207 @@ All notable changes to Deepal Alternative are documented here. The format follow
 
 ## 1.10.0 - 2026-12-21
 
+Everything since 1.9.1, including the 1.9.2 betas (`1.9.2-b1` to `1.9.2-b8`), which are kept below as
+their own sections.
+
+### Added
+
+- **Latin-American sales countries.** The login offers Brazil, Chile, Colombia, Costa Rica, Ecuador,
+  Mexico and Peru, the countries the Latin-American gateway accepts.
+- **Automatic regional environment.** The environment selector defaults to *Automatic (by sales
+  country)*: Latin-American countries use `release_znm`, Australia uses `release_ase` and the rest use
+  `release_eu`. An explicit selection still wins.
+- **S07 real-time connection test (diagnostic).** S07 vehicles with the `TLV` protocol get a read-only
+  button that checks the CA broker for two minutes and reports whether telemetry arrives. It never
+  requests a condition, wakes the car, sends a command or refreshes the session. The result is a
+  redacted, shareable report.
+- **Live MQTT telemetry for the S07 on the ASEAN cluster.** With the live MQTT option enabled, the S07
+  overlays the car's pushed `car_condition` reports on the REST snapshot. REST stays the source for
+  the charge plan, charge limit and anything the push omits, and remote commands stay on REST. The
+  European broker is not validated yet and falls back to REST.
+- **S07 body and warning entities.** Front boot, front fog lamp and the dashboard warning lights.
+- **S07 cabin and battery telemetry.** Cabin temperature and humidity, and battery voltage, current and
+  power and charging power sensors.
+
+### Changed
+
+- **Status tiles on the card open Home Assistant's entity dialog.** The control buttons keep running
+  their commands.
+- **The climate section of the card no longer repeats the cabin humidity.** It stays available as a
+  status tile.
+- **New look for the dashboard card, the vehicle dialog, the settings and the confirmation.** Settings,
+  entities and commands do not change. The Energy section stays hidden by default and shows the battery
+  ring on electric vehicles. In Spanish the open state of the controls reads "Abierto".
+- **The vehicle device is named after the car's nickname, and its model carries the brand.** A new
+  **Include brand next to model** switch hides the brand. A device you renamed keeps your name. Entity
+  ids that already exist do not change. Restart Home Assistant to apply it.
+- **Entity names read naturally in English, German, French, Italian and Portuguese.** Existing entity
+  ids do not change; new installations get ids from the new names.
+- **The options form is reorganised.** Live MQTT, vehicle location and wake are listed together, the
+  location help says the European gateway only supports it for the S07, and the diagnostics section is
+  at the bottom. Accounts on the China platform no longer show the regional environment.
+- **The license plate sensor is a diagnostic entity.** Its entity id and value do not change.
+- **Only administrators can download diagnostics capture files**, as with Home Assistant's own
+  diagnostics.
+- **The S07 status reads `in_use` or `parked`** instead of `1` or `2`. The number remains in the
+  `raw_vehicle_status` attribute.
+- **Updated dependencies.** The integration asks for `pydantic` 2.14.0 or newer. The SDK needs Python
+  3.14.2, `httpx` 0.28.1, `pydantic` 2.14.0 and `cryptography` 50.0.2 or newer. Tested with Home
+  Assistant 2026.11.0 and 2026.12.2.
+- **Code for Home Assistant versions older than 2026.11 is removed.** Entities do not change.
+- **The tester tools folder is removed** from the repository and the public mirror. Use the full
+  diagnostics capture in the options instead.
+- **SDK: the `timeout` argument of `DeepalClient` and `DeepalIntlClient` is removed.** Every request is
+  limited to 30 seconds and `client.timeout` is read-only.
+- **SDK: unused names are removed:** `UserProfile`, `INTL_BASE_URL`, `INTL_CA_BASE_URL`,
+  `INTL_SDA_BASE_URL`, and the seat level fields of `ClimateCondition` (seat levels are in
+  `SeatsCondition`).
+- **S07 live telemetry is more complete.** A parked keep-alive no longer restamps the condition;
+  live-only values (speed, pack voltage and current, fan) expire after five quiet minutes unless a
+  newer REST poll confirms them; live `airStatus` and `frontDefrostStatus` no longer drive the climate,
+  only the fan level does; the front-door slots follow the right-hand-drive layout.
+- **The S07 vehicle diagnostics and location are more complete.** The unmapped-key list uses the S07
+  set, the `MQTT data` sensor is available for S05 and S07, and altitude, heading and GPS time are
+  redacted.
+- **The S07 real-time test report is clearer.** It records the envelope encoding and the signal keys,
+  reports a post-login broker close as its own result, and the capture "delete all" action keeps probe
+  reports.
+
 ### Fixed
 
-- **S07 charging follows live MQTT when the cable stays connected.** A verified AC stop now
-  clears the charging sensor immediately. Partial pushes and REST polls preserve fresh live
-  connector, current and remaining-time readings.
+- **Latin-American accounts no longer send Spain to the Mexican gateway.** An entry configured with
+  Ecuador (or another Latin-American country) sends the matching sales country at login and on every
+  request, so the vehicle condition service stops answering 404 and leaving Home Assistant in
+  `SETUP_RETRY`.
+- **Live MQTT starts again inside Home Assistant.** The bundled SDK had absolute imports
+  (`from deepal.intl_mqtt import ...`) that made enabling live telemetry fail with
+  `No module named 'deepal'`. The bundle imports its own modules relatively again, and a static check
+  rejects absolute imports.
+- **The climate turn on, turn off and toggle actions work.** Only changing the mode worked before.
+- **The location option text is correct.** The ASEAN S07 returns the location over REST when location
+  sharing is enabled; the option no longer says European vehicles never report it.
+- **S07 charging follows live MQTT when the cable stays connected.** A verified AC stop clears the
+  charging sensor at once. Partial pushes and REST polls keep fresh live connector, current and
+  remaining-time readings.
+- **S07 REST polls no longer close the hood or switch off the fog lamps.** REST does not report them,
+  so the last live value is kept; the hood and fog lamps are unknown until a live message arrives.
+- **S07 AC charge current no longer disappears** when a live message does not carry it.
+- **S07 no longer shows a parked, unplugged car as charging.** The REST charge codes are decoded on
+  their own (`6` charging; `0` and `1` not; a connected gun is `3`). A parked car is no longer polled
+  every ten minutes for charge data.
+- **S07 unplugging stays cleared** until the REST charge codes really change, also after a restart.
+- **S07 charge that ends with the cable connected** no longer stays charging, because the REST charge
+  code is always used.
+- **S07 no longer repeats old readings when it wakes.** A first live message carrying only a door no
+  longer brings back the guns, speed, battery current or fan of before the car slept.
+- **S07 plugging in shows at once with live MQTT,** and a current flowing into the battery reports the
+  charge without waiting for REST.
+- **S07 speed stays at 0 while parked** and is unknown only when live data stops during a drive.
+- **S07 cabin humidity works without live MQTT.**
+- **S07 hood, front boot and fog lamps no longer stay open or on for good.** The fog lamps turn off when
+  the car is switched off or live reports stop for five minutes; the hood and front boot show unknown
+  after five minutes without live reports.
+- **S07 REST no-reading values are unknown:** lamps reporting `3`, PM2.5 `1023` and out-of-range
+  values. Trunk and front-lock `3` values keep the last REST state, and four zero tyre pressures keep
+  the last real values.
+- **S07 live MQTT steps back when another client keeps taking the session,** and connection errors warn
+  once per error type instead of flooding the log.
+- **S07 live MQTT keeps the connection alive** through long probe and one-shot waits, reads split
+  messages correctly, and no longer drops on one undecodable report. After a reconnection an older
+  report no longer replaces newer values.
+- **S07 REST refresh no longer returns a half-empty condition** right after the live connection opens.
+- **S07 tracker no longer believes a false jump** from a car that sent a bad GPS fix twice. It needs
+  new fixes, follows a drive seen between two polls, and ignores older or pre-fix positions.
+- **Values from the periodic poll keep updating while the car drives or charges.** Live reports no
+  longer postpone the poll, so the S07 charge plan, charge limit and charging state no longer freeze.
+- **S05 electric: a charge window that is too short no longer deletes the schedule in the car.**
+- **S05 waiting for its charging schedule shows the charger as plugged** when the data comes from the
+  REST fallback.
+- **S05 PHEV schedule switch-off is reported as done only once the car confirms it.** Schedule
+  switch-off errors are translated.
+- **Charge schedule times written without quotes in YAML are rejected.** Home Assistant reads an
+  unquoted `22:00` as a number; write `start_time: "22:00"`.
+- **The charge schedule service ignores entries that failed to load** instead of sending through a
+  stopped integration.
+- **The control PIN can be cleared in the options.** Emptying the field used to restore the old PIN.
+- **Reauthentication no longer accepts a different account** for entries created before the user id was
+  stored. The new account must own the configured car.
+- **The PIN check shows the real reason when it fails** (unreachable API or expired session), instead
+  of reporting an invalid PIN.
+- **Changing the temperature no longer turns the air conditioning on.** While it is off, the new
+  temperature is kept and used the next time you turn it on. Restoring a scene saved with the AC off no
+  longer starts it.
+- **Adding or reauthenticating a China SDA account no longer stalls Home Assistant.** The secure
+  connection is prepared in the background.
+- **A car whose server reports no model name keeps the default device name** and is no longer treated
+  as an S05 because of a made-up name.
+- **The 3D model download honours server rate limits**, and a rejected session is reported as an
+  authentication problem. A malformed image link answers "not found".
+- **Doors, windows and the trunk are no longer sent twice after a server error** on a PIN-protected
+  command.
+- **An expired session is recognised on more servers,** and a busy or failing server (rate limit or
+  HTTP 5xx) retries on its own instead of asking you to log in again.
+- **Logs, diagnostics and captures hide personal data:** the licence plate, car picture link, account
+  and device ids, command ids, telematics unit id and authorisation id. Request bodies of rejected
+  answers are masked too. Files from earlier versions can still contain them.
+- **Debug logs no longer show vehicle ids or unexpected answers in clear.**
+- **The diagnostics report calls each vehicle `vehicle_1`, `vehicle_2`** and so on, and no longer
+  reveals nicknames. Files from earlier versions can contain them.
+- **SDK: logging in or out cleans up the whole session.** A login clears the previous account's PIN token
+  and MQTT credentials, logout waits for a refresh in progress, numeric account ids no longer fail the
+  login, and `AuthToken` no longer shows its tokens when printed. `refresh_tokens()` accepts
+  `rejected_token`.
+- **SDK: the SDA broker session tries the next device id after a broker close,** closes its socket on
+  every failure and raises `DeepalAuthError` only for authentication rejections. A malformed function
+  tree can no longer hang the plan, and a rate limit stops the SDA fallback requests.
+- **SDK: a rejected account token is reported correctly.** A CA gateway token rejection is reported as
+  `ca_token_rejected` and asks to sign in again, instead of reading as "no broker".
+- **China SDA readings of zero and `"0"` flags are read correctly,** and an unusable answer no longer
+  fails the whole update.
+- **Live MQTT no longer competes with the probe.** While the probe runs, the live connection waits.
+- **A refresh pressed during another MQTT request waits for it** instead of failing after five seconds.
+- **Network drops spread over hours are no longer reported as a competing app.** Stopping the
+  integration after a network loss no longer takes 30 seconds.
+- **A command the car rejects no longer leaves its value on screen,** and a poll running during a command
+  no longer flips the entity back.
+- **A short network error after the car accepted a command is no longer reported as failed.**
+- **The integration recovers when the server briefly lists no cars at startup** instead of staying
+  empty until a reload.
+- **Removing the integration deletes the last stored car state,** and a reload keeps the latest values.
+- **A card set up for a car that is no longer found shows "no vehicle"** instead of controlling another car.
+- **The card does not offer Lock/Unlock without a control PIN,** and a confirmed lock or window command
+  does what the dialog said.
+- **A new licence plate or car picture shows without reloading,** and two picture requests share one
+  download.
+- **Card settings saved to the dashboard no longer revert after a reload,** and the editor stays on the
+  tab you are editing.
+- **Typing a charge schedule time in the card is not interrupted by car updates.**
+- **The card no longer shows "0.0" without a target temperature,** and its wheel uses the Home Assistant
+  unit, so Fahrenheit installations see °F.
+- **Entities hidden in Home Assistant no longer appear in the card,** and card errors appear in your
+  language.
+- **The card recognises S05 and S07 model codes** such as `SC6460` or `C673`.
+- **The card's dashboard resource comes back** when you add an account again after deleting the last one.
+- **Deleting an integration entry removes its diagnostics files and 3D model images,** also when the
+  entry was disabled before a restart.
+- **Downloading several diagnostics files no longer freezes Home Assistant,** and the "invalid charge
+  schedule time" error is readable in the interface.
+
+### Upgrade notes
+
+- **Climate automations:** changing the temperature no longer starts the AC. An automation that started
+  it with `climate.set_temperature` must call `climate.turn_on` or add `hvac_mode: heat_cool`.
+- **S07 status:** update automations that compare the S07 vehicle status with `1` or `2`; it now reads
+  `in_use` or `parked`.
+- **S07 live telemetry is opt-in** through the existing live MQTT option. If the broker is unavailable,
+  the token is rejected or the payload is not JSON, the car stays on REST without marking its entities as
+  failed. Run one Home Assistant instance with the live option enabled: a session takeover from the app
+  or another instance is handled by the shared conflict backoff.
+- **SDK:** remove the `timeout` argument of `DeepalClient` and `DeepalIntlClient` if you pass it.
+- **Latin-American entries** created while only European countries were offered keep `country: ES`.
+  Reauthenticate the entry, select the real sales country and leave the environment on *Automatic*.
+  Changing only the environment option does not reissue the session for the correct cluster.
+- **Charge schedule times** must be quoted in YAML: `start_time: "22:00"`.
 
 ## 1.9.2-b8 - 2026-12-16
 
