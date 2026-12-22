@@ -1,0 +1,762 @@
+{
+  "exceptions": {
+    "command_failed": {
+      "message": "Nie udało się wykonać polecenia: {error}"
+    },
+    "climate_command_failed": {
+      "message": "Nie udało się ustawić klimatyzacji: {error}"
+    },
+    "refresh_command_failed": {
+      "message": "Nie udało się odświeżyć danych pojazdu: {error}"
+    },
+    "unsupported_hvac_mode": {
+      "message": "Nieobsługiwany tryb pracy klimatyzacji: {mode}"
+    },
+    "commands_require_international": {
+      "message": "Zdalne polecenia są dostępne tylko na platformie międzynarodowej"
+    },
+    "wake_requires_international": {
+      "message": "Zdalne wybudzanie jest dostępne tylko na platformie międzynarodowej"
+    },
+    "wake_no_fresh_report": {
+      "message": "Pojazd nie przysłał nowych danych po próbie wybudzenia. Może być offline lub uśpiony."
+    },
+    "command_still_running": {
+      "message": "Pojazd nadal wykonuje poprzednie polecenie. Odczekaj {seconds} s, zanim je powtórzysz."
+    },
+    "command_queue_busy": {
+      "message": "Inne polecenie dla tego pojazdu wykonuje się zbyt długo. Spróbuj ponownie za kilka sekund."
+    },
+    "command_asleep": {
+      "message": "Pojazd nie przyjął polecenia. Mógł się nie wybudzić lub jest offline. Spróbuj ponownie, gdy będzie wybudzony."
+    },
+    "command_result_failed": {
+      "message": "Nie udało się wykonać polecenia (kod {code}): {message}"
+    },
+    "command_result_failed_power_off": {
+      "message": "Nie udało się wykonać polecenia (kod {code}): {message}. Przed wykonaniem tego polecenia pojazd musi być wyłączony."
+    },
+    "command_result_failed_unreachable": {
+      "message": "Nie udało się wykonać polecenia (kod {code}): {message}. Pojazd nie przyjął polecenia; może być offline lub zajęty. Spróbuj ponownie, gdy będzie wybudzony."
+    },
+    "invalid_charge_schedule_time": {
+      "message": "Nieprawidłowa godzina w harmonogramie ładowania: {value}. Użyj formatu HH:MM lub HHMM."
+    },
+    "charge_schedule_no_target": {
+      "message": "Żaden pojazd Deepal nie pasuje do celu akcji."
+    },
+    "charge_schedule_multiple_targets": {
+      "message": "Do celu akcji pasuje kilka pojazdów Deepal. Podaj config_entry_id lub vehicle_id."
+    },
+    "charge_schedule_unsupported": {
+      "message": "Harmonogram ładowania jest obsługiwany tylko w modelu S05."
+    },
+    "charge_schedule_too_short": {
+      "message": "Koniec harmonogramu ładowania musi przypadać co najmniej 30 minut po początku (początek {start}, koniec {end})."
+    },
+    "charge_schedule_set_outside_on": {
+      "message": "Nie udało się ustawić harmonogramu ładowania. Został on ustawiony w aplikacji Deepal lub w pojeździe, a pojazd nie pozwala zmieniać go z Home Assistant. Najpierw wyłącz go w aplikacji lub w pojeździe."
+    },
+    "charge_schedule_set_outside_off": {
+      "message": "Nie udało się wyłączyć harmonogramu ładowania. Został on ustawiony w aplikacji Deepal lub w pojeździe, a pojazd nie pozwala zmieniać go z Home Assistant. Wyłącz go w aplikacji lub w pojeździe."
+    },
+    "charge_schedule_off_failed": {
+      "message": "Nie udało się wyłączyć harmonogramu ładowania: {error}"
+    },
+    "charge_schedule_off_still_active": {
+      "message": "Nie udało się wyłączyć harmonogramu ładowania: pojazd nadal pokazuje aktywne plany: {plans}."
+    },
+    "charge_schedule_off_unconfirmed": {
+      "message": "Polecenie wyłączenia harmonogramu ładowania zostało wysłane, ale nie udało się odczytać listy planów z pojazdu, aby to potwierdzić. Sprawdź harmonogram ponownie za kilka minut."
+    },
+    "tlv_probe_unavailable": {
+      "message": "Test połączenia w czasie rzeczywistym jest dostępny tylko dla pojazdów TLV z aktywną sesją konta."
+    },
+    "tlv_probe_running": {
+      "message": "Test połączenia w czasie rzeczywistym już trwa. Poczekaj na jego zakończenie."
+    }
+  },
+  "issues": {
+    "mqtt_user_id_missing": {
+      "title": "Telemetria MQTT wymaga ponownego uwierzytelnienia",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Ponowne uwierzytelnienie",
+            "description": "Zapisana sesja nie zawiera identyfikatora użytkownika konta, dlatego telemetria MQTT jest wyłączona, a integracja pobiera dane zastępczo przez REST, gdzie bywają one nieaktualne. Uruchom ponowne uwierzytelnienie tego konta. Ta naprawa zniknie, gdy nowa sesja dostarczy identyfikator użytkownika."
+          }
+        }
+      }
+    }
+  },
+  "config": {
+    "step": {
+      "user": {
+        "title": "Deepal Alternative",
+        "description": "Skonfiguruj konto Changan Deepal. Wybierz „International”, jeśli korzystasz z aplikacji My Changan (logowanie kodem z e-maila lub SMS-a). „SDA (China)” wybierz tylko dla konta z Chin kontynentalnych, podając wklejony token dostępu.",
+        "data": {
+          "platform": "Platforma"
+        },
+        "data_description": {
+          "platform": "International (Europa): logowanie kodem z e-maila lub SMS-a, telemetria oraz zdalne polecenia po podaniu PIN-u zdalnego sterowania. SDA (Chiny): długoterminowy token dostępu z API SDA."
+        }
+      },
+      "sda": {
+        "title": "Token dostępu SDA (Chiny)",
+        "description": "Wklej token dostępu wydany przez platformę SDA. Wyświetla go przykład logowania z SDK (deepal_sdk/examples/login_example.py).",
+        "data": {
+          "access_token": "Token dostępu",
+          "country": "Kod kraju",
+          "phone": "Numer telefonu (opcjonalnie)"
+        },
+        "data_description": {
+          "access_token": "Długoterminowy token używany przy każdym żądaniu. Jest przechowywany we wpisie konfiguracji. Aby go wymienić, usuń integrację i dodaj ją ponownie.",
+          "country": "Kod ISO kraju konta, na przykład CN. Opcjonalny; domyślnie ES.",
+          "phone": "Numer telefonu powiązany z kontem. Opcjonalny, wyłącznie informacyjny."
+        }
+      },
+      "intl_method": {
+        "title": "Logowanie do My Changan",
+        "description": "Wybierz sposób logowania do konta My Changan. W obu przypadkach otrzymasz jednorazowy kod weryfikacyjny, a tokeny sesji zostaną zapisane w Home Assistant.",
+        "data": {
+          "login_method": "Metoda logowania"
+        },
+        "data_description": {
+          "login_method": "Kod z e-maila: logowanie adresem e-mail. Kod z SMS-a: logowanie numerem telefonu komórkowego z numerem kierunkowym kraju."
+        }
+      },
+      "intl_email": {
+        "title": "Logowanie adresem e-mail",
+        "description": "Wybierz kraj sprzedaży zarejestrowany w My Changan i wprowadź adres e-mail konta. Home Assistant poprosi o wysłanie kodu weryfikacyjnego.",
+        "data": {
+          "country": "Kraj sprzedaży",
+          "email": "Adres e-mail",
+          "environment": "Region serwera"
+        },
+        "data_description": {
+          "country": "Kraj sprzedaży przypisany do konta, na przykład Hiszpania. Jest wysyłany jako selectcountry i salesCountry; nie zmienia bramy API.",
+          "email": "Adres e-mail używany w aplikacji My Changan. Przed wysłaniem jest szyfrowany.",
+          "environment": "Region bram API używanych do logowania. Wybierz region, do którego należy konto; konta ASEAN nie zalogują się przez bramę europejską."
+        }
+      },
+      "intl_email_code": {
+        "title": "Kod weryfikacyjny z e-maila",
+        "description": "Wprowadź kod weryfikacyjny wysłany na adres e-mail.",
+        "data": {
+          "auth_code": "Kod weryfikacyjny"
+        },
+        "data_description": {
+          "auth_code": "Kod cyfrowy z wiadomości e-mail. Szybko traci ważność; jeśli zostanie odrzucony, poproś o nowy."
+        }
+      },
+      "intl_phone": {
+        "title": "Logowanie numerem telefonu",
+        "description": "Wybierz kraj sprzedaży i wprowadź numer telefonu komórkowego bez numeru kierunkowego kraju. Home Assistant poprosi o wysłanie kodu weryfikacyjnego SMS-em. Changan obecnie nie dostarcza kodów SMS; jeśli wiadomość nie dotrze, poproś o kod ponownie lub wybierz logowanie adresem e-mail.",
+        "data": {
+          "country": "Kraj sprzedaży",
+          "phone": "Numer telefonu komórkowego",
+          "environment": "Region serwera"
+        },
+        "data_description": {
+          "country": "Kraj sprzedaży przypisany do konta. Jego numer kierunkowy jest wysyłany razem z numerem telefonu.",
+          "phone": "Numer telefonu komórkowego bez numeru kierunkowego kraju, na przykład 600000000 dla Hiszpanii (+34).",
+          "environment": "Region bram API używanych do logowania. Wybierz region, do którego należy konto; konta ASEAN nie zalogują się przez bramę europejską."
+        }
+      },
+      "intl_sms_code": {
+        "title": "Kod weryfikacyjny z SMS-a",
+        "description": "Wprowadź kod weryfikacyjny wysłany SMS-em.",
+        "data": {
+          "auth_code": "Kod weryfikacyjny"
+        },
+        "data_description": {
+          "auth_code": "Kod cyfrowy z SMS-a. Szybko traci ważność; jeśli zostanie odrzucony, poproś o nowy."
+        }
+      },
+      "intl_code_menu": {
+        "title": "Kod został wysłany",
+        "description": "Home Assistant poprosił o wysłanie kodu weryfikacyjnego na {destination}. Może to potrwać kilka minut; sprawdź też folder ze spamem. Jeśli kod nie dotrze, wyślij go ponownie lub popraw dane odbiorcy.",
+        "menu_options": {
+          "intl_email_code": "Wprowadź kod z e-maila",
+          "intl_sms_code": "Wprowadź kod z SMS-a",
+          "intl_code_resend": "Wyślij kod ponownie",
+          "intl_email_change": "Zmień adres e-mail",
+          "intl_sms_change": "Zmień numer telefonu"
+        }
+      },
+      "sda_reauth": {
+        "title": "Ponowne uwierzytelnienie SDA",
+        "description": "Wklej nowy token dostępu dla tego konta. Home Assistant zweryfikuje go, zanim zastąpi dotychczasowy.",
+        "data": {
+          "access_token": "Token dostępu"
+        },
+        "data_description": {
+          "access_token": "Nowy długoterminowy token dostępu SDA. Dotychczasowy token zostanie zastąpiony dopiero po pomyślnej weryfikacji nowego."
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Niepoprawne uwierzytelnienie.",
+      "cannot_connect": "Nie można nawiązać połączenia z API Changan Deepal.",
+      "too_many_codes": "Zażądano zbyt wielu kodów weryfikacyjnych. Odczekaj chwilę i spróbuj ponownie.",
+      "account_not_registered": "To konto nie jest zarejestrowane w wybranym kraju.",
+      "bad_code": "Kod weryfikacyjny jest nieprawidłowy lub stracił ważność.",
+      "no_vehicles": "Do tego konta nie jest przypisany żaden pojazd.",
+      "wrong_account": "Skonfigurowany pojazd nie należy do tego konta."
+    },
+    "abort": {
+      "already_configured": "Konto jest już skonfigurowane.",
+      "cannot_connect": "Nie można nawiązać połączenia z API Changan Deepal, konfiguracja została przerwana. Uruchom ponowne uwierzytelnienie jeszcze raz.",
+      "no_vehicles": "Do tego konta nie jest przypisany żaden pojazd.",
+      "reauth_successful": "Ponowne uwierzytelnienie powiodło się.",
+      "wrong_account": "Zalogowane konto nie odpowiada temu wpisowi konfiguracji."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opcje Deepal Alternative",
+        "data": {
+          "scan_interval": "Częstotliwość odświeżania (sekundy)",
+          "control_pin": "PIN zdalnego sterowania",
+          "wake": "Wybudzaj pojazd w razie potrzeby",
+          "mqtt_live_session": "Utrzymuj stałe połączenie MQTT",
+          "enable_location": "Pobieraj lokalizację pojazdu",
+          "environment": "Region serwera"
+        },
+        "description": "Dostosuj odświeżanie danych. PIN zdalnego sterowania włącza zdalne polecenia.",
+        "data_description": {
+          "scan_interval": "Jak często Home Assistant odpytuje pojazd i odczytuje stan z aplikacji, w sekundach (30-3600). Stałe połączenie MQTT nadal dostarcza raporty pomiędzy odpytaniami.",
+          "control_pin": "PIN zdalnego sterowania z aplikacji My Changan. Wymagany do blokowania i odblokowywania zamków, sterowania szybami oraz otwierania bagażnika. Jest wymieniany na token, który okresowo traci ważność; wtedy trzeba podać PIN ponownie.",
+          "wake": "Wybudza uśpiony pojazd przed odświeżeniem danych lub wysłaniem polecenia wymagającego PIN-u. Domyślnie włączone; wyłącz, aby oszczędzać akumulator 12 V, jeśli odświeżasz dane bardzo często.",
+          "mqtt_live_session": "Utrzymuje jedno otwarte połączenie MQTT, dzięki czemu raporty z pojazdu docierają do Home Assistant w ciągu kilku sekund. Domyślnie włączone; po wyłączeniu dane są pobierane tylko przez okresowe odpytywanie.",
+          "enable_location": "Pobiera i udostępnia położenie pojazdu. Nie każdy serwer regionalny je zgłasza; brama europejska obsługuje obecnie lokalizację tylko dla S07. Gdy serwer nie zgłasza położenia, encja lokalizacji ma stan nieznany.",
+          "environment": "Region bram API używanych przez platformę międzynarodową. Domyślnie Europa; wpisy z zapisanym, usuniętym już środowiskiem migracji UE lub przedprodukcyjnym są przełączane na Europę."
+        },
+        "sections": {
+          "diagnostics": {
+            "name": "Pełny zapis diagnostyczny",
+            "description": "Zapisuje każdą wymianę danych REST i MQTT dla tego wpisu w pliku lokalnym. Poniższa akcja pozwala rozpocząć nowy plik, usunąć pliki lub odświeżyć link do pobrania. Dane wrażliwe są w plikach ukryte, a same pliki służą wyłącznie do diagnozowania problemów.",
+            "data": {
+              "enable_diagnostics_capture": "Zapisuj pełną diagnostykę",
+              "diagnostics_action": "Akcja diagnostyczna",
+              "diagnostics_confirm_delete": "Potwierdź usunięcie"
+            },
+            "data_description": {
+              "enable_diagnostics_capture": "Zapisuje każde żądanie i odpowiedź REST oraz każdą wymianę danych MQTT w katalogu zapisu. Tokeny, klucze, numer VIN, adres e-mail, numer telefonu, PIN, identyfikatory i lokalizacja są ukrywane. Włączaj tylko na czas diagnozowania problemu.",
+              "diagnostics_action": "Wybierz akcję i naciśnij Zatwierdź. Opcje również zostaną zapisane.\n\n{diagnostics_status}",
+              "diagnostics_confirm_delete": "Wymagane do usunięcia wszystkich plików zapisu dla tego wpisu. Tej operacji nie można cofnąć."
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "invalid_pin": "PIN zdalnego sterowania jest nieprawidłowy dla tego konta.",
+      "pin_rate_limited": "Wykorzystano wszystkie próby podania PIN-u. Odczekaj przed kolejną próbą.",
+      "cannot_connect": "Nie można nawiązać połączenia z API Changan Deepal, aby sprawdzić PIN. Spróbuj ponownie później.",
+      "session_expired": "Sesja konta wygasła, więc nie udało się sprawdzić PIN-u. Poczekaj, aż integracja ją odnowi, lub uwierzytelnij wpis ponownie, a następnie spróbuj jeszcze raz.",
+      "confirm_delete": "Zaznacz „Potwierdź usunięcie”, aby usunąć pliki zapisu.",
+      "no_diagnostics_file": "Nie ma jeszcze pliku zapisu do pobrania.",
+      "diagnostics_action_failed": "Nie udało się wykonać akcji diagnostycznej. Sprawdź log Home Assistant."
+    }
+  },
+  "entity": {
+    "image": {
+      "vehicle_image": {
+        "name": "Zdjęcie pojazdu"
+      }
+    },
+    "sensor": {
+      "battery_level": {
+        "name": "Poziom naładowania baterii"
+      },
+      "remaining_range": {
+        "name": "Pozostały zasięg"
+      },
+      "total_odometer": {
+        "name": "Przebieg"
+      },
+      "tire_pressure_front_left": {
+        "name": "Ciśnienie opony przedniej lewej"
+      },
+      "tire_pressure_front_right": {
+        "name": "Ciśnienie opony przedniej prawej"
+      },
+      "tire_pressure_rear_left": {
+        "name": "Ciśnienie opony tylnej lewej"
+      },
+      "tire_pressure_rear_right": {
+        "name": "Ciśnienie opony tylnej prawej"
+      },
+      "seat_heating_level_front_left": {
+        "name": "Poziom ogrzewania fotela przedniego lewego"
+      },
+      "seat_heating_level_front_right": {
+        "name": "Poziom ogrzewania fotela przedniego prawego"
+      },
+      "seat_heating_level_rear_left": {
+        "name": "Poziom ogrzewania fotela tylnego lewego"
+      },
+      "seat_heating_level_rear_right": {
+        "name": "Poziom ogrzewania fotela tylnego prawego"
+      },
+      "seat_ventilation_level_front_left": {
+        "name": "Poziom wentylacji fotela przedniego lewego"
+      },
+      "seat_ventilation_level_front_right": {
+        "name": "Poziom wentylacji fotela przedniego prawego"
+      },
+      "seat_ventilation_level_rear_left": {
+        "name": "Poziom wentylacji fotela tylnego lewego"
+      },
+      "seat_ventilation_level_rear_right": {
+        "name": "Poziom wentylacji fotela tylnego prawego"
+      },
+      "speed": {
+        "name": "Prędkość"
+      },
+      "inside_temperature": {
+        "name": "Temperatura w kabinie"
+      },
+      "outside_temperature": {
+        "name": "Temperatura zewnętrzna"
+      },
+      "cabin_humidity": {
+        "name": "Wilgotność w kabinie"
+      },
+      "absolute_humidity": {
+        "name": "Wilgotność bezwzględna w kabinie"
+      },
+      "inside_pm25": {
+        "name": "PM2.5 w kabinie"
+      },
+      "air_quality_level": {
+        "name": "Jakość powietrza w kabinie"
+      },
+      "charge_status": {
+        "name": "Stan ładowania",
+        "state": {
+          "not_charging": "Brak ładowania",
+          "connected_ac": "Przewód AC podłączony",
+          "connected_dc": "Przewód DC podłączony",
+          "charging_ac": "Ładowanie AC",
+          "charging_dc": "Ładowanie DC",
+          "charge_stopped": "Ładowanie zatrzymane",
+          "waiting_schedule": "Oczekiwanie na harmonogram"
+        }
+      },
+      "charge_mode": {
+        "name": "Rodzaj ładowania",
+        "state": {
+          "ac": "AC",
+          "dc": "DC"
+        }
+      },
+      "charge_current": {
+        "name": "Prąd ładowania"
+      },
+      "ac_charge_current": {
+        "name": "Prąd ładowania AC"
+      },
+      "dc_charge_current": {
+        "name": "Prąd ładowania DC"
+      },
+      "remaining_charge_time": {
+        "name": "Pozostały czas ładowania"
+      },
+      "charge_limit": {
+        "name": "Limit ładowania"
+      },
+      "charge_schedule_start": {
+        "name": "Początek harmonogramu ładowania"
+      },
+      "charge_schedule_end": {
+        "name": "Koniec harmonogramu ładowania"
+      },
+      "fuel_level": {
+        "name": "Poziom paliwa"
+      },
+      "fuel_range": {
+        "name": "Zasięg na paliwie"
+      },
+      "fuel_volume": {
+        "name": "Ilość paliwa"
+      },
+      "fuel_tank_capacity": {
+        "name": "Pojemność zbiornika paliwa"
+      },
+      "vehicle_status": {
+        "name": "Stan pojazdu",
+        "state": {
+          "in_use": "W użyciu",
+          "parked": "Zaparkowany"
+        }
+      },
+      "power_status": {
+        "name": "Zasilanie pojazdu",
+        "state": {
+          "off": "Wyłączone",
+          "on": "Włączone"
+        }
+      },
+      "gear": {
+        "name": "Bieg"
+      },
+      "epb_status": {
+        "name": "Elektryczny hamulec postojowy"
+      },
+      "last_updated": {
+        "name": "Ostatnia aktualizacja danych"
+      },
+      "remaining_charge_time_formatted": {
+        "name": "Pozostały czas ładowania (G:MM)"
+      },
+      "climate_target_temperature": {
+        "name": "Temperatura docelowa"
+      },
+      "fan_level": {
+        "name": "Siła nawiewu"
+      },
+      "license_plate": {
+        "name": "Numer rejestracyjny"
+      },
+      "vin": {
+        "name": "VIN"
+      },
+      "window_opening_front_left": {
+        "name": "Otwarcie szyby przedniej lewej"
+      },
+      "window_opening_front_right": {
+        "name": "Otwarcie szyby przedniej prawej"
+      },
+      "window_opening_rear_left": {
+        "name": "Otwarcie szyby tylnej lewej"
+      },
+      "window_opening_rear_right": {
+        "name": "Otwarcie szyby tylnej prawej"
+      },
+      "battery_voltage": {
+        "name": "Napięcie baterii"
+      },
+      "battery_current": {
+        "name": "Prąd baterii"
+      },
+      "battery_power": {
+        "name": "Moc baterii"
+      },
+      "charging_power": {
+        "name": "Moc ładowania"
+      },
+      "mqtt_data": {
+        "name": "Dane MQTT"
+      }
+    },
+    "binary_sensor": {
+      "charger_plugged": {
+        "name": "Przewód ładowania podłączony"
+      },
+      "doors_lock_state": {
+        "name": "Stan zamka centralnego"
+      },
+      "tire_alarm_front_left": {
+        "name": "Alarm opony przedniej lewej"
+      },
+      "tire_alarm_front_right": {
+        "name": "Alarm opony przedniej prawej"
+      },
+      "tire_alarm_rear_left": {
+        "name": "Alarm opony tylnej lewej"
+      },
+      "tire_alarm_rear_right": {
+        "name": "Alarm opony tylnej prawej"
+      },
+      "window_open_front_left": {
+        "name": "Szyba przednia lewa"
+      },
+      "window_open_front_right": {
+        "name": "Szyba przednia prawa"
+      },
+      "window_open_rear_left": {
+        "name": "Szyba tylna lewa"
+      },
+      "window_open_rear_right": {
+        "name": "Szyba tylna prawa"
+      },
+      "steering_wheel_heater": {
+        "name": "Ogrzewanie kierownicy"
+      },
+      "engine": {
+        "name": "Pojazd włączony"
+      },
+      "climate_on": {
+        "name": "Klimatyzacja włączona"
+      },
+      "connected": {
+        "name": "Połączenie z chmurą"
+      },
+      "high_beam": {
+        "name": "Światła drogowe"
+      },
+      "low_beam": {
+        "name": "Światła mijania"
+      },
+      "position_lamp": {
+        "name": "Światła pozycyjne"
+      },
+      "left_turn_signal": {
+        "name": "Kierunkowskaz lewy"
+      },
+      "right_turn_signal": {
+        "name": "Kierunkowskaz prawy"
+      },
+      "any_door_open": {
+        "name": "Otwarte którekolwiek drzwi"
+      },
+      "door_front_left": {
+        "name": "Drzwi przednie lewe"
+      },
+      "door_front_right": {
+        "name": "Drzwi przednie prawe"
+      },
+      "door_rear_left": {
+        "name": "Drzwi tylne lewe"
+      },
+      "door_rear_right": {
+        "name": "Drzwi tylne prawe"
+      },
+      "trunk": {
+        "name": "Klapa bagażnika"
+      },
+      "hood": {
+        "name": "Maska"
+      },
+      "dc_gun_connected": {
+        "name": "Wtyczka DC podłączona"
+      },
+      "ac_gun_connected": {
+        "name": "Wtyczka AC podłączona"
+      },
+      "charging": {
+        "name": "Ładowanie"
+      },
+      "charge_schedule_enabled": {
+        "name": "Harmonogram ładowania włączony"
+      },
+      "front_left_seat_heating": {
+        "name": "Ogrzewanie fotela przedniego lewego"
+      },
+      "front_right_seat_heating": {
+        "name": "Ogrzewanie fotela przedniego prawego"
+      },
+      "rear_left_seat_heating": {
+        "name": "Ogrzewanie fotela tylnego lewego"
+      },
+      "rear_right_seat_heating": {
+        "name": "Ogrzewanie fotela tylnego prawego"
+      },
+      "front_left_seat_ventilation": {
+        "name": "Wentylacja fotela przedniego lewego"
+      },
+      "front_right_seat_ventilation": {
+        "name": "Wentylacja fotela przedniego prawego"
+      },
+      "key_battery_low": {
+        "name": "Niski poziom baterii kluczyka"
+      },
+      "air_recirculation": {
+        "name": "Recyrkulacja powietrza"
+      },
+      "rear_fog_lamp": {
+        "name": "Światło przeciwmgłowe tylne"
+      },
+      "warning_12v_battery": {
+        "name": "Ostrzeżenie: akumulator 12 V"
+      },
+      "warning_tpms": {
+        "name": "Ostrzeżenie: ciśnienie w oponach"
+      },
+      "warning_abs": {
+        "name": "Ostrzeżenie: ABS"
+      },
+      "warning_airbag": {
+        "name": "Ostrzeżenie: poduszki powietrzne"
+      },
+      "warning_brake_fluid": {
+        "name": "Ostrzeżenie: płyn hamulcowy"
+      },
+      "warning_brake": {
+        "name": "Ostrzeżenie: hamulce"
+      },
+      "warning_eps": {
+        "name": "Ostrzeżenie: wspomaganie kierownicy"
+      },
+      "warning_power_limit": {
+        "name": "Ostrzeżenie: ograniczenie mocy"
+      },
+      "warning_power_system": {
+        "name": "Ostrzeżenie: układ napędowy"
+      },
+      "warning_traction_battery_low": {
+        "name": "Ostrzeżenie: niski poziom baterii"
+      },
+      "warning_coolant_temperature": {
+        "name": "Ostrzeżenie: temperatura płynu chłodzącego"
+      },
+      "front_trunk": {
+        "name": "Bagażnik przedni"
+      },
+      "front_fog_lamp": {
+        "name": "Światła przeciwmgłowe przednie"
+      }
+    },
+    "button": {
+      "refresh_vehicle_data": {
+        "name": "Odśwież dane pojazdu"
+      },
+      "flash_lights": {
+        "name": "Mignij światłami"
+      },
+      "honk_horn": {
+        "name": "Zatrąb"
+      },
+      "flash_and_honk": {
+        "name": "Mignij światłami i zatrąb"
+      },
+      "tlv_probe_mqtt": {
+        "name": "Testuj połączenie w czasie rzeczywistym"
+      }
+    },
+    "climate": {
+      "cabin_climate": {
+        "name": "Klimatyzacja"
+      }
+    },
+    "cover": {
+      "windows": {
+        "name": "Szyby"
+      },
+      "trunk": {
+        "name": "Klapa bagażnika"
+      }
+    },
+    "lock": {
+      "doors": {
+        "name": "Zamek centralny"
+      }
+    },
+    "number": {
+      "charge_limit": {
+        "name": "Limit ładowania"
+      },
+      "seat_heating_level_front_left": {
+        "name": "Poziom ogrzewania fotela przedniego lewego"
+      },
+      "seat_heating_level_front_right": {
+        "name": "Poziom ogrzewania fotela przedniego prawego"
+      },
+      "seat_heating_level_rear_left": {
+        "name": "Poziom ogrzewania fotela tylnego lewego"
+      },
+      "seat_heating_level_rear_right": {
+        "name": "Poziom ogrzewania fotela tylnego prawego"
+      },
+      "seat_ventilation_level_front_left": {
+        "name": "Poziom wentylacji fotela przedniego lewego"
+      },
+      "seat_ventilation_level_front_right": {
+        "name": "Poziom wentylacji fotela przedniego prawego"
+      },
+      "seat_ventilation_level_rear_left": {
+        "name": "Poziom wentylacji fotela tylnego lewego"
+      },
+      "seat_ventilation_level_rear_right": {
+        "name": "Poziom wentylacji fotela tylnego prawego"
+      }
+    },
+    "switch": {
+      "charge_schedule": {
+        "name": "Harmonogram ładowania"
+      },
+      "charge_schedule_full": {
+        "name": "Harmonogram ładowania do pełna"
+      },
+      "steering_wheel_heating": {
+        "name": "Ogrzewanie kierownicy"
+      }
+    },
+    "time": {
+      "charge_schedule_start": {
+        "name": "Początek harmonogramu ładowania"
+      },
+      "charge_schedule_end": {
+        "name": "Koniec harmonogramu ładowania"
+      }
+    },
+    "device_tracker": {
+      "location": {
+        "name": "Lokalizacja"
+      }
+    }
+  },
+  "selector": {
+    "diagnostics_action": {
+      "options": {
+        "none": "Nic nie rób",
+        "new": "Rozpocznij nowy plik",
+        "delete": "Usuń wszystkie pliki zapisu",
+        "download": "Odśwież link do pobrania"
+      }
+    }
+  },
+  "common": {
+    "diagnostics_status_enabled": "**Pełny zapis diagnostyczny:** włączony",
+    "diagnostics_status_disabled": "**Pełny zapis diagnostyczny:** wyłączony",
+    "diagnostics_status_active_file": "**Aktywny plik:** `{name}` ({size})",
+    "diagnostics_status_files": "**Pliki:** {count} · {size}",
+    "diagnostics_status_no_file": "Nie ma jeszcze pliku zapisu.",
+    "diagnostics_status_download": "Pobierz plik diagnostyczny",
+    "diagnostics_status_dropped": "**Utracone zdarzenia:** {count}",
+    "diagnostics_status_last_error": "**Ostatni błąd zapisu:** `{error}`",
+    "tlv_probe_start_title": "Test połączenia w czasie rzeczywistym",
+    "tlv_probe_start_message": "Test został uruchomiony i potrwa około 2 minut. W tym czasie pojazd powinien być wybudzony, a aplikacja otwarta. Test tylko odczytuje dane: niczego nie zmienia w pojeździe.",
+    "tlv_probe_finish_title": "Test zakończony",
+    "tlv_probe_result_no_mqtt_config": "Serwer nie udostępnia połączenia w czasie rzeczywistym dla tego S07. Integracja będzie nadal korzystać z danych REST. Nie musisz nic więcej robić.",
+    "tlv_probe_result_ca_token_rejected": "Serwer odrzucił token konta, zanim odpowiedział, czy połączenie w czasie rzeczywistym jest dostępne, więc ten wynik nic nie mówi o pojeździe. Wczytaj integrację ponownie (lub zaloguj się jeszcze raz), aby odświeżyć sesję, a następnie powtórz test.",
+    "tlv_probe_result_broker_no_data": "Serwer udostępnia połączenie i test się z nim połączył, ale przez {seconds} s nie nadeszły żadne dane. Pojazd mógł być uśpiony. Powtórz test przy wybudzonym pojeździe.",
+    "tlv_probe_result_broker_disconnected": "Broker zamknął sesję po zalogowaniu, przed końcem testu. Sesję mógł przejąć inny klient (aplikacja lub inna instancja Home Assistant). Powtórz test, gdy połączony jest tylko jeden klient.",
+    "tlv_probe_result_broker_data": "Serwer udostępnia połączenie i nadeszło {count} komunikatów z danymi. Kanał działa; format danych wymaga jeszcze analizy. Pobierz raport i prześlij go autorowi integracji.",
+    "tlv_probe_result_error": "Nie udało się ukończyć testu. Pobierz raport i prześlij go autorowi integracji; niczego nie zmieniaj.",
+    "tlv_probe_download": "Pobierz raport",
+    "tlv_probe_report_missing": "Test się zakończył, ale nie udało się zapisać raportu: {error}",
+    "tlv_probe_result_live_session": "Dla tego konta istnieje już aktywne połączenie MQTT. Wyłącz stałe połączenie MQTT w opcjach i powtórz test."
+  },
+  "services": {
+    "set_charge_schedule": {
+      "name": "Ustaw harmonogram ładowania",
+      "description": "Tworzy, zmienia lub usuwa harmonogram ładowania S05.",
+      "fields": {
+        "start_time": {
+          "name": "Godzina rozpoczęcia",
+          "description": "Początek ładowania w formacie HH:MM lub HHMM (czas lokalny pojazdu)."
+        },
+        "end_time": {
+          "name": "Godzina zakończenia",
+          "description": "Koniec ładowania w formacie HH:MM lub HHMM (czas lokalny pojazdu)."
+        },
+        "enabled": {
+          "name": "Włączony",
+          "description": "Włącza harmonogram. Wyłączenie usuwa aktywny plan w wersji BEV lub wyłącza plan w wersji PHEV."
+        },
+        "vehicle_id": {
+          "name": "Identyfikator pojazdu",
+          "description": "Opcjonalny identyfikator pojazdu, gdy do konta przypisanych jest kilka pojazdów."
+        },
+        "config_entry_id": {
+          "name": "Identyfikator wpisu konfiguracji",
+          "description": "Opcjonalny wpis konfiguracji Deepal, gdy wczytanych jest kilka wpisów."
+        }
+      }
+    }
+  }
+}

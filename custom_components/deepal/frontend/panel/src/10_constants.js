@@ -11,6 +11,7 @@ const PANEL_LANGUAGE_NAMES = {
   de: "Deutsch",
   fr: "Français",
   it: "Italiano",
+  pl: "Polski",
   pt: "Português",
 };
 const PANEL_ASSETS_URL = "/deepal/frontend/assets";

@@ -168,6 +168,7 @@ _TRANSLATION_FILES = (
     "translations/es.json",
     "translations/fr.json",
     "translations/it.json",
+    "translations/pl.json",
     "translations/pt.json",
 )
 
