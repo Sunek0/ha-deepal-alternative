@@ -388,6 +388,8 @@ def test_country_options_have_dial_codes() -> None:
     assert config_flow.COUNTRY_DIAL_CODES["GR"] == "30"
     assert config_flow.COUNTRY_OPTIONS["NO"] == "Norway (+47)"
     assert config_flow.COUNTRY_DIAL_CODES["NO"] == "47"
+    assert config_flow.COUNTRY_OPTIONS["PL"] == "Polska (+48)"
+    assert config_flow.COUNTRY_DIAL_CODES["PL"] == "48"
 
 
 def test_build_client_injects_the_shared_httpx_client(monkeypatch) -> None:

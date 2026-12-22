@@ -114,6 +114,7 @@ COUNTRY_OPTIONS = {
     "IL": "Israel (+972)",
     "AU": "Australia (+61)",
     "NO": "Norway (+47)",
+    "PL": "Polska (+48)",
     # Latin America (`release_znm`). Mirrors the public register list of
     # POST /intl-app-auth/api/country/register-list/v2 on m.mx.changanauto.link.
     "BR": "Brasil (+55)",
@@ -142,6 +143,7 @@ COUNTRY_DIAL_CODES = {
     "IL": "972",
     "AU": "61",
     "NO": "47",
+    "PL": "48",
     "BR": "55",
     "CL": "56",
     "CO": "57",
