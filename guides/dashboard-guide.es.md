@@ -101,7 +101,7 @@ Cada comando muestra su resultado o un error traducido en la propia tarjeta.
   avisos activos o todos). Solo se ofrecen los sensores que expone el coche. Las entidades propias se
   pueden añadir a `info_custom` y `diag_custom` en YAML; aparecen después de las fichas integradas de
   estado.
-- **Apariencia**: idioma (automático, inglés, español, alemán, francés, italiano o portugués),
+- **Apariencia**: idioma (automático, inglés, español, alemán, francés, italiano, polaco o portugués),
   mensajes en pantalla y su posición, y si el botón **Ajustes** se ve en la tarjeta.
 - **Márgenes de la tarjeta** mantienen la tarjeta alineada con el resto del dashboard.
 

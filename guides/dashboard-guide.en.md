@@ -100,7 +100,7 @@ error on the card.
   warnings only, or all warnings). Only the sensors the vehicle exposes are offered. Custom entities
   can be added to `info_custom` and `diag_custom` in YAML; they appear after the built-in status
   tiles.
-- **Appearance**: language (automatic, or English, Spanish, German, French, Italian or Portuguese),
+- **Appearance**: language (automatic, or English, Spanish, German, French, Italian, Polish or Portuguese),
   on-screen messages and their position, and whether the **Settings** button is visible on the card.
 - **Card margins** keep the card aligned with the rest of your dashboard.
 

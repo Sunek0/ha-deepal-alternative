@@ -18,7 +18,7 @@ The integration provides the connection, the telemetry and the remote controls; 
 - Home Assistant 2026.11.0.
 - An international My Changan account (email or SMS login). The HACS metadata advertises the
   countries with a translated language: Spain, Portugal, the United Kingdom, Ireland, France,
-  Belgium, Luxembourg, Germany, Austria, Switzerland, Italy and Greece.
+  Belgium, Luxembourg, Germany, Austria, Switzerland, Italy, Greece and Poland.
 
 ## Installation
 
@@ -156,7 +156,7 @@ Everything the integration exposes is plain Home Assistant entities, so any dash
 | --- | --- | --- |
 | Where it comes from | Included in this integration, nothing else to install | Separate community integration that runs on top of this one |
 | Vehicles | S05, S07, E07 and a generic Deepal profile | Deepal S05 (EV and PHEV) |
-| What you get | One configurable card: hero image, sections, action buttons, a climate/seat/tyre dialog, six languages | Full S05 dashboard: state-aware car view, charging sessions, energy and cost history, Live notifications |
+| What you get | One configurable card: hero image, sections, action buttons, a climate/seat/tyre dialog, seven languages | Full S05 dashboard: state-aware car view, charging sessions, energy and cost history, Live notifications |
 | Install | Add the card, it is already served | HACS or Marketplace, then add **Deepal Companion** |
 | License | MIT (this repository) | GPL-3.0, maintained by [rmxs](https://github.com/rmxs) |
 
@@ -177,7 +177,7 @@ Everything the integration exposes is plain Home Assistant entities, so any dash
 2. Open the card's **Settings** button (or the visual editor) to choose the vehicle image style
    (plant, isometric, photos or the image entity), the sections and their order, the action buttons,
    the status tiles and their order (only the sensors the car exposes), the language (automatic, or
-   English, Spanish, German, French, Italian or Portuguese) and the card margins. Climate, seats and
+   English, Spanish, German, French, Italian, Polish or Portuguese) and the card margins. Climate, seats and
    tyres open one dialog with three tabs (climate, seats and tyres); the seats map and its controls
    are also available on the card itself, and the Tyres section reuses the dialog layout. The
    charging section appears only while the charger is connected. The hero can show a refresh button

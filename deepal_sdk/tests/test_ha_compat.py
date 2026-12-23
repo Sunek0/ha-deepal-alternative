@@ -98,6 +98,7 @@ TRANSLATION_FILES = [
     INTEGRATION_DIR / "translations" / "de.json",
     INTEGRATION_DIR / "translations" / "fr.json",
     INTEGRATION_DIR / "translations" / "it.json",
+    INTEGRATION_DIR / "translations" / "pl.json",
     INTEGRATION_DIR / "translations" / "pt.json",
 ]
 
@@ -367,6 +368,7 @@ def test_hacs_metadata_declares_supported_baseline() -> None:
         "CH",
         "IT",
         "GR",
+        "PL",
     }
 
 
@@ -388,6 +390,8 @@ def test_country_options_have_dial_codes() -> None:
     assert config_flow.COUNTRY_DIAL_CODES["GR"] == "30"
     assert config_flow.COUNTRY_OPTIONS["NO"] == "Norway (+47)"
     assert config_flow.COUNTRY_DIAL_CODES["NO"] == "47"
+    assert config_flow.COUNTRY_OPTIONS["PL"] == "Polska (+48)"
+    assert config_flow.COUNTRY_DIAL_CODES["PL"] == "48"
 
 
 def test_build_client_injects_the_shared_httpx_client(monkeypatch) -> None:

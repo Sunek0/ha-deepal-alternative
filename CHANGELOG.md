@@ -6,6 +6,19 @@ All notable changes to Deepal Alternative are documented here. The format follow
 
 ## Unreleased
 
+## 1.11.0 - 2026-12-22
+
+### Added
+
+- **Poland and the remaining European sales countries.** The login offers Poland (+48) and the other
+  22 European countries of the gateway's register list (Albania, Bosnia and Herzegovina, Bulgaria,
+  Croatia, Cyprus, Czechia, Denmark, Estonia, Finland, Hungary, Iceland, Latvia, Lithuania, Malta,
+  Montenegro, North Macedonia, Romania, Serbia, Slovakia, Slovenia, Sweden and Turkey). They all use
+  the European environment.
+- **Polish translation.** The integration and the dashboard card are translated into Polish.
+
+Thanks to @amuamurawski for the Polish translation and the European sales countries.
+
 ## 1.10.0 - 2026-12-21
 
 Everything since 1.9.1, including the 1.9.2 betas (`1.9.2-b1` to `1.9.2-b8`), which are kept below as

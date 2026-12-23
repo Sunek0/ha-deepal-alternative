@@ -34,7 +34,7 @@ dev = [
     # The official Home Assistant test harness. It pins homeassistant==2026.11.2
     # and requires Python >=3.14.2, so keep this in lockstep with the `ha` extra
     # and bump both together when the integration baseline moves.
-    "pytest-homeassistant==2026.11.2",
+    "pytest-homeassistant[bluetooth]==2026.11.2",
     "ruff>=0.17.6",
 ]
 ha = [

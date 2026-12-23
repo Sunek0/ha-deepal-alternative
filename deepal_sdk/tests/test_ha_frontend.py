@@ -748,12 +748,24 @@ def test_language_selector_lists_every_shipped_language() -> None:
     constants = (SRC / "10_constants.js").read_text(encoding="utf-8")
     bundle = BUNDLE.read_text(encoding="utf-8")
 
+    codes = sorted(path.stem for path in (SRC.parent / "texts").glob("*.json"))
+    names = {
+        "de": "Deutsch",
+        "en": "English",
+        "es": "Español",
+        "fr": "Français",
+        "it": "Italiano",
+        "pl": "Polski",
+        "pt": "Português",
+    }
+
     assert source.index('["auto", "automatic"]') < source.index(
         "Object.keys(PANEL_TEXTS)"
     )
-    for name in ("English", "Español", "Deutsch", "Français", "Italiano", "Português"):
+    assert set(codes) == set(names)
+    for name in names.values():
         assert f'"{name}"' in constants, name
-    for code in ("de", "en", "es", "fr", "it", "pt"):
+    for code in codes:
         assert f'  "{code}": {{' in bundle, code
 
 
