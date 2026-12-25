@@ -83,7 +83,7 @@
         "step": {
           "init": {
             "title": "Re-authenticate",
-            "description": "The stored session has no account user id, so MQTT telemetry is disabled and the integration falls back to the REST condition endpoint with stale data. Start the re-authentication flow for this account; the repair disappears once the new session provides the user id."
+            "description": "The stored session has no account user id, so MQTT telemetry is disabled and the integration falls back to the REST condition endpoint with stale data. Start the re-authentication flow for this account; the repair disappears once the new session provides the user id. If this repair returns after signing in, the login provided no account id: please report it on GitHub."
           }
         }
       }

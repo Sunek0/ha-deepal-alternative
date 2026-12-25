@@ -23,7 +23,8 @@ SDA/VOT services instead; that path is documented in
 
 ## 1. Requirements
 
-- A logged-in `DeepalIntlClient` with `user_id` (returned by the login) and a stable `device_id`.
+- A logged-in `DeepalIntlClient` with an account id (`user_id`, or `ca_user_id`/`cac_user_id`,
+  returned by the login) and a stable `device_id`.
 - The vehicle's `protocol_type` must be `MQTT` or `SDA-MQTT`; use
   `DeepalIntlClient.is_mqtt_vehicle(vehicle)` to check it and `is_sda_mqtt_vehicle(vehicle)` to
   select the SDA service.
@@ -50,7 +51,10 @@ token is not valid for the CA broker (`ca-rtm`). When `getAuthTokenByUserId` fai
 the original error (with its gateway code when present) so the coordinator can refresh the session
 and retry.
 
-`get_mqtt_token()` requires `user_id` and raises `DeepalAPIError` without it.
+`get_mqtt_token()` uses `user_id`. When the login omitted it (seen on the Latin American gateway) it
+tries `ca_user_id` and then `cac_user_id`, moves to the other id if the gateway or the broker refuses
+one, and keeps the id that completes a broker login. `client.mqtt_user_ids` lists the ids in trial
+order; without any of them the method raises `DeepalAPIError`.
 
 The `X-Tsp-User-Token`/`X-VCS-User-Token` headers must carry the **access token**; the CA gateway
 rejects the CAC token with `APIGW_-1_7_01_004` and an empty header with `APIGW_1_7_02_001`

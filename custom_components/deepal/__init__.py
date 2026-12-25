@@ -34,7 +34,9 @@ from .const import (
     CONF_COUNTRY,
     CONF_ACCESS_TOKEN,
     CONF_REFRESH_TOKEN,
+    CONF_CA_USER_ID,
     CONF_CAC_TOKEN,
+    CONF_CAC_USER_ID,
     CONF_PRIVATE_KEY,
     CONF_PUBLIC_KEY,
     CONF_CONTROL_PIN,
@@ -109,6 +111,8 @@ def _build_client(
         client.refresh_token = entry.data.get(CONF_REFRESH_TOKEN) or None
         client.cac_token = entry.data.get(CONF_CAC_TOKEN) or None
         client.user_id = entry.data.get(CONF_USER_ID) or None
+        client.ca_user_id = entry.data.get(CONF_CA_USER_ID) or None
+        client.cac_user_id = entry.data.get(CONF_CAC_USER_ID) or None
         private_key = entry.data.get(CONF_PRIVATE_KEY) or None
         if private_key:
             try:
@@ -189,7 +193,8 @@ def _sync_mqtt_reauth_issue(
 ) -> None:
     """Create or clear the repair asking for a re-authentication.
 
-    MQTT-backed vehicles need the account user id returned by the login;
+    MQTT-backed vehicles need an account id returned by the login (``userId``,
+    or ``caUserId``/``cacUserId`` where the gateway omits it);
     entries configured with pasted tokens do not have it and silently fall
     back to the stale REST condition, so the user is asked to re-authenticate.
     """
@@ -197,7 +202,7 @@ def _sync_mqtt_reauth_issue(
     issue_id = _mqtt_reauth_issue_id(entry)
     needs_reauth = (
         isinstance(client, DeepalIntlClient)
-        and not client.user_id
+        and not client.mqtt_user_ids
         and any(client.is_mqtt_vehicle(vehicle) for vehicle in coordinator.vehicles)
     )
     if not needs_reauth:
@@ -431,6 +436,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: DeepalConfigEntry) -> bo
     try:
         await coordinator.async_config_entry_first_refresh()
     except Exception:
+        # Without an account id a gateway that serves no REST condition fails
+        # this refresh on every retry, so the repair cannot wait for a success.
+        if coordinator.vehicles:
+            _sync_mqtt_reauth_issue(hass, entry, coordinator)
         await async_shutdown_capture(hass, entry)
         raise
     capture.record(

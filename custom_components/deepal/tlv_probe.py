@@ -39,7 +39,7 @@ def supports_tlv_probe(vehicle: Any, client: Any) -> bool:
     """Return whether the vehicle and account can run the TLV probe."""
     return (
         isinstance(client, DeepalIntlClient)
-        and bool(getattr(client, "user_id", None))
+        and bool(client.mqtt_user_ids)
         and (getattr(vehicle, "protocol_type", None) or "").upper() == "TLV"
     )
 

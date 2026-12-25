@@ -83,7 +83,7 @@
         "step": {
           "init": {
             "title": "Erneut anmelden",
-            "description": "Die gespeicherte Sitzung enthält keine Konto-Benutzer-ID, daher ist die MQTT-Telemetrie deaktiviert und die Integration weicht auf den REST-Zustandsendpunkt mit veralteten Daten aus. Starte den erneuten Anmeldevorgang für dieses Konto; der Hinweis verschwindet, sobald die neue Sitzung die Benutzer-ID enthält."
+            "description": "Die gespeicherte Sitzung enthält keine Konto-Benutzer-ID, daher ist die MQTT-Telemetrie deaktiviert und die Integration weicht auf den REST-Zustandsendpunkt mit veralteten Daten aus. Starte den erneuten Anmeldevorgang für dieses Konto; der Hinweis verschwindet, sobald die neue Sitzung die Benutzer-ID enthält. Erscheint der Hinweis nach der Anmeldung erneut, hat die Anmeldung keine Konto-ID geliefert: Bitte melde das auf GitHub."
           }
         }
       }

@@ -73,7 +73,9 @@ from .const import (
     CONF_ACCESS_TOKEN,
     CONF_ENABLE_LOCATION,
     CONF_REFRESH_TOKEN,
+    CONF_CA_USER_ID,
     CONF_CAC_TOKEN,
+    CONF_CAC_USER_ID,
     CONF_USER_ID,
     DEFAULT_ENABLE_LOCATION,
     CORNER_POSITIONS,
@@ -714,7 +716,10 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         """Start the live MQTT session for the international MQTT vehicles."""
         if not self.live_session_enabled or self._mqtt_session is not None:
             return
-        if not isinstance(self.client, DeepalIntlClient) or not self.client.user_id:
+        if (
+            not isinstance(self.client, DeepalIntlClient)
+            or not self.client.mqtt_user_ids
+        ):
             return
         self._live_session_stopping = False
         vehicles = [
@@ -1462,6 +1467,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         vehicle = next(
             (item for item in self.vehicles if item.car_id == vehicle_id), None
         )
+        mqtt_error: str | None = None
         if vehicle is not None and self._uses_mqtt(vehicle):
             sda = self.client.is_sda_mqtt_vehicle(vehicle)
             if sda:
@@ -1497,21 +1503,43 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                         return self._merge_condition(vehicle_id, condition)
                     except DeepalAPIError as retry_err:
                         err = retry_err
+                mqtt_error = str(err)
                 self._record_mqtt_failure(vehicle_id, err)
             except DeepalError as err:
                 # A broker connection or session failure is not a reason to
                 # fail the poll while the REST condition endpoint is available.
+                mqtt_error = str(err)
                 self._record_mqtt_failure(vehicle_id, err)
         vin = vehicle.vin if vehicle is not None else None
         if isinstance(self.client, DeepalIntlClient):
             # The model code selects the S05 PHEV REST charge rule and is an
             # international-only argument: the SDA client addresses vehicles by
             # car id and its signature does not accept it.
-            condition = await self.client.get_vehicle_condition(
-                vehicle_id,
-                vin=vin,
-                model_code=vehicle.model_code if vehicle is not None else None,
-            )
+            if (
+                mqtt_error is None
+                and vehicle is not None
+                and self.client.uses_mqtt_condition(vehicle)
+            ):
+                mqtt_error = "the login returned no account id"
+            try:
+                condition = await self.client.get_vehicle_condition(
+                    vehicle_id,
+                    vin=vin,
+                    model_code=vehicle.model_code if vehicle is not None else None,
+                )
+            except DeepalRateLimitError:
+                raise
+            except DeepalAPIError as err:
+                if mqtt_error is None:
+                    raise
+                # Some gateways serve no REST condition for MQTT vehicles, so
+                # the fallback error alone would hide the actual cause.
+                raise DeepalAPIError(
+                    f"MQTT telemetry is unavailable ({mqtt_error}) and the REST "
+                    f"condition endpoint failed: {err}",
+                    status_code=err.status_code,
+                    code=err.code,
+                ) from err
         else:
             condition = await self.client.get_vehicle_condition(vehicle_id, vin=vin)
         condition.condition_source = "rest"
@@ -2384,7 +2412,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
         REST condition and must never call ``s05_mqtt_condition`` or publish an
         MQTT wake.
 
-        MQTT needs the account user id returned by login; without it (today,
+        MQTT needs an account id returned by login; without any (today,
         entries configured with pasted tokens) the REST condition is used so the
         integration keeps working until the entry is re-authenticated.
         """
@@ -2392,7 +2420,7 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             return False
         if not self.client.uses_mqtt_condition(vehicle):
             return False
-        if not self.client.user_id:
+        if not self.client.mqtt_user_ids:
             warned = getattr(self, "_mqtt_user_id_warned", None)
             if warned is None:
                 warned = self._mqtt_user_id_warned = set()
@@ -2482,6 +2510,10 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 CONF_CAC_TOKEN: token.cac_token or self.entry.data.get(CONF_CAC_TOKEN, ""),
                 CONF_USER_ID: token.user_id
                 or self.entry.data.get(CONF_USER_ID, ""),
+                CONF_CA_USER_ID: token.ca_user_id
+                or self.entry.data.get(CONF_CA_USER_ID, ""),
+                CONF_CAC_USER_ID: token.cac_user_id
+                or self.entry.data.get(CONF_CAC_USER_ID, ""),
             },
         )
         return True

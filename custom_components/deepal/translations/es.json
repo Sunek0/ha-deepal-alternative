@@ -83,7 +83,7 @@
         "step": {
           "init": {
             "title": "Volver a autenticar",
-            "description": "La sesión guardada no tiene el id de usuario de la cuenta, por lo que la telemetría MQTT está deshabilitada y la integración recurre al endpoint REST de condición con datos obsoletos. Inicia el flujo de reautenticación de esta cuenta; el aviso desaparece cuando la nueva sesión incluye el id de usuario."
+            "description": "La sesión guardada no tiene el id de usuario de la cuenta, por lo que la telemetría MQTT está deshabilitada y la integración recurre al endpoint REST de condición con datos obsoletos. Inicia el flujo de reautenticación de esta cuenta; el aviso desaparece cuando la nueva sesión incluye el id de usuario. Si el aviso vuelve a aparecer tras iniciar sesión, el inicio de sesión no ha devuelto ningún id de cuenta: comunícalo en GitHub."
           }
         }
       }

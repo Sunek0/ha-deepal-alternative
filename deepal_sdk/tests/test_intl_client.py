@@ -2687,6 +2687,475 @@ async def test_get_mqtt_token_without_user_id_raises():
     await client.close()
 
 
+def _account_id_handler(requested: list[str], refused: tuple[str, ...] = ()):
+    """Serve the CA bootstrap and record the account id of each token request."""
+    base = _mqtt_http_handler()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/getAuthTokenByUserId"):
+            return base(request)
+        user_id = json.loads(request.content)["userId"]
+        requested.append(user_id)
+        if user_id in refused:
+            return httpx.Response(
+                200,
+                json={"success": False, "code": f"REFUSED_{user_id}", "msg": "refused"},
+            )
+        return base(request)
+
+    return handler
+
+
+def _latam_client(handler) -> DeepalIntlClient:
+    """Return a logged-in client whose login omitted ``userId``."""
+    client = _client(handler)
+    client._store_tokens(
+        {"token": "test_token_123", "caUserId": "ca-1", "cacUserId": "cac-1"}
+    )
+    return client
+
+
+@pytest.mark.asyncio
+async def test_mqtt_user_ids_prefer_the_login_user_id():
+    client = _client(lambda request: httpx.Response(200, json={}))
+    assert client.mqtt_user_ids == ()
+    client._store_tokens(
+        {"token": "t", "userId": "u-1", "caUserId": "ca-1", "cacUserId": "cac-1"}
+    )
+    assert client.mqtt_user_ids == ("u-1",)
+    client._store_tokens({"token": "t", "caUserId": "ca-1", "cacUserId": "cac-1"})
+    assert client.mqtt_user_ids == ("ca-1", "cac-1")
+    client._store_tokens({"token": "t", "caUserId": "same", "cacUserId": "same"})
+    assert client.mqtt_user_ids == ("same",)
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_mqtt_token_never_tries_alternatives_with_a_user_id():
+    requested: list[str] = []
+    client = _latam_client(_account_id_handler(requested, refused=("u-1",)))
+    client.user_id = "u-1"
+
+    with pytest.raises(DeepalAPIError):
+        await client.get_mqtt_token()
+    await client.close()
+
+    assert requested == ["u-1"]
+
+
+@pytest.mark.asyncio
+async def test_mqtt_token_falls_back_to_the_second_account_id(caplog):
+    requested: list[str] = []
+    client = _latam_client(_account_id_handler(requested, refused=("ca-1",)))
+
+    with caplog.at_level(logging.DEBUG, logger="deepal_sdk"):
+        assert await client.get_mqtt_token() == "test-mqtt-token"
+        await client.get_mqtt_token(force=True)
+    await client.close()
+
+    # The accepted id goes first from then on.
+    assert requested == ["ca-1", "cac-1", "cac-1"]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("refused for the caUserId account id" in text for text in messages)
+
+
+@pytest.mark.asyncio
+async def test_mqtt_token_raises_the_first_refusal():
+    requested: list[str] = []
+    client = _latam_client(_account_id_handler(requested, refused=("ca-1", "cac-1")))
+
+    with pytest.raises(DeepalAPIError) as err:
+        await client.get_mqtt_token()
+    await client.close()
+
+    assert requested == ["ca-1", "cac-1"]
+    assert err.value.code == "REFUSED_ca-1"
+
+
+@pytest.mark.asyncio
+async def test_s05_mqtt_condition_tries_the_next_account_id_after_a_broker_rejection(
+    monkeypatch, caplog
+):
+    broker = _FakeMqttBroker(S05_BROKER_PARAMS, connack_reason_codes=[0x87, 0])
+    _install_fake_broker(monkeypatch, broker)
+    requested: list[str] = []
+    client = _latam_client(_account_id_handler(requested))
+
+    with caplog.at_level(logging.INFO, logger="deepal_sdk"):
+        condition = await client.s05_mqtt_condition("car-1")
+
+    assert condition.battery.soc_percentage == 71
+    assert requested == ["ca-1", "cac-1"]
+    assert any(
+        "login completed with the cacUserId account id" in record.getMessage()
+        for record in caplog.records
+    )
+    assert "cac-1" not in caplog.text
+
+    # A confirmed id survives a later rejection, and a new login forgets it.
+    client._reject_mqtt_user_id(await client.get_mqtt_token())
+    assert client.mqtt_user_ids == ("cac-1", "ca-1")
+    client._store_tokens({"token": "t", "caUserId": "ca-1", "cacUserId": "cac-1"})
+    assert client.mqtt_user_ids == ("ca-1", "cac-1")
+    await client.close()
+
+
+class _AccountIdBroker(_FakeMqttBroker):
+    """One connection whose answer depends on the account id of its token."""
+
+    def __init__(self, outcomes: dict[str, str], events: list[tuple[str, str]]):
+        super().__init__(S05_BROKER_PARAMS)
+        self.outcomes = outcomes
+        self.events = events
+        self.account_id = ""
+
+    def write(self, data: bytes) -> None:
+        if data[0] == 0x10:
+            self.account_id = next(
+                user_id
+                for user_id in ("ca-1", "cac-1")
+                if f"token-{user_id}".encode() in data
+            )
+            self.events.append(("open", self.account_id))
+            outcome = self.outcomes.get(self.account_id)
+            if outcome == "suback":
+                self.suback_packet = b"\x90\x04\x00\x01\x00\x87"
+            elif outcome == "no_secret":
+                self.secret_key = ""
+            elif outcome == "connack":
+                self.connack_reason_code = 0x87
+        super().write(data)
+
+    def close(self) -> None:
+        self.events.append(("close", self.account_id))
+        super().close()
+
+
+def _install_account_id_brokers(
+    monkeypatch, outcomes: dict[str, str]
+) -> list[tuple[str, str]]:
+    """Serve a new broker per connection and return the open/close events."""
+    events: list[tuple[str, str]] = []
+
+    async def fake_open_connection(host, port, *, ssl=None, server_hostname=None):
+        broker = _AccountIdBroker(outcomes, events)
+        return broker.reader, broker
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+    # A login without a secret key waits for the whole exchange timeout.
+    monkeypatch.setattr("deepal.intl.MQTT_EXCHANGE_TIMEOUT", 0.05)
+    return events
+
+
+def _opened(events: list[tuple[str, str]]) -> list[str]:
+    return [user_id for kind, user_id in events if kind == "open"]
+
+
+def _account_token_handler(requested: list[str], refused=lambda user_id: False):
+    """Issue a token that names the account id it was requested for."""
+    base = _mqtt_http_handler()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/getAuthTokenByUserId"):
+            return base(request)
+        user_id = json.loads(request.content)["userId"]
+        requested.append(user_id)
+        if refused(user_id):
+            return httpx.Response(500, json={"success": False, "msg": "error"})
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "code": "000000",
+                "data": {"authToken": f"token-{user_id}"},
+            },
+        )
+
+    return handler
+
+
+async def _condition_exchange(client: DeepalIntlClient) -> None:
+    await client.s05_mqtt_condition("car-1")
+
+
+async def _wake_exchange(client: DeepalIntlClient) -> None:
+    await client._wake_vehicle_oneshot("car-1")
+
+
+async def _report_exchange(client: DeepalIntlClient) -> None:
+    assert await client.s05_wait_for_report("car-1", timeout=5) is not None
+
+
+@pytest.mark.parametrize("outcome", ["suback", "no_secret"])
+@pytest.mark.parametrize(
+    "exchange", [_condition_exchange, _wake_exchange, _report_exchange]
+)
+@pytest.mark.asyncio
+async def test_mqtt_exchange_uses_the_other_account_id_at_once(
+    monkeypatch, exchange, outcome
+):
+    events = _install_account_id_brokers(monkeypatch, {"ca-1": outcome})
+    requested: list[str] = []
+    client = _latam_client(_account_token_handler(requested))
+
+    await exchange(client)
+    await client.close()
+
+    assert requested == ["ca-1", "cac-1"]
+    # The refused connection is closed before the second one is opened.
+    assert events == [
+        ("open", "ca-1"),
+        ("close", "ca-1"),
+        ("open", "cac-1"),
+        ("close", "cac-1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        {"ca-1": "suback", "cac-1": "suback"},
+        {"ca-1": "no_secret", "cac-1": "no_secret"},
+        {"ca-1": "connack", "cac-1": "connack"},
+        {"ca-1": "connack", "cac-1": "suback"},
+        {"ca-1": "suback", "cac-1": "connack"},
+    ],
+)
+@pytest.mark.parametrize("exchange", [_condition_exchange, _report_exchange])
+@pytest.mark.asyncio
+async def test_mqtt_exchange_tries_each_account_id_once_when_both_fail(
+    monkeypatch, exchange, outcomes
+):
+    events = _install_account_id_brokers(monkeypatch, outcomes)
+    client = _latam_client(_account_token_handler([]))
+
+    with pytest.raises(DeepalAPIError):
+        await exchange(client)
+    await client.close()
+
+    assert _opened(events) == ["ca-1", "cac-1"]
+
+
+@pytest.mark.asyncio
+async def test_mqtt_retry_stops_when_the_gateway_refuses_the_other_account_id(
+    monkeypatch,
+):
+    events = _install_account_id_brokers(monkeypatch, {"ca-1": "suback"})
+    requested: list[str] = []
+    refused_ids = {"cac-1"}
+    client = _latam_client(
+        _account_token_handler(requested, refused=refused_ids.__contains__)
+    )
+
+    with pytest.raises(DeepalAPIError):
+        await client.s05_mqtt_condition("car-1")
+
+    # The id the broker refused is neither requested nor connected again.
+    assert requested == ["ca-1", "cac-1"]
+    assert _opened(events) == ["ca-1"]
+
+    # The next attempt recovers once the gateway issues the token again.
+    refused_ids.clear()
+    await client.s05_mqtt_condition("car-1")
+    await client.close()
+
+    assert requested == ["ca-1", "cac-1", "cac-1"]
+    assert _opened(events) == ["ca-1", "cac-1"]
+
+
+@pytest.mark.parametrize("outcome", ["suback", "no_secret"])
+@pytest.mark.parametrize("ids", [{"userId": "ca-1"}, {"caUserId": "ca-1"}])
+@pytest.mark.asyncio
+async def test_mqtt_exchange_does_not_retry_without_an_alternative_id(
+    monkeypatch, ids, outcome
+):
+    events = _install_account_id_brokers(monkeypatch, {"ca-1": outcome})
+    client = _client(_account_token_handler([]))
+    client._store_tokens({"token": "test_token_123", **ids})
+
+    with pytest.raises(DeepalAPIError):
+        await client.s05_mqtt_condition("car-1")
+    await client.close()
+
+    assert _opened(events) == ["ca-1"]
+
+
+@pytest.mark.parametrize("outcome", ["suback", "no_secret"])
+@pytest.mark.asyncio
+async def test_mqtt_exchange_keeps_a_confirmed_account_id(monkeypatch, outcome):
+    outcomes: dict[str, str] = {}
+    events = _install_account_id_brokers(monkeypatch, outcomes)
+    client = _latam_client(_account_token_handler([]))
+    await client.s05_mqtt_condition("car-1")
+    outcomes["ca-1"] = outcome
+
+    with pytest.raises(DeepalAPIError):
+        await client.s05_mqtt_condition("car-1")
+    await client.close()
+
+    assert _opened(events) == ["ca-1", "ca-1"]
+
+
+@pytest.mark.asyncio
+async def test_mqtt_token_error_keeps_the_confirmed_account_id(monkeypatch):
+    _install_account_id_brokers(monkeypatch, {})
+    requested: list[str] = []
+    failing: set[str] = set()
+    client = _latam_client(
+        _account_token_handler(requested, refused=lambda user_id: user_id in failing)
+    )
+    await client.s05_mqtt_condition("car-1")
+    failing.add("ca-1")
+
+    with pytest.raises(DeepalAPIError):
+        await client.get_mqtt_token(force=True)
+    failing.clear()
+    assert await client.get_mqtt_token(force=True) == "token-ca-1"
+    await client.close()
+
+    assert requested == ["ca-1", "ca-1", "ca-1"]
+
+
+def _late_token_handler(requested: list[str]):
+    """Hold the answer to the first token request until ``release`` is set."""
+    base = _account_token_handler(requested)
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        response = base(request)
+        if request.url.path.endswith("/getAuthTokenByUserId") and len(requested) == 1:
+            await release.wait()
+        return response
+
+    return handler, release
+
+
+async def _start_late_token_request(
+    client: DeepalIntlClient, requested: list[str]
+) -> "asyncio.Task[str]":
+    """Request a token as the live session does, outside the transport lock."""
+    late = asyncio.create_task(client.get_mqtt_token())
+    while not requested:
+        await asyncio.sleep(0)
+    return late
+
+
+async def _connect_with(client: DeepalIntlClient, token: str) -> None:
+    config = await client.get_mqtt_config("car-1")
+    opened = await client._open_s05_mqtt(config, token, vehicle_id="car-1")
+    await client._close_s05_mqtt(opened[1], vehicle_id="car-1", packets=opened[0])
+
+
+@pytest.mark.parametrize("arrival", ["before_login", "after_login"])
+@pytest.mark.asyncio
+async def test_mqtt_late_token_does_not_replace_the_confirmed_account_id(
+    monkeypatch, arrival
+):
+    events = _install_account_id_brokers(monkeypatch, {"ca-1": "suback"})
+    requested: list[str] = []
+    handler, release = _late_token_handler(requested)
+    client = _latam_client(handler)
+    late = await _start_late_token_request(client, requested)
+    if arrival == "before_login":
+        # The late answer lands while the cacUserId connection is being opened.
+        open_connection = asyncio.open_connection
+
+        async def answer_first(*args, **kwargs):
+            reader, broker = await open_connection(*args, **kwargs)
+            if requested[-1] == "cac-1":
+                release.set()
+                await late
+            return reader, broker
+
+        monkeypatch.setattr(asyncio, "open_connection", answer_first)
+
+    await client.s05_mqtt_condition("car-1")
+    release.set()
+    stale = await late
+    assert client.mqtt_user_ids == ("cac-1", "ca-1")
+    # The live session then connects with the token it asked for.
+    with pytest.raises(DeepalAPIError):
+        await _connect_with(client, stale)
+    await client.s05_mqtt_condition("car-1")
+    token = await client.get_mqtt_token(force=True)
+    await client.close()
+
+    assert token == "token-cac-1"
+    assert client.mqtt_user_ids == ("cac-1", "ca-1")
+    assert _opened(events) == ["ca-1", "cac-1", "ca-1", "cac-1"]
+
+
+@pytest.mark.asyncio
+async def test_mqtt_late_token_does_not_restore_a_rejected_account_id(monkeypatch):
+    _install_account_id_brokers(monkeypatch, {"ca-1": "suback", "cac-1": "suback"})
+    requested: list[str] = []
+    handler, release = _late_token_handler(requested)
+    client = _latam_client(handler)
+    late = await _start_late_token_request(client, requested)
+    with pytest.raises(DeepalAPIError):
+        await _connect_with(client, await client.get_mqtt_token())
+    release.set()
+    await late
+    token = await client.get_mqtt_token()
+    await client.close()
+
+    assert token == "token-cac-1"
+
+
+@pytest.mark.parametrize("outcome", ["suback", "accepted"])
+@pytest.mark.asyncio
+async def test_mqtt_late_token_is_ignored_after_a_new_login(monkeypatch, outcome):
+    _install_account_id_brokers(monkeypatch, {"ca-1": outcome})
+    requested: list[str] = []
+    handler, release = _late_token_handler(requested)
+    client = _latam_client(handler)
+    late = await _start_late_token_request(client, requested)
+
+    client._store_tokens({"token": "t", "caUserId": "cac-1", "cacUserId": "ca-1"})
+    release.set()
+    stale = await late
+    assert client._mqtt_token is None
+    # Neither the outcome of a connection of the old session counts.
+    try:
+        await _connect_with(client, stale)
+    except DeepalAPIError:
+        pass
+    assert client.mqtt_user_ids == ("cac-1", "ca-1")
+    assert not client._mqtt_user_id_confirmed
+    assert await client.get_mqtt_token() == "token-cac-1"
+    await client.close()
+
+
+@pytest.mark.parametrize("ids", ["user_id", "single", "confirmed"])
+@pytest.mark.asyncio
+async def test_mqtt_auth_rejection_retry_is_unchanged_with_one_identity(
+    monkeypatch, ids
+):
+    outcomes: dict[str, str] = {}
+    events = _install_account_id_brokers(monkeypatch, outcomes)
+    requested: list[str] = []
+    client = _client(_account_token_handler(requested))
+    login = {
+        "user_id": {"userId": "ca-1"},
+        "single": {"caUserId": "ca-1"},
+        "confirmed": {"caUserId": "ca-1", "cacUserId": "cac-1"},
+    }[ids]
+    client._store_tokens({"token": "test_token_123", **login})
+    if ids == "confirmed":
+        await client.s05_mqtt_condition("car-1")
+        client._invalidate_mqtt_token()
+        requested.clear()
+        events.clear()
+    outcomes["ca-1"] = "connack"
+
+    with pytest.raises(DeepalMqttAuthRejected):
+        await client.s05_mqtt_condition("car-1")
+    await client.close()
+
+    assert requested == ["ca-1", "ca-1"]
+    assert _opened(events) == ["ca-1", "ca-1"]
+
+
 def _mqtt_token_counter_handler(calls: list[str]):
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)

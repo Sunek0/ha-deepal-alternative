@@ -47,6 +47,8 @@ from custom_components.deepal.const import (
 )
 from custom_components.deepal.deepal import CommandResult, CommandResultStatus
 from custom_components.deepal.deepal.endpoints import (
+    INTL_CA_GET_AUTH_TOKEN,
+    INTL_CA_GET_CONN_CONF,
     INTL_GET_MY_CARS,
     INTL_GET_VEHICLE_CONDITION,
     INTL_GET_VEHICLE_MODEL,
@@ -795,6 +797,115 @@ async def test_repair_issue_is_created_and_cleared_through_hass(
     assert (
         config_entry.runtime_data.coordinator.vehicles[0].protocol_type == "TLV"
     )
+
+
+async def test_mqtt_vehicle_without_any_account_id_explains_the_failed_setup(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    mock_api,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gateway without a REST condition still gets the repair (issue #16)."""
+    from conftest import _patch_helpers
+
+    _patch_helpers(monkeypatch, mock_api)
+    if "frontend" not in hass.config.components:
+        mock_component(hass, "frontend")
+    config_entry.add_to_hass(hass)
+    mock_api.client.user_id = None
+    mock_api.vehicles = [_vehicle_payload(protocol_type="MQTT")]
+    mock_api.override_handler(
+        "/intl-app-gw/intl-app-car-condition/api/vehicle/condition",
+        lambda request: httpx.Response(
+            404, text="<html><title>404 Not Found</title></html>"
+        ),
+    )
+
+    assert not await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    assert "the login returned no account id" in (config_entry.reason or "")
+    issue_id = f"mqtt_user_id_missing_{config_entry.entry_id}"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+
+
+async def test_mqtt_setup_uses_the_second_account_id_after_a_refused_subscription(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    mock_api,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first setup already tries both Latin American account ids."""
+    from conftest import _patch_helpers
+    from test_intl_client import (
+        _account_token_handler,
+        _install_account_id_brokers,
+        _mqtt_config,
+        _opened,
+    )
+
+    events = _install_account_id_brokers(monkeypatch, {"ca-1": "suback"})
+    requested: list[str] = []
+    _patch_helpers(monkeypatch, mock_api)
+    if "frontend" not in hass.config.components:
+        mock_component(hass, "frontend")
+    config_entry.add_to_hass(hass)
+    mock_api.client.user_id = None
+    mock_api.client.ca_user_id = "ca-1"
+    mock_api.client.cac_user_id = "cac-1"
+    mock_api.vehicles = [_vehicle_payload(protocol_type="MQTT")]
+    mock_api.override_response(
+        INTL_CA_GET_CONN_CONF, {"success": True, "code": "0", "data": _mqtt_config()}
+    )
+    mock_api.override_handler(
+        INTL_CA_GET_AUTH_TOKEN, _account_token_handler(requested)
+    )
+    mock_api.override_handler(
+        INTL_GET_VEHICLE_CONDITION,
+        lambda request: httpx.Response(
+            404, text="<html><title>404 Not Found</title></html>"
+        ),
+    )
+
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.LOADED
+    condition = config_entry.runtime_data.coordinator.data["car-1"]
+    assert condition.battery.soc_percentage == 71
+    assert requested == ["ca-1", "cac-1"]
+    assert _opened(events) == ["ca-1", "cac-1"]
+
+
+async def test_entry_account_ids_reach_the_client(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """The alternative account ids survive a restart through the entry."""
+    from custom_components.deepal import _build_client
+
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry,
+        data={
+            **config_entry.data,
+            "user_id": "",
+            "ca_user_id": "ca-1",
+            "cac_user_id": "cac-1",
+        },
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    ) as http_client:
+        monkey = pytest.MonkeyPatch()
+        monkey.setattr(
+            "custom_components.deepal.get_async_client", lambda hass: http_client
+        )
+        try:
+            client = _build_client(hass, config_entry)
+        finally:
+            monkey.undo()
+    assert client.mqtt_user_ids == ("ca-1", "cac-1")
 
 
 async def test_real_network_guard_is_active(hass: HomeAssistant) -> None:

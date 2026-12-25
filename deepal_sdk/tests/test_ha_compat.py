@@ -615,6 +615,7 @@ def test_mqtt_reauth_issue_is_created_without_a_user_id(monkeypatch) -> None:
     created, deleted = _patch_issue_registry(monkeypatch)
     client = object.__new__(DeepalIntlClient)
     client.user_id = None
+    client.ca_user_id = client.cac_user_id = None
     coordinator = SimpleNamespace(
         client=client, vehicles=[SimpleNamespace(protocol_type="MQTT")]
     )
@@ -669,6 +670,7 @@ def test_mqtt_reauth_issue_is_not_created_without_mqtt_vehicles(monkeypatch) -> 
     created, deleted = _patch_issue_registry(monkeypatch)
     client = object.__new__(DeepalIntlClient)
     client.user_id = None
+    client.ca_user_id = client.cac_user_id = None
     coordinator = SimpleNamespace(
         client=client, vehicles=[SimpleNamespace(protocol_type=None)]
     )
@@ -4201,6 +4203,8 @@ async def test_reauth_accepts_the_configured_vehicle_anywhere_in_the_list() -> N
         refresh_token="test-refresh-token",
         cac_token="test-cac-token",
         user_id="test-user-1",
+        ca_user_id=None,
+        cac_user_id=None,
     )
 
     result = await flow._async_finish_intl_login(
@@ -4251,6 +4255,8 @@ async def test_reauth_clears_a_stale_environment_option() -> None:
         refresh_token="test-refresh-token",
         cac_token="test-cac-token",
         user_id="test-user-1",
+        ca_user_id=None,
+        cac_user_id=None,
     )
 
     result = await flow._async_finish_intl_login(
@@ -4298,6 +4304,8 @@ async def test_reauth_rejects_a_different_stored_user_id() -> None:
         refresh_token="test-refresh-token",
         cac_token="test-cac-token",
         user_id="user-b",
+        ca_user_id=None,
+        cac_user_id=None,
     )
 
     result = await flow._async_finish_intl_login(
@@ -4350,6 +4358,8 @@ async def test_reauth_accepts_a_replaced_vehicle_for_the_same_user() -> None:
         refresh_token="test-refresh-token",
         cac_token="test-cac-token",
         user_id="user-a",
+        ca_user_id=None,
+        cac_user_id=None,
     )
 
     result = await flow._async_finish_intl_login(
@@ -4386,6 +4396,8 @@ async def test_reauth_aborts_when_the_vehicle_list_fails_after_login() -> None:
         refresh_token="test-refresh-token",
         cac_token="test-cac-token",
         user_id="user-a",
+        ca_user_id=None,
+        cac_user_id=None,
     )
 
     result = await flow._async_finish_intl_login(
@@ -5097,6 +5109,8 @@ async def test_reauth_without_a_stored_user_id_rejects_another_account() -> None
         refresh_token="test-refresh-token",
         cac_token="test-cac-token",
         user_id="test-user-other",
+        ca_user_id=None,
+        cac_user_id=None,
     )
 
     result = await flow._async_finish_intl_login(_FlowClient(), token, {})
@@ -5248,3 +5262,44 @@ def test_invalid_charge_schedule_time_message_shows_the_plain_value() -> None:
 def test_english_translation_matches_strings_json() -> None:
     files = _translation_files()
     assert dict(_texts(files["en.json"])) == dict(_texts(files["strings.json"]))
+
+
+@pytest.mark.asyncio
+async def test_intl_login_stores_the_alternative_account_ids() -> None:
+    from homeassistant.config_entries import SOURCE_REAUTH
+
+    flow = object.__new__(config_flow.DeepalConfigFlow)
+    flow.context = {"source": SOURCE_REAUTH}
+    entry = SimpleNamespace(data={CONF_VEHICLE_ID: "car-1"}, options={})
+    flow._get_reauth_entry = lambda: entry
+    updates: list[dict[str, Any]] = []
+    flow.async_update_reload_and_abort = lambda entry_arg, **kwargs: updates.append(
+        kwargs["data_updates"]
+    )
+
+    class _FlowClient:
+        private_key_pem = "test-private-key"
+        public_key = "test-public-key"
+        device_id = "test-device-id"
+        user_id = None
+
+        async def get_vehicles(self):
+            return [Vehicle(car_id="car-1", vin="VIN-PLACEHOLDER-1")]
+
+        async def close(self):
+            pass
+
+    token = SimpleNamespace(
+        access_token="test-access-token",
+        refresh_token="test-refresh-token",
+        cac_token="test-cac-token",
+        user_id=None,
+        ca_user_id="ca-1",
+        cac_user_id="cac-1",
+    )
+
+    await flow._async_finish_intl_login(_FlowClient(), token, {})
+
+    assert updates[0]["user_id"] == ""
+    assert updates[0]["ca_user_id"] == "ca-1"
+    assert updates[0]["cac_user_id"] == "cac-1"

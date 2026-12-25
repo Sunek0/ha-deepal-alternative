@@ -83,7 +83,7 @@
         "step": {
           "init": {
             "title": "Ponowne uwierzytelnienie",
-            "description": "Zapisana sesja nie zawiera identyfikatora użytkownika konta, dlatego telemetria MQTT jest wyłączona, a integracja pobiera dane zastępczo przez REST, gdzie bywają one nieaktualne. Uruchom ponowne uwierzytelnienie tego konta. Ta naprawa zniknie, gdy nowa sesja dostarczy identyfikator użytkownika."
+            "description": "Zapisana sesja nie zawiera identyfikatora użytkownika konta, dlatego telemetria MQTT jest wyłączona, a integracja pobiera dane zastępczo przez REST, gdzie bywają one nieaktualne. Uruchom ponowne uwierzytelnienie tego konta. Ta naprawa zniknie, gdy nowa sesja dostarczy identyfikator użytkownika. Jeśli po zalogowaniu naprawa pojawi się ponownie, logowanie nie zwróciło identyfikatora konta: zgłoś to na GitHubie."
           }
         }
       }

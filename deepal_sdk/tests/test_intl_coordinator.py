@@ -73,6 +73,8 @@ class _FakeIntlClient(DeepalIntlClient):
         self.refresh_token: str | None = "test_refresh_123"
         self.private_key_pem = "test_private_key"
         self.user_id = "user-1"
+        self.ca_user_id: str | None = None
+        self.cac_user_id: str | None = None
         self.results = list(results)
         self.events: list[str] = []
         self.condition_calls = 0
@@ -7619,3 +7621,40 @@ async def test_remove_stores_deletes_both_and_stops_saving():
     await car.push(None, vehicleSpeed=20)
     assert len(store.saved) == saves
     car.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_fallback_error_names_the_mqtt_cause():
+    client = _FakeIntlClient([])
+    client.user_id = None
+    client.ca_user_id = "ca-1"
+    client.mqtt_condition_errors = [DeepalAPIError("broker said no")]
+    client.condition_error = DeepalAPIError("404 page", status_code=404)
+    coordinator, _ = _coordinator(client)
+    coordinator.vehicles = [_live_mqtt_vehicle()]
+
+    with pytest.raises(DeepalAPIError) as err:
+        await coordinator._async_fetch_condition("car-1")
+
+    assert "broker said no" in str(err.value)
+    assert "404 page" in str(err.value)
+    assert err.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_token_refresh_keeps_the_stored_alternative_account_ids():
+    client = _FakeIntlClient([])
+    coordinator, _ = _coordinator(client)
+    stored: list[dict] = []
+    coordinator.entry = SimpleNamespace(
+        data={"user_id": "", "ca_user_id": "ca-1", "cac_user_id": "cac-1"}
+    )
+    coordinator.hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_update_entry=lambda entry, *, data: stored.append(data)
+        )
+    )
+
+    assert await coordinator._async_refresh_tokens(force=True)
+
+    assert (stored[0]["ca_user_id"], stored[0]["cac_user_id"]) == ("ca-1", "cac-1")

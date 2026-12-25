@@ -105,7 +105,7 @@ source control:
 | Refresh token | `client.refresh_token` | Required by `refresh_tokens()` |
 | CAC token | `client.cac_token` | Appended to `authorization` and used by the CA/MQTT path |
 | Account user id | `client.user_id` | Required by MQTT telemetry and the digital-key checks |
-| CA / CAC user ids | `client.ca_user_id`, `client.cac_user_id` | Kept for completeness and diagnostics |
+| CA / CAC user ids | `client.ca_user_id`, `client.cac_user_id` | Used by MQTT telemetry when the login returns no `userId` (Latin America); store them too |
 | Device id | `client.device_id` | Stable client fingerprint |
 | Private key | `client.private_key_pem` | Signs remote commands |
 | Public key | `client.public_key` | Registered at login, reused on restore |

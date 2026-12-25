@@ -71,6 +71,7 @@ def test_tlv_probe_button_requires_an_account_user_id() -> None:
     coordinator = FakeCoordinator()
     coordinator.client = object.__new__(DeepalIntlClient)
     coordinator.client.user_id = None
+    coordinator.client.ca_user_id = coordinator.client.cac_user_id = None
     s07 = _model_vehicle("car-1", series_name="S07", protocol_type="TLV")
 
     assert supports_tlv_probe(s07, coordinator.client) is False

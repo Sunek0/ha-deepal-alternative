@@ -4,7 +4,25 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.11.1-b1 - 2026-12-25
+
+This is a pre-release for testing. It fixes the connection of Latin American accounts, but it has not
+been tried with a real Latin American account yet. The stable version is still 1.11.0.
+
+### Fixed
+
+- **Setup loop on Latin American accounts.** The login of that gateway returns no `userId`, so live
+  telemetry over MQTT was never tried and setup kept failing on a 404. The integration now uses the
+  other account ids the login returns. If you added your Latin American account before this version,
+  sign in again once: start it from the repair in Settings.
+- **The repair for a missing account id also appears when setup fails**, and the setup error names the
+  MQTT problem instead of only the 404.
+- **Latin American accounts: the second account id is tried right away.** When the MQTT broker accepted
+  the connection with the first id but refused the subscription or the login, setup failed every time
+  without ever trying the second one.
+- A token request that finishes late can no longer leave those accounts stuck on the wrong id until
+  a reload.
+- A passing server error no longer makes those accounts switch away from the account id that works.
 
 ## 1.11.0 - 2026-12-22
 

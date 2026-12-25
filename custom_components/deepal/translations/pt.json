@@ -83,7 +83,7 @@
         "step": {
           "init": {
             "title": "Autenticar de novo",
-            "description": "A sessão guardada não tem o id de utilizador da conta, por isso a telemetria MQTT está desativada e a integração recorre ao endpoint REST com dados desatualizados. Inicia o fluxo de autenticação desta conta; o aviso desaparece quando a nova sessão incluir o id de utilizador."
+            "description": "A sessão guardada não tem o id de utilizador da conta, por isso a telemetria MQTT está desativada e a integração recorre ao endpoint REST com dados desatualizados. Inicia o fluxo de autenticação desta conta; o aviso desaparece quando a nova sessão incluir o id de utilizador. Se o aviso voltar a aparecer depois de iniciares sessão, o início de sessão não devolveu nenhum id de conta: comunica-o no GitHub."
           }
         }
       }

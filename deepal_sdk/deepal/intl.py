@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
@@ -279,10 +280,30 @@ MQTT_EXCHANGE_TIMEOUT = 20.0
 MQTT_LIVE_FALLBACK_WAIT = 5.0
 
 #: How long a one-shot call waits behind another one-shot exchange. Each
-#: exchange is bounded (connect, login, a 20 s read and one auth retry), so a
-#: queued call proceeds when the open one closes instead of failing after the
-#: short live-session wait.
+#: exchange is bounded (connect, login, a 20 s read and one retry), so a queued
+#: call usually proceeds when the open one closes instead of failing after the
+#: short live-session wait. With two account ids that both get no secret key an
+#: exchange takes over 40 s: one such exchange fits ahead in the queue, not two.
 MQTT_ONESHOT_QUEUE_WAIT = 60.0
+
+#: Account ids the broker refused during the current MQTT exchange. Task local,
+#: so a concurrent token request of the live session is not affected.
+_REFUSED_MQTT_IDS: ContextVar[frozenset[str]] = ContextVar(
+    "deepal_refused_mqtt_ids", default=frozenset()
+)
+
+
+class _MqttToken(str):
+    """An MQTT auth token that remembers the account id and login it is for."""
+
+    account_id: str
+    login: int
+
+    def __new__(cls, value: str, account_id: str, login: int) -> "_MqttToken":
+        token = super().__new__(cls, value)
+        token.account_id = account_id
+        token.login = login
+        return token
 
 
 @dataclass(frozen=True)
@@ -678,7 +699,7 @@ class DeepalIntlClient:
         self.mqtt_wake_timeout = mqtt_wake_timeout
         self.mqtt_token_ttl = mqtt_token_ttl
         self.mqtt_config_ttl = mqtt_config_ttl
-        self._mqtt_token: Optional[str] = None
+        self._mqtt_token: Optional[_MqttToken] = None
         self._mqtt_token_expires_at = 0.0
         self._mqtt_configs: dict[str, tuple[dict[str, Any], float]] = {}
         # SUBSCRIBE uses packet id 1; publishes start at 2 and must not reuse
@@ -701,6 +722,14 @@ class DeepalIntlClient:
         self.user_id: Optional[str] = None
         self.ca_user_id: Optional[str] = None
         self.cac_user_id: Optional[str] = None
+        # Account id the MQTT path uses while the login omits ``userId``.
+        self._mqtt_user_id: Optional[str] = None
+        self._mqtt_user_id_confirmed = False
+        self._mqtt_rejected_user_id: Optional[str] = None
+        # ``_mqtt_login`` counts logins; ``_mqtt_identity`` also counts every
+        # rejected or confirmed id, to discard token answers that arrive late.
+        self._mqtt_login = 0
+        self._mqtt_identity = 0
         self.control_pin: Optional[str] = None
         self.location_enabled = False
         self.rc_token: Optional[str] = None
@@ -1140,6 +1169,10 @@ class DeepalIntlClient:
         self.user_id = _text(data.get("userId"))
         self.ca_user_id = _text(data.get("caUserId"))
         self.cac_user_id = _text(data.get("cacUserId"))
+        self._mqtt_user_id = None
+        self._mqtt_user_id_confirmed = False
+        self._mqtt_login += 1
+        self._mqtt_identity += 1
         # A login may switch accounts: the command token and the MQTT
         # credentials of the previous session must not be reused.
         self.rc_token = None
@@ -2463,6 +2496,82 @@ class DeepalIntlClient:
         )
         return data
 
+    @property
+    def mqtt_user_ids(self) -> tuple[str, ...]:
+        """Return the account ids usable for the MQTT auth token, in trial order.
+
+        ``user_id`` is the only id when the login returned it. The Latin American
+        gateway omits ``userId`` and returns ``caUserId``/``cacUserId`` instead;
+        which of them the broker accepts is not documented, so both are
+        candidates and the one in use goes first.
+        """
+        if self.user_id:
+            return (self.user_id,)
+        ids = [
+            value
+            for value in dict.fromkeys((self.ca_user_id, self.cac_user_id))
+            if value
+        ]
+        if len(ids) > 1 and self._mqtt_user_id in ids:
+            index = ids.index(self._mqtt_user_id)
+            ids = ids[index:] + ids[:index]
+        return tuple(ids)
+
+    def _mqtt_user_id_field(self, value: str) -> str:
+        """Return the login field an account id came from, for safe logs."""
+        if value == self.user_id:
+            return "userId"
+        return "caUserId" if value == self.ca_user_id else "cacUserId"
+
+    def _alternative_mqtt_id(self, token: str) -> Optional[str]:
+        """Return the account id of a token if its outcome can change the choice.
+
+        ``None`` with ``user_id``, once an id is confirmed, and for a token of a
+        previous login.
+        """
+        if self.user_id or self._mqtt_user_id_confirmed:
+            return None
+        if not isinstance(token, _MqttToken) or token.login != self._mqtt_login:
+            return None
+        return token.account_id
+
+    def _confirm_mqtt_user_id(self, token: str) -> None:
+        """Keep the alternative account id the broker completed a login with."""
+        account_id = self._alternative_mqtt_id(token)
+        if account_id is None:
+            return
+        self._mqtt_user_id = account_id
+        self._mqtt_user_id_confirmed = True
+        self._mqtt_identity += 1
+        if self._mqtt_token is not None and self._mqtt_token.account_id != account_id:
+            self._invalidate_mqtt_token()
+        logger.info(
+            "Deepal MQTT login completed with the %s account id",
+            self._mqtt_user_id_field(account_id),
+        )
+
+    def _reject_mqtt_user_id(self, token: str) -> None:
+        """Move to the other alternative account id after a broker rejection.
+
+        An id that already completed a login is kept: a later rejection is about
+        the token or the broker, not about the identity.
+        """
+        account_id = self._alternative_mqtt_id(token)
+        if account_id is None:
+            return
+        others = [value for value in self.mqtt_user_ids if value != account_id]
+        if not others:
+            return
+        logger.info(
+            "Deepal MQTT login failed with the %s account id; the next attempt uses %s",
+            self._mqtt_user_id_field(account_id),
+            self._mqtt_user_id_field(others[0]),
+        )
+        self._mqtt_rejected_user_id = account_id
+        self._mqtt_user_id = others[0]
+        self._mqtt_identity += 1
+        self._invalidate_mqtt_token()
+
     def _invalidate_mqtt_token(self) -> None:
         """Drop the cached MQTT auth token (rejected, or the session changed)."""
         self._mqtt_token = None
@@ -2492,30 +2601,71 @@ class DeepalIntlClient:
         authenticates a different gateway and broker, so it is not a fallback
         here; a failure propagates unchanged (with its gateway code when
         present) so the coordinator can refresh the session and retry.
+
+        Without ``user_id`` every id of :attr:`mqtt_user_ids` is tried until the
+        gateway issues a token; the first error propagates when none is accepted.
+        Once the broker completed a login with one of them, only that id is used,
+        and an id the broker refused is not asked for again in the same exchange.
+        An answer that arrives after a new login, or after an id was refused or
+        confirmed, is returned but neither cached nor made current.
         """
-        if not self.user_id:
+        user_ids = self.mqtt_user_ids
+        if not user_ids:
             raise DeepalAPIError(
                 "S05 MQTT telemetry requires the account user id; log in again."
             )
+        refused = _REFUSED_MQTT_IDS.get()
         if (
             not force
             and self._mqtt_token is not None
+            and self._mqtt_token.account_id not in refused
             and time.monotonic() < self._mqtt_token_expires_at
         ):
             return self._mqtt_token
         self._invalidate_mqtt_token()
+        if self._mqtt_user_id_confirmed:
+            # A passing gateway error must not switch the confirmed identity.
+            user_ids = user_ids[:1]
+        user_ids = tuple(value for value in user_ids if value not in refused)
+        if not user_ids:
+            raise DeepalAPIError("The MQTT broker refused every account id.")
+        login, identity = self._mqtt_login, self._mqtt_identity
+        first_error: Optional[DeepalAPIError] = None
+        for user_id in user_ids:
+            try:
+                token = await self._request_mqtt_token(user_id)
+            except DeepalRateLimitError:
+                raise
+            except DeepalAPIError as exc:
+                if len(user_ids) > 1:
+                    logger.info(
+                        "Deepal MQTT auth token refused for the %s account id: %s",
+                        self._mqtt_user_id_field(user_id),
+                        exc,
+                    )
+                first_error = first_error or exc
+                continue
+            token = _MqttToken(token, user_id, login)
+            if identity == self._mqtt_identity:
+                if not self.user_id:
+                    self._mqtt_user_id = user_id
+                self._mqtt_token = token
+                self._mqtt_token_expires_at = time.monotonic() + self.mqtt_token_ttl
+            return token
+        assert first_error is not None
+        raise first_error
+
+    async def _request_mqtt_token(self, user_id: str) -> str:
+        """Ask the CA gateway for the MQTT auth token of one account id."""
         data = await self._request(
             INTL_CA_GET_AUTH_TOKEN,
-            json_data={"userId": self.user_id},
+            json_data={"userId": user_id},
             auth_required=True,
             base_url=self.ca_base_url,
         )
         if not isinstance(data, dict) or not data.get("authToken"):
             raise DeepalAPIError("S05 MQTT auth response did not include authToken.")
-        token = str(data["authToken"])
-        self._mqtt_token = token
-        self._mqtt_token_expires_at = time.monotonic() + self.mqtt_token_ttl
-        return token
+        return str(data["authToken"])
 
     async def get_sda_broker_config(self, vehicle_id: str) -> SdaBrokerConfig:
         """Fetch the SDA broker connection configuration for a vehicle.
@@ -2671,22 +2821,42 @@ class DeepalIntlClient:
         )
 
     async def _retry_mqtt_auth(self, action: Callable[[], Awaitable[Any]]) -> Any:
-        """Run one MQTT exchange, retrying once after an auth rejection.
+        """Run one MQTT exchange, retrying after a rejection that can be fixed.
 
-        ``_open_s05_mqtt`` already drops the cached auth token and connection
-        configuration before raising :class:`DeepalMqttAuthRejected`, so the
-        retry fetches fresh bootstrap material. Every other CONNACK rejection
-        propagates without a retry.
+        ``_open_s05_mqtt`` already drops the cached auth token before moving to
+        the other alternative account id, and drops the token and connection
+        configuration before raising :class:`DeepalMqttAuthRejected`, so a
+        retry fetches fresh bootstrap material. When the broker refused an
+        alternative id, the exchange is repeated at once with the other one,
+        each id once. Without an alternative, only an authentication rejection
+        is retried, once. Every other error propagates.
         """
+        retried = False
+        scope = _REFUSED_MQTT_IDS.set(frozenset())
         try:
-            return await action()
-        except DeepalMqttAuthRejected as err:
-            logger.warning(
-                "Deepal MQTT broker rejected the credentials (reason code 0x%02X); "
-                "retrying once with a fresh token",
-                err.reason_code,
-            )
-            return await action()
+            while True:
+                self._mqtt_rejected_user_id = None
+                try:
+                    return await action()
+                except DeepalAPIError as err:
+                    rejected = self._mqtt_rejected_user_id
+                    if rejected is None:
+                        if retried or not isinstance(err, DeepalMqttAuthRejected):
+                            raise
+                    else:
+                        refused = _REFUSED_MQTT_IDS.get() | {rejected}
+                        _REFUSED_MQTT_IDS.set(refused)
+                        if refused.issuperset(self.mqtt_user_ids):
+                            raise
+                    retried = True
+                    if isinstance(err, DeepalMqttAuthRejected):
+                        logger.warning(
+                            "Deepal MQTT broker rejected the credentials (reason "
+                            "code 0x%02X); retrying with a fresh token",
+                            err.reason_code,
+                        )
+        finally:
+            _REFUSED_MQTT_IDS.reset(scope)
 
     def create_mqtt_session(
         self,
@@ -3123,7 +3293,9 @@ class DeepalIntlClient:
 
         return basic_identifiers(
             ruid=login_did,
-            uid=self.user_id or first_value("userId", "uid"),
+            uid=self.user_id
+            or first_value("userId", "uid")
+            or next(iter(self.mqtt_user_ids), None),
             vin=first_value("vin"),
             cid=first_value("carId", "car_id", "cid"),
         )
@@ -3286,6 +3458,7 @@ class DeepalIntlClient:
                     f"reason code {reason_code} ({reason})"
                 )
                 if reason_code in MQTT_AUTH_REJECTION_CODES:
+                    self._reject_mqtt_user_id(token)
                     raise DeepalMqttAuthRejected(message, reason_code=reason_code)
                 raise DeepalAPIError(message)
             subscriptions = set(resolved.subscriptions)
@@ -3314,6 +3487,7 @@ class DeepalIntlClient:
                     packet_id=packet_id,
                     reasons=reasons,
                 )
+                self._reject_mqtt_user_id(token)
                 raise DeepalAPIError(
                     "S05 MQTT broker did not acknowledge the subscription."
                 )
@@ -3381,6 +3555,9 @@ class DeepalIntlClient:
                     vehicle_id=vehicle_id,
                     stage="login",
                 )
+                self._reject_mqtt_user_id(token)
+            else:
+                self._confirm_mqtt_user_id(token)
         except BaseException:
             await self._close_s05_mqtt(
                 writer, vehicle_id=vehicle_id, packets=packets
@@ -3885,9 +4062,16 @@ class DeepalIntlClient:
             """Bootstrap and open a session with fresh material each try."""
             config = await self.get_mqtt_config(vehicle_id)
             token = await self.get_mqtt_token()
-            return await self._open_s05_mqtt(
+            opened = await self._open_s05_mqtt(
                 config, token, vehicle_id=vehicle_id
             )
+            packets, writer, secret_key = opened[0], opened[1], opened[4]
+            if secret_key is None and self._mqtt_rejected_user_id is not None:
+                await self._close_s05_mqtt(
+                    writer, vehicle_id=vehicle_id, packets=packets
+                )
+                raise DeepalAPIError("S05 MQTT login did not return a secretKey.")
+            return opened
 
         try:
             (
