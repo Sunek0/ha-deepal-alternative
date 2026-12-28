@@ -14,6 +14,7 @@ DeepalError
 │   ├── DeepalCommandAuthError    # signing material rejected, PIN expired or not set
 │   └── DeepalCommandNotReady     # private key or PIN missing before signing
 ├── DeepalAPIError                # any other gateway or HTTP failure (code, status_code)
+│   ├── DeepalRouteNotFoundError  # Latin America: no remote control route (HTTP 404)
 │   ├── DeepalMqttAuthRejected    # MQTT CONNACK auth rejection (reason_code)
 │   └── DeepalRateLimitError      # 429 or business rate limit (retry_after)
 └── DeepalConnectionError         # transport failure (httpx.RequestError)
@@ -34,6 +35,7 @@ raises only `DeepalAuthError`, `DeepalAPIError` and `DeepalConnectionError`
 | Serial fetch/decrypt failure, rejected `rcToken` | `DeepalCommandAuthError` | Check the keypair and retry; the SDK re-exchanges the PIN once automatically |
 | Signed command without key or PIN | `DeepalCommandNotReady` | Fix the prerequisites before retrying (see the [commands guide](remote-commands.md#1-prerequisites)) |
 | MQTT CONNECT rejected with `0x86`, `0x87` or `0x8C` after the single retry | `DeepalMqttAuthRejected` | Inspect `reason_code`; the SDK already refreshed the MQTT token and configuration once |
+| Latin America (`release_znm`): a remote control route answers 404 without a JSON body, or the PIN status query answers any 404 | `DeepalRouteNotFoundError` | Remote control is not available there; retrying does not help |
 | Any other `success: false` code or non-2xx HTTP status | `DeepalAPIError` | Inspect `code` / `status_code`; usually not retryable without a change |
 | Transport failure or timeout | `DeepalConnectionError` | Retry later; the request never reached the gateway |
 

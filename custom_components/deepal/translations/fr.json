@@ -1,5 +1,8 @@
 {
   "exceptions": {
+    "remote_control_unavailable": {
+      "message": "La commande à distance n'est pas disponible dans cette région avec cette version."
+    },
     "command_failed": {
       "message": "La commande Deepal a échoué : {error}"
     },
@@ -252,6 +255,7 @@
       }
     },
     "error": {
+      "remote_control_unavailable": "La commande à distance n'est pas disponible dans cette région avec cette version.",
       "invalid_pin": "Le code PIN de contrôle n'est pas valide pour ce compte.",
       "pin_rate_limited": "Plus aucune tentative de code PIN ; attendez avant de réessayer.",
       "cannot_connect": "Impossible de joindre l'API Changan Deepal pour vérifier le code PIN. Réessayez plus tard.",

@@ -1,5 +1,8 @@
 {
   "exceptions": {
+    "remote_control_unavailable": {
+      "message": "Zdalne sterowanie nie jest dostępne w tym regionie w tej wersji."
+    },
     "command_failed": {
       "message": "Nie udało się wykonać polecenia: {error}"
     },
@@ -252,6 +255,7 @@
       }
     },
     "error": {
+      "remote_control_unavailable": "Zdalne sterowanie nie jest dostępne w tym regionie w tej wersji.",
       "invalid_pin": "PIN zdalnego sterowania jest nieprawidłowy dla tego konta.",
       "pin_rate_limited": "Wykorzystano wszystkie próby podania PIN-u. Odczekaj przed kolejną próbą.",
       "cannot_connect": "Nie można nawiązać połączenia z API Changan Deepal, aby sprawdzić PIN. Spróbuj ponownie później.",

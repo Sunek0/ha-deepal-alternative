@@ -28,6 +28,15 @@ class DeepalAPIError(DeepalError):
         self.code = code
 
 
+class DeepalRouteNotFoundError(DeepalAPIError):
+    """Raised when the Latin American gateway serves no remote-control route.
+
+    That gateway answers some services with an HTTP 404 that carries no JSON
+    envelope, which is not a business rejection of the request. On the control
+    PIN status query any HTTP 404 counts.
+    """
+
+
 class DeepalMqttAuthRejected(DeepalAPIError):
     """Raised when the MQTT broker rejects CONNECT for authentication reasons.
 

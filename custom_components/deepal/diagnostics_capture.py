@@ -102,6 +102,25 @@ def _redact_url(value: str) -> str:
     )
 
 
+def _without_download_url(event: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Mask the model download URL an exchange carries as its path.
+
+    Gateway exchanges have a relative path; only the download of a ``modelUrl``
+    has a full one, and a transport error may quote it too.
+    """
+    path = event.get("path")
+    if not (
+        event.get("kind") == "rest"
+        and isinstance(path, str)
+        and path.startswith(("http://", "https://"))
+    ):
+        return event
+    return {
+        key: item.replace(path, REDACTED) if isinstance(item, str) else item
+        for key, item in event.items()
+    }
+
+
 def redact_event(value: Any, key: str | None = None) -> Any:
     """Return a capture-safe copy of one exchange event.
 
@@ -112,6 +131,7 @@ def redact_event(value: Any, key: str | None = None) -> Any:
     values are masked even when their key looks innocent.
     """
     if isinstance(value, Mapping):
+        value = _without_download_url(value)
         result: dict[str, Any] = {}
         for item_key, item in value.items():
             if (

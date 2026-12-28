@@ -250,5 +250,7 @@ async def async_get_config_entry_diagnostics(
             conditions, coordinator.vehicles
         ),
     }
+    if (probe := getattr(coordinator, "latam_probe", None)) is not None:
+        report["latam_remote_control_probe"] = probe
     report["diagnostics_capture"] = await async_capture_summary(hass, entry)
     return _redactor(aliases)(report)

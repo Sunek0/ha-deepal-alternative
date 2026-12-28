@@ -4,6 +4,32 @@ All notable changes to Deepal Alternative are documented here. The format follow
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.11.1-b2 - 2026-12-28
+
+This is a pre-release for testing. It does not make remote control work in Latin America: it explains
+why it does not work and collects data for the next fix. It has not been tried with a real Latin
+American account yet, and the stable version is still 1.11.0.
+
+### Fixed
+
+- **Latin America: a correct control PIN is no longer reported as invalid.** The gateway of that
+  region answers the remote control service with a 404. Saving the PIN, sending a command and
+  refreshing now say that remote control is not available in this region with this version. The PIN
+  is not stored or sent. Other regions do not change.
+- **More values hidden in diagnostics.** `createAt`, `authInfo.startTime` and `modelUrl` are masked in
+  the diagnostics report and in the full capture. Capture files written by earlier versions keep them.
+
+### Added
+
+- **Latin America: two read-only queries for the next fix.** After that 404 the integration asks once
+  per load for the control PIN status of the user service (without the PIN) and for the function list
+  of the car. Nothing changes with the answers; they are recorded in the diagnostics.
+
+### Known limitations
+
+- In Latin America the ABS, airbag and power steering lights stay unknown: they come from the vehicle
+  condition service, which the gateway does not serve.
+
 ## 1.11.1-b1 - 2026-12-25
 
 This is a pre-release for testing. It fixes the connection of Latin American accounts, but it has not

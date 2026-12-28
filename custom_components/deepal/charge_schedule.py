@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN
+from .coordinator import RemoteControlUnavailableError
 from .deepal import DeepalError
 from .vehicle_model import is_s05, is_s05_phev
 
@@ -554,6 +555,8 @@ async def _async_set_phev_schedule(
         await _delete_plans_verified(
             coordinator, vehicle, real_ids, start, end, raise_errors=True
         )
+    except RemoteControlUnavailableError:
+        raise
     except (HomeAssistantError, DeepalError) as err:
         # Never fall through to add-plan here: it would create an enabled plan
         # instead of switching the schedule off.
@@ -687,6 +690,8 @@ async def async_set_charge_schedule(
                             end,
                         )
                         return "delete-plan", command_time_zone
+                    except RemoteControlUnavailableError:
+                        raise
                     except (HomeAssistantError, DeepalError) as err:
                         # Never fall through to add-plan here: it would create
                         # an enabled plan instead of switching it off.

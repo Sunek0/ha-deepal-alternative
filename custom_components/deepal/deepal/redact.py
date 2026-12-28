@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Iterable
 from typing import Any
 
 _REDACTED = "[redacted]"
@@ -45,6 +47,7 @@ _SENSITIVE_EXACT_KEYS = {
     "cid",
     "clientid",
     "control_pin",
+    "createat",
     "credential",
     "device_id",
     "devicedid",
@@ -71,6 +74,7 @@ _SENSITIVE_EXACT_KEYS = {
     "lon",
     "longitude",
     "mobile",
+    "modelurl",
     "nickname",
     "otp",
     "passwd",
@@ -195,18 +199,37 @@ def redact_basic_block(value: Any) -> Any:
     return value
 
 
+def redact_auth_info(value: Any) -> Any:
+    """Mask the grant time of an ``authInfo`` block.
+
+    ``startTime`` also names the charge plan hours, so it is only masked here.
+    """
+    if isinstance(value, list):
+        return [redact_auth_info(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: _REDACTED
+        if str(key).lower().replace("_", "").replace("-", "") == "starttime"
+        else item
+        for key, item in value.items()
+    }
+
+
 def redact_identifier_field(key: Any, value: Any) -> Any:
     """Mask the identifiers that only their key, block name or shape gives away.
 
     ``commandId`` and ``command_id`` lose their device prefix, the MQTT ``b``
-    block its unit id, and a command id quoted in any text value loses its
-    device prefix too.
+    block its unit id, ``authInfo`` its start time, and a command id quoted in
+    any text value loses its device prefix too.
     """
     name = str(key).lower().replace("-", "_")
     if name.replace("_", "") == "commandid":
         return redact_command_id(value)
     if name == "b":
         return redact_basic_block(value)
+    if name.replace("_", "") == "authinfo":
+        return redact_auth_info(value)
     return redact_command_ids_in_text(value)
 
 
@@ -242,6 +265,113 @@ def redact_for_log(value: Any, max_string_length: int = _MAX_STRING_LENGTH) -> A
     if isinstance(value, bytes):
         return f"<{len(value)} bytes>"
     return value
+
+
+#: The envelope fields that tell the outcome of a read-only query apart.
+_PROBE_ENVELOPE_KEYS = frozenset({"code", "success"})
+#: Fields of the PIN status that keep their values.
+PROBE_STATUS_KEYS = _PROBE_ENVELOPE_KEYS | {"expireTime", "retryQuantity", "status"}
+#: Fields of the function catalog that keep their values. Everything else is
+#: masked, because the answer shape of the gateway these are read from is
+#: unknown and may carry identifiers under unexpected names.
+PROBE_CATALOG_KEYS = _PROBE_ENVELOPE_KEYS | {
+    "applicationFuncCode",
+    "commandCode",
+    "commandName",
+    "digitalProductFuncId",
+    "digitalProductFuncName",
+    "funcFlag",
+    "id",
+    "msgType",
+    "parentId",
+    "propertyCode",
+    "propertyName",
+    "serviceCode",
+    "strategyCode",
+    "strategyId",
+    "strategyName",
+}
+_EMAIL = re.compile(r"[^\s@](?:@|%40)[^\s@]")
+#: Eight or more digits, bare or written like a phone number. ``_`` is not a
+#: separator, so business codes such as ``COMMON_1_1_01_001`` stay.
+_LONG_NUMBER = re.compile(r"\d(?:[\s()+./-]{0,3}\d){7,}")
+_SESSION_TEXT = re.compile(r"eyJ[\w-]+\.[\w-]+|\bbearer\s+\S", re.IGNORECASE)
+_OPAQUE_RUN = re.compile(r"[A-Za-z0-9+/=-]{16,}")
+
+
+def _looks_personal(text: str) -> bool:
+    """Return whether a text has the shape of an email, number or token."""
+    if _EMAIL.search(text) or _LONG_NUMBER.search(text) or _SESSION_TEXT.search(text):
+        return True
+    return any(
+        sum(char.isdigit() for char in run) >= 3 and any(char.isalpha() for char in run)
+        for run in _OPAQUE_RUN.findall(text)
+    )
+
+
+def redact_probe_response(
+    value: Any,
+    identifiers: Iterable[Any] = (),
+    *,
+    whole_words: Iterable[Any] = (),
+    kept: frozenset[str] = PROBE_CATALOG_KEYS,
+) -> Any:
+    """Return a copy of a read-only query answer that is safe to share.
+
+    Field names stay visible and only the ``kept`` fields keep their values.
+    Even there, and in field names, emails, long numbers, phones and tokens are
+    masked, whether text or number. So are the known account, vehicle and
+    session ``identifiers``, ignoring case. Short ones and ``whole_words`` (a
+    control PIN) only match as a word of their own, so a function code that
+    merely contains them stays. A body that is not JSON is replaced by its
+    length.
+    """
+    if isinstance(value, str) and not value.lstrip().startswith(("{", "[")):
+        return f"<{len(value)} characters, not JSON>"
+    known = [str(item).casefold() for item in identifiers if item]
+    contained = [item for item in known if len(item) >= 5]
+    words = [item for item in known if len(item) < 5]
+    words += [str(item).casefold() for item in whole_words if item]
+    patterns = [
+        re.compile(rf"(?<![\w-])(?<!\w\.){re.escape(word)}(?![\w-])(?!\.\w)")
+        for word in words
+    ]
+
+    def _unsafe(text: str) -> bool:
+        folded = text.casefold()
+        return (
+            _looks_personal(text)
+            or any(item in folded for item in contained)
+            or any(pattern.search(folded) for pattern in patterns)
+        )
+
+    def _walk(item: Any, keep: bool) -> Any:
+        if isinstance(item, dict):
+            result = {}
+            for key, child in item.items():
+                name = str(key)
+                if _unsafe(name):
+                    name = _REDACTED
+                result[name] = (
+                    _REDACTED
+                    if is_sensitive_key(key)
+                    else _walk(child, name in kept)
+                )
+            return result
+        if isinstance(item, list):
+            return [_walk(child, keep) for child in item]
+        if isinstance(item, str) and item.lstrip().startswith(("{", "[")):
+            try:
+                return _walk(json.loads(item), False)
+            except ValueError:
+                return _REDACTED
+        if item is None or isinstance(item, bool):
+            return item
+        if not keep or _unsafe(str(item)):
+            return _REDACTED
+        return redact_for_log(item)
+
+    return _walk(value, False)
 
 
 def redact_topic(topic: str) -> str:

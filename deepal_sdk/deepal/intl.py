@@ -29,6 +29,7 @@ from deepal.endpoints import (
     INTL_CA_GET_CAR_CONF_FUNC,
     INTL_CA_GET_CONN_CONF,
     INTL_CA_GET_DIGITAL_KEY_SUPPORT,
+    INTL_CAR_CONTROL_PREFIX,
     INTL_CHARGE_ADD_PLAN,
     INTL_CHARGE_DELETE_PLAN,
     INTL_CHARGE_MODIFY_PLAN,
@@ -57,6 +58,7 @@ from deepal.endpoints import (
     INTL_GET_VEHICLE_MODEL,
     INTL_GET_SERIAL_NO,
     INTL_GET_SECURITY_CODE_STATUS,
+    INTL_GET_USER_SECURITY_CODE_STATUS,
     INTL_GET_VEHICLE_CONDITION,
     INTL_LOGIN_BY_EMAIL_CODE,
     INTL_LOGIN_BY_EMAIL_PASSWORD,
@@ -64,6 +66,7 @@ from deepal.endpoints import (
     INTL_LOGIN_BY_MOBILE_PASSWORD,
     INTL_LOGOUT,
     INTL_REFRESH_TOKEN,
+    LATAM_INTL_ENVIRONMENT,
     INTL_SDA_GET_AUTH_TOKEN,
     INTL_SDA_GET_CAR_CONDITION,
     INTL_SDA_GET_FUNCTION_CONFIG,
@@ -84,9 +87,15 @@ from deepal.exceptions import (
     DeepalError,
     DeepalMqttAuthRejected,
     DeepalRateLimitError,
+    DeepalRouteNotFoundError,
     parse_retry_after,
 )
-from deepal.redact import is_sensitive_key, mask_identifier, redact_for_log, safe_headers
+from deepal.redact import (
+    is_sensitive_key,
+    mask_identifier,
+    redact_for_log,
+    safe_headers,
+)
 from deepal.location import apply_location
 from deepal.timeouts import HTTP_TIMEOUT_SECONDS
 from deepal.exchange import error_body, new_exchange_id, rest_event
@@ -940,8 +949,13 @@ class DeepalIntlClient:
         *,
         method: str = "POST",
         query: Optional[dict[str, Any]] = None,
+        redact_response: Optional[Callable[[Any], Any]] = None,
     ) -> Any:
-        """Perform an HTTP request against the international gateway."""
+        """Perform an HTTP request against the international gateway.
+
+        ``redact_response`` masks the response body before it reaches the
+        exchange callback or the API log; the returned data is not affected.
+        """
         if auth_required and not self.access_token:
             raise DeepalAuthError("Access token is required for this operation.")
 
@@ -972,6 +986,7 @@ class DeepalIntlClient:
         started = time.monotonic()
 
         exchange_id = new_exchange_id()
+        shown = redact_response or (lambda value: value)
 
         def _event(event: str, **fields: Any) -> dict[str, Any]:
             return rest_event(
@@ -1021,7 +1036,7 @@ class DeepalIntlClient:
                 _event(
                     "response",
                     status=response.status_code,
-                    response=error_body(response),
+                    response=shown(error_body(response)),
                     duration_ms=round((time.monotonic() - started) * 1000, 1),
                 )
             )
@@ -1036,7 +1051,7 @@ class DeepalIntlClient:
                 _event(
                     "response",
                     status=response.status_code,
-                    response=error_body(response),
+                    response=shown(error_body(response)),
                     duration_ms=round((time.monotonic() - started) * 1000, 1),
                 )
             )
@@ -1057,14 +1072,32 @@ class DeepalIntlClient:
             _event(
                 "response",
                 status=response.status_code,
-                response=response_body,
+                response=shown(response_body),
                 error="invalid_json" if invalid_json else None,
                 duration_ms=round((time.monotonic() - started) * 1000, 1),
             )
         )
 
+        # The PIN status is the first car-control call of a PIN exchange; on
+        # Latin America any 404 there, JSON or not, means there is no service.
+        if (
+            response.status_code == 404
+            and self.environment == LATAM_INTL_ENVIRONMENT
+            and path == INTL_GET_SECURITY_CODE_STATUS
+        ):
+            raise DeepalRouteNotFoundError(
+                "No remote control route: HTTP 404", status_code=404
+            )
+
         if invalid_json:
-            raise DeepalAPIError(
+            error_type = DeepalAPIError
+            if (
+                response.status_code == 404
+                and self.environment == LATAM_INTL_ENVIRONMENT
+                and path.startswith(INTL_CAR_CONTROL_PREFIX)
+            ):
+                error_type = DeepalRouteNotFoundError
+            raise error_type(
                 f"Invalid JSON response: {response.text[:200]}",
                 status_code=response.status_code,
             )
@@ -1080,7 +1113,7 @@ class DeepalIntlClient:
                 "Deepal API response path=%s status=%s body=%s",
                 path,
                 response.status_code,
-                redact_for_log(payload),
+                redact_for_log(shown(payload)),
             )
 
         code = payload.get("code")
@@ -3091,6 +3124,44 @@ class DeepalIntlClient:
             raise last_error
         raise DeepalAPIError("SDA REST condition did not return vehicle condition.")
 
+    def _car_conf_payload(self, vehicle_id: str) -> dict[str, Any]:
+        """Return the body the app sends to the CA configuration endpoints."""
+        return {
+            "deviceId": self.device_id,
+            "carId": vehicle_id,
+            "deviceType": 1,
+            "confTimestamp": 0,
+            "deviceTimestamp": str(int(time.time() * 1000)),
+        }
+
+    async def get_car_function_catalog(
+        self,
+        vehicle_id: str,
+        redact_response: Optional[Callable[[Any], Any]] = None,
+    ) -> Any:
+        """Read the CA function catalog (``appGetCarConfFunc``) and nothing else.
+
+        Unlike `get_car_function_config` it has no SDA fallback routes.
+        """
+        return await self._request(
+            INTL_CA_GET_CAR_CONF_FUNC,
+            json_data=self._car_conf_payload(vehicle_id),
+            auth_required=True,
+            base_url=self.ca_base_url,
+            redact_response=redact_response,
+        )
+
+    async def get_user_security_code_status(
+        self, redact_response: Optional[Callable[[Any], Any]] = None
+    ) -> Any:
+        """Read the control PIN status from the user service; no PIN is sent."""
+        return await self._request(
+            INTL_GET_USER_SECURITY_CODE_STATUS,
+            json_data={},
+            auth_required=True,
+            redact_response=redact_response,
+        )
+
     async def get_car_function_config(self, vehicle_id: str) -> dict[str, Any]:
         """Fetch the per-function VOT tree used to build the SDA plan.
 
@@ -3100,13 +3171,7 @@ class DeepalIntlClient:
         not), so the tree is fetched explicitly, then from the SDA function
         config endpoints.
         """
-        payload = {
-            "deviceId": self.device_id,
-            "carId": vehicle_id,
-            "deviceType": 1,
-            "confTimestamp": 0,
-            "deviceTimestamp": str(int(time.time() * 1000)),
-        }
+        payload = self._car_conf_payload(vehicle_id)
         attempts: tuple[
             tuple[str, str, Optional[dict[str, Any]], Optional[dict[str, Any]]], ...
         ] = (

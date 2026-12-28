@@ -1,5 +1,8 @@
 {
   "exceptions": {
+    "remote_control_unavailable": {
+      "message": "Die Fernsteuerung ist in dieser Region mit dieser Version nicht verfügbar."
+    },
     "command_failed": {
       "message": "Der Deepal-Befehl ist fehlgeschlagen: {error}"
     },
@@ -252,6 +255,7 @@
       }
     },
     "error": {
+      "remote_control_unavailable": "Die Fernsteuerung ist in dieser Region mit dieser Version nicht verfügbar.",
       "invalid_pin": "Die Steuerungs-PIN ist für dieses Konto ungültig.",
       "pin_rate_limited": "Keine PIN-Versuche mehr übrig; warte, bevor du es erneut versuchst.",
       "cannot_connect": "Die Changan Deepal API ist nicht erreichbar, um die PIN zu prüfen. Versuche es später erneut.",

@@ -24,6 +24,7 @@ from .deepal import (
     DeepalError,
     DeepalIntlClient,
     DeepalRateLimitError,
+    DeepalRouteNotFoundError,
     Vehicle,
 )
 from .const import (
@@ -277,6 +278,9 @@ async def _control_pin_validation_error(
     except DeepalAuthError:
         # The account session was rejected: the PIN was never checked.
         return {"base": "session_expired"}
+    except DeepalRouteNotFoundError:
+        # Latin America only: the gateway has no route, the PIN was never sent.
+        return {"base": "remote_control_unavailable"}
     except DeepalAPIError as err:
         if (err.status_code or 0) >= 500:
             return {"base": "cannot_connect"}
@@ -1107,11 +1111,16 @@ class DeepalOptionsFlow(OptionsFlowWithReload):
         """
         runtime_data = getattr(self.config_entry, "runtime_data", None)
         coordinator = getattr(runtime_data, "coordinator", None)
-        return await _control_pin_validation_error(
+        errors = await _control_pin_validation_error(
             self.config_entry.options.get(CONF_CONTROL_PIN, ""),
             user_input,
             getattr(coordinator, "client", None),
         )
+        if errors.get("base") == "remote_control_unavailable":
+            coordinator.async_start_latam_probe(
+                control_pin=str(user_input.get(CONF_CONTROL_PIN) or "")
+            )
+        return errors
 
     def _options_schema(self, options: Any) -> vol.Schema:
         """Build the options schema with the stored values as defaults."""

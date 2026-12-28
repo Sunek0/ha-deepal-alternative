@@ -64,6 +64,7 @@ INTL_ENVIRONMENTS: dict[str, IntlEnvironment] = {
     )
 }
 DEFAULT_INTL_ENVIRONMENT = "release_eu"
+LATAM_INTL_ENVIRONMENT = "release_znm"
 
 LEGACY_INTL_ENVIRONMENTS: dict[str, str] = {
     "release_eu_mix": "release_eu",
@@ -109,6 +110,12 @@ INTL_GET_VEHICLE_CONDITION = "/intl-app-gw/intl-app-car-condition/api/vehicle/co
 INTL_GET_FUNCTION_CONFIG = "/intl-app-gw/intl-app-user/api/vehicle/function-config"
 
 # International Control Endpoints
+INTL_CAR_CONTROL_PREFIX = "/intl-app-gw/intl-app-car-control/"
+# User-service copy of the PIN status (ControlCarPwdApi in the 1.12.0 DEX); only
+# read after the car-control routes are missing on Latin America.
+INTL_GET_USER_SECURITY_CODE_STATUS = (
+    "/intl-app-gw/intl-app-user/api/security-code/get-status"
+)
 INTL_GET_SERIAL_NO = "/intl-app-gw/intl-app-car-control/api/serial-no/get"
 INTL_CHECK_CONTROL_CODE = "/intl-app-gw/intl-app-car-control/api/security-code/check-code"
 INTL_GET_SECURITY_CODE_STATUS = "/intl-app-gw/intl-app-car-control/api/security-code/get-status"

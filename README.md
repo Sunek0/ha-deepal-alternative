@@ -99,6 +99,10 @@ models; Chinese SDA accounts can also be configured by pasting an access token.
 - Warning lights follow a settle rule: the self-test the car runs when it wakes is not published as
   a fault until the vehicle has been ready for 60 seconds, and a confirmed fault is hidden while
   the car is off or asleep. Healthy values keep their last known state.
+- **Latin America:** the gateway does not serve the vehicle condition service (HTTP 404), so the
+  ABS, airbag and power steering lights, which are read from it, stay unknown. It does not serve the
+  remote control service either: saving the control PIN and sending commands report that remote
+  control is not available in this region with this version.
 - Fuel telemetry on PHEV/range-extender vehicles (fuel level, fuel range and tank capacity).
 - **Opt-in vehicle location**: enable *Fetch the vehicle location* in the options to request and
   expose the car position as a device tracker. **The European gateway currently only reports the

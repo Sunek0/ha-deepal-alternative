@@ -9,8 +9,18 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .coordinator import DeepalDataUpdateCoordinator, WakeResult
-from .deepal import DeepalError, FLASH_HONK_BEE, FLASH_HONK_FLASH, FLASH_HONK_FLASH_BEE
+from .coordinator import (
+    DeepalDataUpdateCoordinator,
+    RemoteControlUnavailableError,
+    WakeResult,
+)
+from .deepal import (
+    DeepalError,
+    DeepalRouteNotFoundError,
+    FLASH_HONK_BEE,
+    FLASH_HONK_FLASH,
+    FLASH_HONK_FLASH_BEE,
+)
 from .entity import DeepalEntity, async_setup_control_entities
 from .runtime_data import DeepalConfigEntry
 from .tlv_probe import async_start_tlv_probe, supports_tlv_probe
@@ -81,6 +91,8 @@ class DeepalRefreshButton(DeepalEntity, ButtonEntity):
         """Request fresh data and refresh the coordinator."""
         try:
             result = await self.coordinator.async_refresh_vehicle(self._car_id)
+        except DeepalRouteNotFoundError as err:
+            raise RemoteControlUnavailableError from err
         except DeepalError as err:
             raise HomeAssistantError(
                 f"Deepal refresh command failed: {err}",

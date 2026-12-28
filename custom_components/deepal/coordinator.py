@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, NoReturn
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.storage import Store
@@ -31,12 +31,19 @@ from .deepal import (
     DeepalError,
     DeepalIntlClient,
     DeepalRateLimitError,
+    DeepalRouteNotFoundError,
     Vehicle,
     VehicleCapabilities,
     VehicleCondition,
     WarningLightsCondition,
 )
-from .deepal.redact import redact_command_id
+from .deepal.endpoints import LATAM_INTL_ENVIRONMENT
+from .deepal.redact import (
+    PROBE_CATALOG_KEYS,
+    PROBE_STATUS_KEYS,
+    redact_command_id,
+    redact_probe_response,
+)
 from .snapshot import (
     SNAPSHOT_REPORTED_STATES,
     SNAPSHOT_UNPLUGGED_HOLDS,
@@ -165,6 +172,18 @@ _S05_SUBSYSTEM_WARNING_FIELDS = frozenset(REST_SUBSYSTEM_WARNING_KEYS)
 _S05_WARNING_FIELDS = frozenset(WarningLightsCondition.model_fields)
 #: The S05 lights sourced from the MQTT bit only.
 _S05_BIT_ONLY_WARNING_FIELDS = _S05_WARNING_FIELDS - _S05_SUBSYSTEM_WARNING_FIELDS
+
+
+class RemoteControlUnavailableError(HomeAssistantError):
+    """The regional gateway serves no remote control with this version."""
+
+    def __init__(self) -> None:
+        """Initialize the translated error."""
+        super().__init__(
+            "Remote control is not available in this region with this version",
+            translation_domain=DOMAIN,
+            translation_key="remote_control_unavailable",
+        )
 
 
 class WakeResult(StrEnum):
@@ -615,6 +634,8 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
             name=DOMAIN,
             update_interval=update_interval,
         )
+        #: Result of the Latin American read-only queries, once they started.
+        self.latam_probe: dict[str, Any] | None = None
         self.entry = entry
         self.client = client
         self.wake_enabled = wake_enabled
@@ -2550,9 +2571,137 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
                 translation_domain=DOMAIN,
                 translation_key="commands_require_international",
             )
-        await self._async_with_session_retry(
-            lambda: self.client.control_condition_inquiry(vehicle_id)
-        )
+        try:
+            await self._async_with_session_retry(
+                lambda: self.client.control_condition_inquiry(vehicle_id)
+            )
+        except DeepalRouteNotFoundError:
+            self.async_start_latam_probe(vehicle_id)
+            raise
+
+    def async_start_latam_probe(
+        self, vehicle_id: str | None = None, *, control_pin: str | None = None
+    ) -> None:
+        """Run the read-only queries that follow a missing control route.
+
+        Latin America only, at most one batch per entry load whatever its
+        outcome, in the background: neither the form nor the command waits for
+        it, and the result is only kept for the diagnostics. A caller that was
+        still waiting when the entry unloaded or reloaded starts nothing.
+        ``control_pin`` is a PIN typed but not stored, to be masked too.
+        """
+        runtime_data = getattr(self.entry, "runtime_data", None)
+        if (
+            getattr(self.entry, "state", None) is not ConfigEntryState.LOADED
+            or getattr(runtime_data, "coordinator", None) is not self
+        ):
+            return
+        client = self.client
+        if (
+            self.latam_probe is not None
+            or not isinstance(client, DeepalIntlClient)
+            or client.environment != LATAM_INTL_ENVIRONMENT
+        ):
+            return
+        # Set before scheduling, so simultaneous callers find the batch taken.
+        self.latam_probe = {
+            "status": "running",
+            "started_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "queries": {},
+        }
+        try:
+            self.entry.async_create_background_task(
+                self.hass,
+                self._async_run_latam_probe(vehicle_id, control_pin),
+                "deepal latam remote control probe",
+            )
+        except Exception:  # noqa: BLE001 - never hide the caller's own error
+            _LOGGER.debug("Deepal read-only queries could not start", exc_info=True)
+
+    async def _async_run_latam_probe(
+        self, vehicle_id: str | None, control_pin: str | None
+    ) -> None:
+        """Send both queries and record what they answered."""
+        client = self.client
+        vehicle = self._vehicle(vehicle_id) if vehicle_id else None
+        if vehicle is None and self.vehicles:
+            vehicle = self.vehicles[0]
+        def _redact(body: Any, kept: frozenset[str] = PROBE_CATALOG_KEYS) -> Any:
+            # Read on each call: the session tokens can rotate meanwhile.
+            tokens = [
+                part
+                for token in (
+                    client.access_token,
+                    client.refresh_token,
+                    client.cac_token,
+                    client.rc_token,
+                )
+                if token
+                for part in token.removeprefix("Bearer ").split("|")
+            ]
+            return redact_probe_response(
+                body,
+                [
+                    client.device_id,
+                    client.user_id,
+                    client.ca_user_id,
+                    client.cac_user_id,
+                    *tokens,
+                    *(item.car_id for item in self.vehicles),
+                    *(item.vin for item in self.vehicles),
+                    *(item.license_plate for item in self.vehicles),
+                ],
+                whole_words=[
+                    client.control_pin,
+                    control_pin,
+                    *(item.car_name for item in self.vehicles),
+                ],
+                kept=kept,
+            )
+
+        def _redact_status(body: Any) -> Any:
+            return _redact(body, PROBE_STATUS_KEYS)
+
+        async def _query(
+            name: str,
+            call: Callable[[], Awaitable[Any]],
+            redact: Callable[[Any], Any],
+        ) -> None:
+            # Straight to the client: the session retry would refresh the
+            # tokens on a 401.
+            try:
+                data = await call()
+                result = {"ok": True, "data": redact({"data": data})["data"]}
+            except Exception as err:  # noqa: BLE001 - recorded, never raised
+                # No message: it can quote the response body.
+                result = {"ok": False, "error": type(err).__name__}
+                if isinstance(err, DeepalAPIError):
+                    result["status_code"] = err.status_code
+                    code = redact({"code": err.code})["code"]
+                    result["code"] = None if code is None else str(code)[:80]
+            self.latam_probe["queries"][name] = result
+
+        queries = [
+            _query(
+                "security_code_status",
+                lambda: client.get_user_security_code_status(
+                    redact_response=_redact_status
+                ),
+                _redact_status,
+            )
+        ]
+        if vehicle is not None:
+            queries.append(
+                _query(
+                    "function_catalog",
+                    lambda: client.get_car_function_catalog(
+                        vehicle.car_id, redact_response=_redact
+                    ),
+                    _redact,
+                )
+            )
+        await asyncio.gather(*queries)
+        self.latam_probe["status"] = "done"
 
     def _vehicle(self, vehicle_id: str) -> Vehicle | None:
         """Return the cached vehicle entry for an id, if it was fetched."""
@@ -3350,6 +3499,9 @@ class DeepalDataUpdateCoordinator(DataUpdateCoordinator[dict[str, VehicleConditi
 
         try:
             command_id = await self._async_with_session_retry(send_command)
+        except DeepalRouteNotFoundError as err:
+            self.async_start_latam_probe(vehicle_id)
+            raise RemoteControlUnavailableError from err
         except DeepalAPIError as err:
             if str(getattr(err, "code", None)) == _ASLEEP_COMMAND_ERROR_CODE:
                 raise HomeAssistantError(

@@ -1,5 +1,8 @@
 {
   "exceptions": {
+    "remote_control_unavailable": {
+      "message": "El control remoto no está disponible en esta región con esta versión."
+    },
     "command_failed": {
       "message": "El comando de Deepal falló: {error}"
     },
@@ -252,6 +255,7 @@
       }
     },
     "error": {
+      "remote_control_unavailable": "El control remoto no está disponible en esta región con esta versión.",
       "invalid_pin": "El PIN de control no es válido para esta cuenta.",
       "pin_rate_limited": "No quedan intentos de PIN; espera antes de volver a intentarlo.",
       "cannot_connect": "No se pudo contactar con la API de Changan Deepal para comprobar el PIN. Inténtalo de nuevo más tarde.",
